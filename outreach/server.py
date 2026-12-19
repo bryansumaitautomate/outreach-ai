@@ -1,0 +1,453 @@
+"""HTTP server: static files + JSON API.
+
+Security posture (local-first tool):
+* Binds to 127.0.0.1 only (config.HOST is hardcoded to loopback).
+* Static files: requests are resolved to real paths and served only if the
+  resolved path is inside web/. Defeats `..`, URL-encoded and absolute-path
+  traversal, and symlink escapes.
+* State-changing requests (POST/PUT/DELETE) require a same-origin situation:
+  the Origin header, when present, must match the loopback Host. Cross-site
+  form posts from browsers carry an Origin, so they are refused.
+* JSON request bodies are capped at 1 MiB (413 beyond that).
+"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import api, config, db
+from .api import ApiError
+
+MAX_BODY = 1024 * 1024          # 1 MiB JSON cap
+DRAIN_CAP = 10 * 1024 * 1024    # bodies beyond this are never read (hard close)
+STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".map": "application/json",
+    ".md": "text/plain; charset=utf-8",
+}
+
+# (method, regex, handler, needs-id-group-names)
+ROUTES = [
+    ("GET",    r"^/api/meta$", api.meta),
+    ("GET",    r"^/api/dashboard$", api.dashboard),
+    ("GET",    r"^/api/companies$", api.companies_list),
+    ("POST",   r"^/api/companies$", api.company_create),
+    ("GET",    r"^/api/companies/(?P<company_id>\d+)$", api.company_get),
+    ("PUT",    r"^/api/companies/(?P<company_id>\d+)$", api.company_update),
+    ("DELETE", r"^/api/companies/(?P<company_id>\d+)$", api.company_delete),
+    ("GET",    r"^/api/contacts$", api.contacts_list),
+    ("GET",    r"^/api/contacts/(?P<contact_id>\d+)$", api.contact_get),
+    ("POST",   r"^/api/contacts$", api.contact_create),
+    ("PUT",    r"^/api/contacts/(?P<contact_id>\d+)$", api.contact_update),
+    ("DELETE", r"^/api/contacts/(?P<contact_id>\d+)$", api.contact_delete),
+    ("POST",   r"^/api/contacts/(?P<contact_id>\d+)/reverify$", api.contact_reverify),
+    ("GET",    r"^/api/campaigns$", api.campaigns_list),
+    ("POST",   r"^/api/campaigns$", api.campaign_create),
+    ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_get),
+    ("PUT",    r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_update),
+    ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_delete),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/generate$", api.campaign_generate),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/simulate-send$", api.campaign_simulate_send),
+    ("GET",    r"^/api/messages$", api.messages_list),
+    ("GET",    r"^/api/messages/(?P<message_id>\d+)$", api.message_get),
+    ("PUT",    r"^/api/messages/(?P<message_id>\d+)$", api.message_update),
+    ("POST",   r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$",
+     None),  # handled specially below
+    ("GET",    r"^/api/suppressions$", api.suppressions_list),
+    ("POST",   r"^/api/suppressions$", api.suppressions_create),
+    ("DELETE", r"^/api/suppressions/(?P<suppression_id>\d+)$", api.suppressions_delete),
+    ("GET",    r"^/api/meetings$", api.meetings_list),
+    ("POST",   r"^/api/meetings$", api.meetings_create),
+    ("GET",    r"^/api/events$", api.events_list),
+    ("GET",    r"^/api/domains$", api.domains_list),
+    ("POST",   r"^/api/domains$", api.domain_create),
+    ("DELETE", r"^/api/domains/(?P<domain_id>\d+)$", api.domain_delete),
+    ("GET",    r"^/api/domain-records$", api.domain_records),
+    ("POST",   r"^/api/import/(?P<kind>contacts|companies)$", None),  # special
+    ("GET",    r"^/api/export/(?P<kind>contacts|companies)$", None),  # special
+]
+
+# API paths reachable without a session. Everything else requires login.
+PUBLIC_API = ("/api/auth/", "/api/meta")
+
+SESSION_COOKIE = "outreach_session"
+_SESSION_MAX_AGE = 7 * 24 * 3600  # 7 days, matches auth.SESSION_DAYS
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OutreachLocal/0.1"
+    protocol_version = "HTTP/1.1"
+
+    # Injected by serve(): open sqlite connection + web root.
+    conn: db.sqlite3.Connection
+    web_root: Path
+
+    # ---- infrastructure ---------------------------------------------------
+
+    def log_message(self, fmt, *args):  # quieter console, keep useful prefix
+        print("[http] " + fmt % args)
+
+    def _send(self, status: int, payload: bytes, ctype: str,
+              extra_headers: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def _json(self, status: int, obj) -> None:
+        self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    def _loopback_hosts(self) -> set[str]:
+        """The only acceptable Host headers: loopback names at the port this
+        server actually bound. Never derived from the request itself."""
+        port = self.server.server_address[1]
+        return {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+
+    def _host_allowed(self) -> bool:
+        """Every request must carry a loopback Host at the bound port.
+        Rejects untrusted/arbitrary Host values (DNS-rebinding style) and
+        Host-less HTTP/1.1 requests."""
+        host = self.headers.get("Host")
+        if not host:
+            return False
+        return host.strip().lower() in self._loopback_hosts()
+
+    def _origin_allowed(self) -> bool:
+        """State-changing requests must present no Origin (curl/CLI) or an
+        Origin matching exactly this loopback server. The request's own Host
+        header is never used to widen the allowlist."""
+        if self.command in ("GET", "HEAD", "OPTIONS"):
+            return True
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True  # Host validation still applies separately
+        port = self.server.server_address[1]
+        allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}",
+                   f"http://[::1]:{port}"}
+        return origin.strip().lower() in allowed
+
+    def _parse_content_length(self) -> int:
+        """Parse Content-Length safely. Returns 0 when absent, -1 when the
+        header is malformed or negative."""
+        value = self.headers.get("Content-Length")
+        if value is None:
+            return 0
+        try:
+            length = int(value.strip())
+        except (ValueError, AttributeError):
+            return -1
+        return length if length >= 0 else -1
+
+    def _read_json_body(self) -> dict:
+        length = self._parse_content_length()
+        if length < 0:
+            self.close_connection = True
+            raise ApiError(400, "invalid Content-Length header")
+        if length > DRAIN_CAP:
+            # Beyond any reasonable size: do not read; drop the connection
+            # so keep-alive cannot desync on unread bytes.
+            self.close_connection = True
+            raise ApiError(413, f"request body exceeds {MAX_BODY // 1024} KiB")
+        if length > MAX_BODY:
+            # Over the JSON limit but drainable: read and discard in bounded
+            # chunks so the client reliably receives the 413 without a reset.
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            raise ApiError(413, f"request body exceeds {MAX_BODY // 1024} KiB")
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if ctype != "application/json":
+            raise ApiError(415, "Content-Type must be application/json")
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ApiError(400, "invalid JSON body")
+        if not isinstance(obj, dict):
+            raise ApiError(400, "JSON body must be an object")
+        return obj
+
+    # ---- session cookie ----------------------------------------------------
+
+    def _session_token(self) -> str | None:
+        from http.cookies import SimpleCookie
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return None
+        morsel = jar.get(SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def _json_cookie(self, status: int, obj, set_cookie: str | None = None) -> None:
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send(status, payload, "application/json; charset=utf-8",
+                   {"Set-Cookie": set_cookie} if set_cookie else None)
+
+    @staticmethod
+    def _session_cookie_value(token: str) -> str:
+        return (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; "
+                f"Max-Age={_SESSION_MAX_AGE}")
+
+    @staticmethod
+    def _clear_cookie_value() -> str:
+        return f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+
+    # ---- auth endpoints (need cookie access, handled here) -----------------
+
+    def _handle_auth(self, path: str, body: dict) -> bool:
+        """Handle /api/auth/*. Returns True if the request was consumed."""
+        from . import auth
+        if path == "/api/auth/status" and self.command == "GET":
+            self._json(200, {"has_users": auth.has_users(self.conn)})
+            return True
+        if path == "/api/auth/me" and self.command == "GET":
+            user = auth.validate_session(self.conn, self._session_token())
+            if user is None:
+                self._json(401, {"error": "not signed in"})
+            else:
+                self._json(200, {"user": {"email": user["email"],
+                                          "display_name": user["display_name"]}})
+            return True
+        if path == "/api/auth/register" and self.command == "POST":
+            try:
+                if auth.has_users(self.conn):
+                    # Only signed-in members may add members; the first
+                    # account is created open (first-run setup).
+                    if auth.validate_session(self.conn, self._session_token()) is None:
+                        raise auth.AuthError("sign in first — only members can "
+                                             "add members")
+                uid = auth.register(self.conn, body.get("email") or "",
+                                    body.get("password") or "",
+                                    body.get("display_name") or "")
+                token = auth.create_session(self.conn, uid)
+            except auth.AuthError as e:
+                self._json_cookie(400, {"error": str(e)})
+                return True
+            user = auth.validate_session(self.conn, token)
+            self._json_cookie(200, {"user": {"email": user["email"],
+                                             "display_name": user["display_name"]}},
+                              self._session_cookie_value(token))
+            return True
+        if path == "/api/auth/login" and self.command == "POST":
+            try:
+                token = auth.login(self.conn, body.get("email") or "",
+                                   body.get("password") or "")
+            except auth.AuthError as e:
+                self._json_cookie(401 if "invalid" in str(e) else 429,
+                                  {"error": str(e)})
+                return True
+            user = auth.validate_session(self.conn, token)
+            self._json_cookie(200, {"user": {"email": user["email"],
+                                             "display_name": user["display_name"]}},
+                              self._session_cookie_value(token))
+            return True
+        if path == "/api/auth/logout" and self.command == "POST":
+            auth.delete_session(self.conn, self._session_token())
+            self._json_cookie(200, {"ok": True}, self._clear_cookie_value())
+            return True
+        return False
+
+    # ---- routing ----------------------------------------------------------
+
+    def _dispatch(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        params = {k: v[0] for k, v in
+                  urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+
+        if not self._host_allowed():
+            # The request body was not read; drop the connection rather
+            # than risk keep-alive desync on unread bytes.
+            self.close_connection = True
+            self._json(400, {"error": "untrusted Host header — this server "
+                                      "answers only to loopback at its bound port"})
+            return
+        if not self._origin_allowed():
+            self.close_connection = True   # body unread, same concern
+            self._json(403, {"error": "cross-origin state change refused"})
+            return
+
+        # API?
+        if path.startswith("/api/"):
+            try:
+                self._handle_api(path, params)
+            except ApiError as e:
+                self._json(e.status, {"error": e.message})
+            except Exception as e:  # noqa: BLE001 — convert to 500, log details
+                print(f"[http] internal error on {path}: {e!r}")
+                self._json(500, {"error": "internal error (see server console)"})
+            return
+
+        if self.command in ("GET", "HEAD"):
+            self._serve_static(path)
+        else:
+            self._json(405, {"error": "method not allowed"})
+
+    def _handle_api(self, path: str, params: dict) -> None:
+        body = self._read_json_body() if self.command in ("POST", "PUT") else {}
+
+        # Membership gate: everything except /api/auth/* and /api/meta
+        # requires a valid session cookie.
+        if path.startswith("/api/auth/"):
+            if self._handle_auth(path, body):
+                return
+            self._json(404, {"error": f"no route for {self.command} {path}"})
+            return
+        if not path.startswith(PUBLIC_API):
+            from . import auth
+            if auth.validate_session(self.conn, self._session_token()) is None:
+                self._json(401, {"error": "authentication required"})
+                return
+
+        # Special-cased routes that need extra path parts.
+        m = re.match(r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$", path)
+        if m and self.command == "POST":
+            status, payload = api._message_action(self.conn, int(m["id"]),
+                                                  m["action"], body)
+            self._json(status, payload)
+            return
+        m = re.match(r"^/api/import/(?P<kind>contacts|companies)$", path)
+        if m and self.command == "POST":
+            status, payload = api.import_csv(self.conn, params, body, m["kind"])
+            self._json(status, payload)
+            return
+        m = re.match(r"^/api/export/(?P<kind>contacts|companies)$", path)
+        if m and self.command == "GET":
+            status, payload = api.export_csv(self.conn, params, m["kind"])
+            if params.get("download"):
+                fname = payload["filename"]
+                self._send(200, payload["csv"].encode("utf-8"), "text/csv; charset=utf-8",
+                           {"Content-Disposition": f'attachment; filename="{fname}"'})
+            else:
+                self._json(status, payload)
+            return
+        m = re.match(r"^/api/reseed$", path)
+        if m and self.command == "POST":
+            # Non-destructive by design: seeds ONLY when every user-data
+            # table is empty; otherwise the database is untouched.
+            from . import seed as seedmod
+            seeded = seedmod.seed_if_empty(self.conn)
+            self._json(200, {
+                "seeded": seeded,
+                "note": ("Synthetic sample data created." if seeded else
+                         "Skipped: existing data found. Sample data is only "
+                         "loaded into an empty database; nothing was deleted "
+                         "or overwritten."),
+            })
+            return
+
+        for method, pattern, handler in ROUTES:
+            if self.command != method:
+                continue
+            m = re.match(pattern, path)
+            if not m:
+                continue
+            if handler is None:
+                continue  # special-cased above
+            kwargs = {k: int(v) for k, v in m.groupdict().items() if v is not None}
+            status, payload = handler(self.conn, params, body, **kwargs)
+            self._json(status, payload)
+            return
+        self._json(404, {"error": f"no route for {self.command} {path}"})
+
+    # ---- static files (traversal-safe) -------------------------------------
+
+    def _serve_static(self, path: str) -> None:
+        if path == "/" or path == "":
+            path = "/index.html"
+        # Decode percent-escapes, then strip query remnants.
+        rel = urllib.parse.unquote(path)
+        candidate = (self.web_root / rel.lstrip("/")).resolve()
+        root = self.web_root.resolve()
+        # Strict containment: resolved file must be strictly inside web root.
+        if root != candidate and root not in candidate.parents:
+            self._json(403, {"error": "path outside web root"})
+            return
+        if not candidate.is_file():
+            self._json(404, {"error": "not found"})
+            return
+        ctype = STATIC_TYPES.get(candidate.suffix.lower())
+        if ctype is None:
+            self._json(403, {"error": "file type not served"})
+            return
+        self._send(200, candidate.read_bytes(), ctype)
+
+    # ---- HTTP verbs ---------------------------------------------------------
+
+    def do_GET(self):
+        self._dispatch()
+
+    def do_HEAD(self):
+        self._dispatch()
+
+    def do_OPTIONS(self):
+        self._dispatch()
+
+    def do_POST(self):
+        self._dispatch()
+
+    def do_PUT(self):
+        self._dispatch()
+
+    def do_DELETE(self):
+        self._dispatch()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve(db_path=None, host: str = config.HOST, port: int = config.PORT):
+    conn = db.connect(db_path)
+    handler = type("BoundHandler", (Handler,), {"conn": conn,
+                                                "web_root": config.WEB_DIR})
+    httpd = Server((host, port), handler)
+    print(f"* Outreach running at http://{host}:{port}  (loopback only; "
+          f"Ctrl+C to stop)")
+    print("* No email is sent by this app; dispatch is a labeled simulation.")
+    return httpd
+
+
+def main():
+    config.ensure_dirs()
+    conn = db.connect()  # ensures schema + migrations run
+    # First run only: load the synthetic demo set into a completely empty
+    # database. Any existing data is never touched (see seed.seed_if_empty).
+    from . import seed as seedmod
+    if seedmod.seed_if_empty(conn):
+        print("* Loaded synthetic sample data into the empty database.")
+    conn.close()
+    httpd = serve()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n* stopped")
+
+
+if __name__ == "__main__":
+    main()

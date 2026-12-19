@@ -1,0 +1,705 @@
+"""Server tests: static serving, Host/Origin hardening, body limits, and
+end-to-end API behavior including stored-XSS and CSV-injection handling.
+
+Everything runs against a throwaway SQLite database inside a UNIQUE
+directory that the test itself creates via tempfile.mkdtemp (guaranteed
+not to pre-exist), so teardown can remove exactly that one directory and
+nothing else. All data is synthetic; hostile strings live only in the
+test database. No external network access.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from outreach import config, server as server_mod
+
+HOSTILE_NAME = '<script>alert("xss")</script> & Co'
+FORMULA = "=cmd|'/c calc'!A0"
+
+
+class ServerTestBase(unittest.TestCase):
+    def setUp(self):
+        # Exclusively created, unique inside the workspace: mkdtemp fails if
+        # the path exists, so this directory is ours alone and removing it
+        # can never delete pre-existing files.
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix=".outreach-test-",
+                                             dir=config.ROOT))
+        self.db_path = self.tmp_dir / "test.db"
+        self.httpd = server_mod.serve(db_path=self.db_path, port=0)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        self.cookie = None
+        if getattr(self, "AUTO_AUTH", True):
+            self._auth_default()
+
+    def _auth_default(self):
+        """Register the first member account and keep its session cookie.
+        The membership gate requires a session for all data endpoints."""
+        status, body, headers, _ = self.post("/api/auth/register", {
+            "email": "member@example.com", "password": "test-password-123",
+            "display_name": "Test Member"})
+        assert status == 200, f"auto-auth failed: {body}"
+        self.cookie = self._cookie_from(headers)
+
+    @staticmethod
+    def _cookie_from(headers):
+        set_cookie = headers.get("Set-Cookie", "")
+        return set_cookie.split(";")[0] if set_cookie else None
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        # Close the handler's sqlite connection to release the DB file.
+        try:
+            self.httpd.RequestHandlerClass.conn.close()
+        except Exception:
+            pass
+        # Remove ONLY the uniquely-created fixture directory. Guarded twice:
+        # it must sit inside the project root and carry our prefix.
+        if (self.tmp_dir.is_relative_to(config.ROOT)
+                and self.tmp_dir.name.startswith(".outreach-test-")):
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def request(self, method, path, body=None, headers=None, host=None,
+                want_raw=False):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            h = {"Content-Type": "application/json",
+                 "Host": host or f"127.0.0.1:{self.port}"}
+            if self.cookie is not None:
+                h.setdefault("Cookie", self.cookie)
+            h.update(headers or {})
+            payload = None
+            if body is not None:
+                payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+            conn.request(method, path, body=payload, headers=h)
+            resp = conn.getresponse()
+            data = resp.read()
+            ctype = resp.getheader("Content-Type") or ""
+            if want_raw:
+                return resp.status, data, dict(resp.getheaders()), ctype
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                parsed = None
+            return resp.status, parsed, dict(resp.getheaders()), ctype
+        finally:
+            conn.close()
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body=None, **kw):
+        return self.request("POST", path, body=body or {}, **kw)
+
+
+class StaticServingTest(ServerTestBase):
+    def test_index_served(self):
+        status, raw, headers, ctype = self.get("/", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn(b"Outreach", raw)
+
+    def test_css_and_js_served(self):
+        for path, marker in [("/css/app.css", b"--accent"),
+                             ("/js/app.js", b"function navigate")]:
+            status, raw, _, ctype = self.get(path, want_raw=True)
+            self.assertEqual(status, 200, path)
+            self.assertIn(marker, raw, path)
+
+    def test_traversal_plain_blocked(self):
+        status, body, _, _ = self.get("/../outreach/schema.sql")
+        self.assertIn(status, (400, 403), body)
+
+    def test_traversal_encoded_blocked(self):
+        status, body, _, _ = self.get("/%2e%2e/%2e%2e/outreach/schema.sql")
+        self.assertIn(status, (400, 403), body)
+
+    def test_traversal_backslash_blocked(self):
+        status, body, _, _ = self.get("/..%5coutreach%5cschema.sql")
+        self.assertIn(status, (400, 403, 404), body)
+
+    def test_absolute_ish_path_blocked(self):
+        status, body, _, _ = self.get("//etc/passwd")
+        self.assertIn(status, (400, 403, 404), body)
+
+    def test_unknown_extension_not_served(self):
+        status, _, _, _ = self.get("/schema.sql")
+        self.assertIn(status, (403, 404))
+
+    def test_missing_file_404(self):
+        status, _, _, _ = self.get("/nope.html")
+        self.assertEqual(status, 404)
+
+    def test_modal_initially_hidden_and_closable(self):
+        """Regression: the shipped CSS must re-hide .modal-backdrop when
+        [hidden] (author display:flex overrides the UA rule, which otherwise
+        leaves a blank modal stuck over the app on first load), the modal
+        element must ship with hidden, and the close/Escape paths must exist
+        in app.js. Source-level guard: full DOM behavior needs a browser."""
+        status, css, _, ctype = self.get("/css/app.css", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b".modal-backdrop[hidden]", css)
+        self.assertIn(b"display: none", css)
+        status, html, _, _ = self.get("/", want_raw=True)
+        self.assertIn(b'id="modal" hidden', html)
+        status, js, _, _ = self.get("/js/app.js", want_raw=True)
+        self.assertIn(b'function closeModal()', js)
+        self.assertIn(b'$("#modalClose").addEventListener', js)
+        self.assertIn(b'if (e.key === "Escape") closeModal()', js)
+
+    def test_detail_routes_and_review_action_wiring(self):
+        """Regression: singular detail routes (#/company/<id>, #/contact/<id>)
+        must be aliased to their list views (previously fell through to the
+        dashboard), and review-card action handlers must bind the message id
+        per card (previously ReferenceError 'mid' on Approve/Schedule/Skip).
+        Source-level guard; behavioral checks live in ApiFlowTest."""
+        status, js, _, _ = self.get("/js/app.js", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b"views.company = (el, arg) => views.companies(el, arg)", js)
+        self.assertIn(b"views.contact = (el, arg) => views.contacts(el, arg)", js)
+        self.assertIn(b"const mid = card.dataset.mid;", js)
+
+    def test_review_actions_end_to_end(self):
+        """Approve, Schedule, Edit-save, Skip and Bounce over the real HTTP
+        API, with revision/recipient bindings and the approval gate: an
+        unapproved draft cannot be scheduled (400) and stays in review;
+        only eligible approved drafts dispatch; skipped is final."""
+        self.post("/api/reseed")
+        status, camps, _, _ = self.get("/api/campaigns")
+        camp_id = camps["campaigns"][0]["id"]
+        # Neutralize quiet hours so send assertions are clock-independent.
+        status, _, _, _ = self.request(
+            "PUT", f"/api/campaigns/{camp_id}",
+            body={"quiet_start": "00:00", "quiet_end": "00:00"})
+        self.assertEqual(status, 200)
+        status, msgs, _, _ = self.get(
+            f"/api/messages?status=pending_approval&campaign_id={camp_id}")
+        pending = msgs["messages"]
+        self.assertGreaterEqual(len(pending), 4)
+        a, b, c, d = (m["id"] for m in pending[:4])
+        a_email = pending[0]["email"]
+        # Approve without bindings -> 400.
+        status, _, _, _ = self.post(f"/api/messages/{a}/approve", {})
+        self.assertEqual(status, 400)
+        # Edit requires expected_revision; without it -> 400.
+        status, _, _, _ = self.request(
+            "PUT", f"/api/messages/{a}",
+            body={"subject": "Edited subject", "body": "Edited body"})
+        self.assertEqual(status, 400)
+        # Correct edit: sticks, stays pending (editing != approving).
+        status, _, _, _ = self.request(
+            "PUT", f"/api/messages/{a}",
+            body={"subject": "Edited subject", "body": "Edited body",
+                  "expected_revision": 1})
+        self.assertEqual(status, 200)
+        status, m, _, _ = self.get(f"/api/messages/{a}")
+        self.assertEqual(m["subject"], "Edited subject")
+        self.assertEqual(m["status"], "pending_approval")
+        self.assertEqual(m["revision"], 2)
+        # Stale edit (revision 1 again) -> 409 refresh prompt.
+        status, err, _, _ = self.request(
+            "PUT", f"/api/messages/{a}",
+            body={"subject": "x", "body": "y", "expected_revision": 1})
+        self.assertEqual(status, 409)
+        self.assertIn("refresh", err["error"].lower())
+        # Approve with bindings (revision 2, seen recipient).
+        status, _, _, _ = self.post(f"/api/messages/{a}/approve",
+            body={"expected_revision": 2, "expected_recipient": a_email})
+        self.assertEqual(status, 200)
+        # Schedule the unapproved draft b -> 400, stays in review.
+        status, err, _, _ = self.post(f"/api/messages/{b}/schedule", {})
+        self.assertEqual(status, 400)
+        status, b0, _, _ = self.get(f"/api/messages/{b}")
+        self.assertEqual(b0["status"], "pending_approval")
+        # Approve b, then schedule with its revision -> 200; the future
+        # schedule holds it during dispatch.
+        status, _, _, _ = self.post(f"/api/messages/{b}/approve",
+            body={"expected_revision": 1, "expected_recipient": b0["email"]})
+        self.assertEqual(status, 200)
+        status, _, _, _ = self.post(f"/api/messages/{b}/schedule",
+            body={"expected_revision": 1})
+        self.assertEqual(status, 200)
+        # Skip c.
+        status, _, _, _ = self.post(f"/api/messages/{c}/reject", {})
+        self.assertEqual(status, 200)
+        status, c_after, _, _ = self.get(f"/api/messages/{c}")
+        self.assertEqual(c_after["status"], "skipped")  # skip is final
+        # Dispatch pass: a is sent; b held (future schedule); c stays skipped.
+        status, sim, _, _ = self.post(f"/api/campaigns/{camp_id}/simulate-send", {})
+        self.assertEqual(status, 200)
+        status, a_after, _, _ = self.get(f"/api/messages/{a}")
+        self.assertEqual(a_after["status"], "sent")
+        self.assertEqual(a_after["approved_recipient"], a_email)
+        status, b_after, _, _ = self.get(f"/api/messages/{b}")
+        self.assertEqual(b_after["status"], "scheduled")  # future -> held
+        # Stale approve (old revision) -> 409.
+        status, err, _, _ = self.post(f"/api/messages/{d}/approve",
+            body={"expected_revision": 99, "expected_recipient": pending[3]["email"]})
+        self.assertEqual(status, 409)
+        # Bounce flow: approve+dispatch d, bounce it -> suppression added,
+        # status bounced.
+        self.post(f"/api/messages/{d}/approve",
+                  body={"expected_revision": 1,
+                        "expected_recipient": pending[3]["email"]})
+        self.post(f"/api/campaigns/{camp_id}/simulate-send", {})
+        status, _, _, _ = self.post(f"/api/messages/{d}/bounced", {})
+        self.assertEqual(status, 200)
+        status, d_after, _, _ = self.get(f"/api/messages/{d}")
+        self.assertEqual(d_after["status"], "bounced")
+        status, sups, _, _ = self.get("/api/suppressions")
+        self.assertTrue(any(s["reason"] == "bounce" for s in sups["suppressions"]))
+
+    def test_evidence_hold_classification(self):
+        """Null, blank and whitespace evidence on approved rows must be HELD
+        by the dispatch pass (fail-closed, status untouched), and a recipient
+        change after approval holds the draft as recipient_changed — while
+        genuinely approved rows dispatch. Bad-evidence approved rows are
+        synthesized directly in the throwaway fixture DB (the API itself
+        can never produce them)."""
+        self.post("/api/reseed")
+        status, camps, _, _ = self.get("/api/campaigns")
+        camp_id = camps["campaigns"][0]["id"]
+        status, _, _, _ = self.request(
+            "PUT", f"/api/campaigns/{camp_id}",
+            body={"quiet_start": "00:00", "quiet_end": "00:00"})
+        self.assertEqual(status, 200)
+        status, msgs, _, _ = self.get(
+            f"/api/messages?status=pending_approval&campaign_id={camp_id}")
+        pending = msgs["messages"]
+        self.assertGreaterEqual(len(pending), 6)
+        ids = [m["id"] for m in pending[:6]]
+        emails = {m["id"]: m["email"] for m in pending[:6]}
+        # Approve two genuinely through the API.
+        for mid in ids[:2]:
+            status, _, _, _ = self.post(f"/api/messages/{mid}/approve",
+                body={"expected_revision": 1, "expected_recipient": emails[mid]})
+            self.assertEqual(status, 200)
+        # Synthesize evidence-corrupt APPROVED rows directly (legacy shape).
+        import sqlite3 as _sq
+        db = _sq.connect(self.db_path)
+        try:
+            db.execute("UPDATE messages SET status='approved', "
+                       "approved_at=NULL, approved_recipient=NULL WHERE id=?",
+                       (ids[2],))
+            db.execute("UPDATE messages SET status='approved', "
+                       "approved_at='', approved_recipient=NULL WHERE id=?",
+                       (ids[3],))
+            db.execute("UPDATE messages SET status='approved', "
+                       "approved_at=?, approved_recipient=NULL WHERE id=?",
+                       ("  \t\n ", ids[4]))
+            db.commit()
+        finally:
+            db.close()
+        # Pass 1: only the two genuine approvals dispatch; the three
+        # bad-evidence approved rows are held and LEFT UNCHANGED.
+        status, sim, _, _ = self.post(f"/api/campaigns/{camp_id}/simulate-send", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(sim["sent"], 2)
+        self.assertGreaterEqual(sim["held"].get("not_approved", 0), 3)
+        for mid in ids[2:5]:
+            status, m, _, _ = self.get(f"/api/messages/{mid}")
+            self.assertEqual(m["status"], "approved")  # held, not dispatched
+        # Approve a fresh draft, then change its contact's address: the
+        # binding no longer matches, so the pass holds it (recipient_changed)
+        # instead of sending to the new address.
+        status, _, _, _ = self.post(f"/api/messages/{ids[5]}/approve",
+            body={"expected_revision": 1, "expected_recipient": emails[ids[5]]})
+        self.assertEqual(status, 200)
+        db = _sq.connect(self.db_path)
+        try:
+            db.execute("UPDATE contacts SET email='moved@nowhere.example' "
+                       "WHERE email=?", (emails[ids[5]],))
+            db.commit()
+        finally:
+            db.close()
+        status, sim, _, _ = self.post(f"/api/campaigns/{camp_id}/simulate-send", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(sim["sent"], 0)
+        self.assertGreaterEqual(sim["held"].get("recipient_changed", 0), 1)
+        status, m, _, _ = self.get(f"/api/messages/{ids[5]}")
+        self.assertEqual(m["status"], "approved")  # held, unchanged
+
+    def test_head_request(self):
+        status, raw, headers, _ = self.request("HEAD", "/", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        # Content-Length matches what a GET would return.
+        status2, raw2, _, _ = self.get("/", want_raw=True)
+        self.assertEqual(int(headers["Content-Length"]), len(raw2))
+
+
+class HostOriginHardeningTest(ServerTestBase):
+    def test_get_with_untrusted_host_rejected(self):
+        status, body, _, _ = self.get("/", host=f"evil.example:{self.port}")
+        self.assertEqual(status, 400)
+        self.assertIn("Host", body["error"])
+
+    def test_get_without_host_rejected(self):
+        status, body, _, _ = self.request("GET", "/", headers={"Host": ""})
+        self.assertEqual(status, 400)
+
+    def test_post_with_mismatched_origin_rejected(self):
+        status, body, _, _ = self.post(
+            "/api/companies", {"name": "X"},
+            headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+    def test_post_with_origin_and_untrusted_host_rejected(self):
+        status, _, _, _ = self.post(
+            "/api/companies", {"name": "X"},
+            host=f"attacker.example:{self.port}",
+            headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(status, 400)
+
+    def test_post_without_origin_valid_host_ok(self):
+        status, body, _, _ = self.post("/api/companies", {"name": "Loop Co"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body.get("id"))
+
+    def test_post_with_matching_loopback_origin_ok(self):
+        status, _, _, _ = self.post(
+            "/api/companies", {"name": "Orig Co"},
+            headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(status, 200)
+
+    def test_post_with_localhost_origin_ok(self):
+        status, _, _, _ = self.post(
+            "/api/companies", {"name": "Local Co"},
+            headers={"Origin": f"http://localhost:{self.port}"})
+        self.assertEqual(status, 200)
+
+    def test_delete_with_foreign_origin_rejected(self):
+        cid = self.post("/api/companies", {"name": "Keep Co"})[1]["id"]
+        status, _, _, _ = self.request(
+            "DELETE", f"/api/companies/{cid}",
+            headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+
+class BodyLimitTest(ServerTestBase):
+    def test_oversized_body_413(self):
+        big = {"name": "x" * (1024 * 1024 + 100)}
+        status, body, _, _ = self.post("/api/companies", big)
+        self.assertEqual(status, 413)
+
+    def test_wrong_content_type_415(self):
+        status, _, _, _ = self.request(
+            "POST", "/api/companies", body=b"name=Nope",
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 415)
+
+    def test_invalid_json_400(self):
+        status, _, _, _ = self.request(
+            "POST", "/api/companies", body=b"{not json",
+            headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+
+    def test_non_object_json_400(self):
+        status, _, _, _ = self.request(
+            "POST", "/api/companies", body=b"[1,2,3]",
+            headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+
+
+class ApiFlowTest(ServerTestBase):
+    def test_seeded_empty_db_via_reseed(self):
+        status, body, _, _ = self.post("/api/reseed")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["seeded"])
+        # Second call must refuse (data exists) and change nothing.
+        status, body2, _, _ = self.post("/api/reseed")
+        self.assertFalse(body2["seeded"])
+        self.assertIn("Skipped", body2["note"])
+
+    def test_company_crud_and_filters(self):
+        self.post("/api/reseed")
+        status, body, _, _ = self.get("/api/companies?q=Northwind")
+        self.assertEqual(status, 200)
+        self.assertTrue(any("Northwind" in c["name"] for c in body["companies"]))
+
+    def test_stored_xss_stays_data_in_json(self):
+        """Hostile name is stored verbatim and served as JSON — never as HTML."""
+        status, body, headers, ctype = self.post(
+            "/api/companies", {"name": HOSTILE_NAME, "domain": "hostile.example"})
+        self.assertEqual(status, 200)
+        cid = body["id"]
+        status, body, headers, ctype = self.get(f"/api/companies/{cid}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["name"], HOSTILE_NAME)  # verbatim data
+        self.assertIn("application/json", ctype)
+        # The dashboard HTML shell itself contains no user data.
+        status, raw, _, ctype = self.get("/", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        self.assertNotIn(HOSTILE_NAME.encode(), raw)
+
+    def test_csv_export_sanitized_after_hostile_import(self):
+        csv_text = ("name,domain\n"
+                    f"{HOSTILE_NAME},hostile.example\n"
+                    f"{FORMULA} Co,formula.example\n")
+        status, r, _, _ = self.post("/api/import/companies", {"csv": csv_text})
+        self.assertEqual(status, 200)
+        self.assertEqual(r["created"], 2)
+        status, body, _, _ = self.get("/api/export/companies")
+        self.assertEqual(status, 200)
+        # Formula-prefixed cells are escaped with a leading apostrophe.
+        self.assertIn(f"'{FORMULA} Co", body["csv"])
+        # The <script> cell does not start with a formula character, so it is
+        # NOT apostrophe-escaped — but it IS quoted by the CSV writer and
+        # stored verbatim (data, not markup):
+        self.assertIn('<script>alert(""xss"")</script> & Co', body["csv"])
+        # Sweep: no exported line may begin with a live formula character.
+        self.assertFalse(any(
+            line.startswith(("=", "+", "@")) for line in body["csv"].splitlines()[1:]))
+
+    def test_csv_download_endpoint(self):
+        self.post("/api/reseed")
+        status, raw, headers, ctype = self.get("/api/export/contacts?download=1")
+        self.assertEqual(status, 200)
+        self.assertIn("text/csv", ctype)
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+
+    def test_input_limit_company_name_400(self):
+        status, body, _, _ = self.post("/api/companies", {"name": "x" * 300})
+        self.assertEqual(status, 400)
+
+    def test_invalid_email_400(self):
+        status, _, _, _ = self.post(
+            "/api/contacts", {"first_name": "Bad", "email": "not-an-email"})
+        self.assertEqual(status, 400)
+
+    def test_import_limits_enforced(self):
+        csv_text = "first_name,email\n" + "".join(
+            f"U{i},u{i}@x.example\n" for i in range(6000))  # > MAX_CSV_ROWS
+        status, r, _, _ = self.post("/api/import/contacts", {"csv": csv_text})
+        self.assertEqual(status, 200)
+        self.assertEqual(r["created"], 5000)
+        self.assertTrue(any("row limit" in w for w in r["warnings"]))
+
+    def test_full_outreach_flow_end_to_end(self):
+        """Import -> campaign -> generate -> approve -> simulate -> dashboard."""
+        self.post("/api/import/companies", {"csv": "name,domain\nFlow Co,flow.example\n"})
+        status, imp, _, _ = self.post(
+            "/api/import/contacts",
+            {"csv": "first_name,last_name,title,email,company_name\n"
+                    "Flow,Person,Ops Manager,flow.person@flow.example,Flow Co\n"})
+        self.assertEqual(status, 200)
+        # Zero-length quiet window keeps the send assertion deterministic.
+        status, camp, _, _ = self.post("/api/campaigns",
+                                       {"name": "Flow camp",
+                                        "quiet_start": "00:00", "quiet_end": "00:00"})
+        cid = camp["id"]
+        status, _, _, _ = self.request(
+            "PUT", f"/api/campaigns/{cid}",
+            body={"steps": [{"wait_days": 0, "subject": "Hi {{first_name}}",
+                             "body": "Check {{company}}"}]})
+        self.assertEqual(status, 200)
+        status, gen, _, _ = self.post(f"/api/campaigns/{cid}/generate", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(gen["created"], 1)
+        status, msgs, _, _ = self.get(f"/api/messages?status=pending_approval&campaign_id={cid}")
+        self.assertEqual(len(msgs["messages"]), 1)
+        draft = msgs["messages"][0]
+        status, _, _, _ = self.post(f"/api/messages/{draft['id']}/approve",
+            body={"expected_revision": draft["revision"],
+                  "expected_recipient": draft["email"]})
+        self.assertEqual(status, 200)
+        status, sim, _, _ = self.post(f"/api/campaigns/{cid}/simulate-send", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(sim["sent"], 1)
+        self.assertIn("SIMULATION ONLY", sim["note"])
+        status, dash, _, _ = self.get("/api/dashboard")
+        self.assertEqual(dash["metrics"]["funnel"]["sent"], 1)
+
+    def test_suppression_blocks_generation(self):
+        """A domain suppression blocks draft generation for that company's
+        contacts. Targeted at a company whose contacts have no seeded
+        drafts yet (seed drafts the first 24 contacts only; already-drafted
+        contacts would be skipped as already_exists instead)."""
+        self.post("/api/reseed")
+        # Find a company none of whose contacts have a draft yet.
+        status, msgs, _, _ = self.get("/api/messages?campaign_id="
+                                      + str(self.get("/api/campaigns")[1]["campaigns"][0]["id"]))
+        drafted = {m["contact_id"] for m in msgs["messages"]}
+        status, contacts, _, _ = self.get("/api/contacts")
+        target = None
+        by_company: dict[int, set[int]] = {}
+        for c in contacts["contacts"]:
+            by_company.setdefault(c["company_id"], set()).add(c["id"])
+        for company_id, cids in by_company.items():
+            if company_id and not (cids & drafted):
+                target = company_id
+                break
+        self.assertIsNotNone(target, "expected an undrafted company in seed data")
+        status, co, _, _ = self.get(f"/api/companies/{target}")
+        self.assertEqual(status, 200)
+        # Suppress the company's actual domain, then generate.
+        status, _, _, _ = self.post(
+            "/api/suppressions", {"domain": co["domain"], "reason": "opt_out"})
+        self.assertEqual(status, 200)
+        camp_id = self.get("/api/campaigns")[1]["campaigns"][0]["id"]
+        status, gen, _, _ = self.post(f"/api/campaigns/{camp_id}/generate", {})
+        self.assertEqual(status, 200)
+        suppressed_ids = {s["contact_id"] for s in gen["skipped"]
+                          if s["reason"] == "suppressed"}
+        self.assertTrue(suppressed_ids)
+        # Every contact of the suppressed company was skipped.
+        self.assertTrue(by_company[target] <= suppressed_ids)
+
+    def test_unknown_route_404(self):
+        status, _, _, _ = self.get("/api/definitely-not-a-route")
+        self.assertEqual(status, 404)
+
+    def test_meta_disclaimers(self):
+        status, body, _, _ = self.get("/api/meta")
+        self.assertEqual(status, 200)
+        self.assertIn("simulation", body["disclaimers"]["sending"].lower())
+        self.assertIn("not", body["disclaimers"]["verification"].lower())
+
+
+class AuthAndDomainTest(ServerTestBase):
+    """Membership login + sending-domain flows on a fresh server (no
+    auto-auth): 401 gating, first-account setup, cookie flags, members-only
+    registration, login lockout, logout, and the domain guidance API."""
+
+    AUTO_AUTH = False
+
+    def test_membership_flow(self):
+        # Unauthenticated data access is refused...
+        status, body, _, _ = self.get("/api/companies")
+        self.assertEqual(status, 401)
+        self.assertIn("authentication", body["error"])
+        status, _, _, _ = self.post("/api/reseed", {})
+        self.assertEqual(status, 401)
+        # ...while the shell and auth endpoints stay reachable.
+        status, _, _, ctype = self.get("/", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        status, st, _, _ = self.get("/api/auth/status")
+        self.assertEqual((status, st["has_users"]), (200, False))
+        # First account is created open; the cookie is HttpOnly + Strict.
+        status, body, headers, _ = self.post("/api/auth/register", {
+            "email": "Owner@example.com", "password": "long-enough-pass-1",
+            "display_name": "Owner"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["user"]["email"], "owner@example.com")
+        set_cookie = headers.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Strict", set_cookie)
+        self.cookie = self._cookie_from(headers)
+        status, me, _, _ = self.get("/api/auth/me")
+        self.assertEqual((status, me["user"]["display_name"]), (200, "Owner"))
+        # Now data endpoints work, and further members need a session.
+        status, _, _, _ = self.get("/api/companies")
+        self.assertEqual(status, 200)
+        self.cookie = None
+        status, err, _, _ = self.post("/api/auth/register", {
+            "email": "second@example.com", "password": "long-enough-pass-2"})
+        self.assertEqual(status, 400)
+        self.assertIn("members", err["error"])
+        # ...but a signed-in member can add one.
+        status, body, headers, _ = self.post("/api/auth/login", {
+            "email": "owner@example.com", "password": "long-enough-pass-1"})
+        self.assertEqual(status, 200)
+        self.cookie = self._cookie_from(headers)
+        status, _, _, _ = self.post("/api/auth/register", {
+            "email": "second@example.com", "password": "long-enough-pass-2"})
+        self.assertEqual(status, 200)
+        # Bad credentials are generic; the 5th failure locks (429).
+        self.cookie = None
+        for _ in range(4):
+            status, err, _, _ = self.post("/api/auth/login", {
+                "email": "second@example.com", "password": "wrong-password-x"})
+            self.assertEqual(status, 401)
+            self.assertEqual(err["error"], "invalid email or password")
+        status, err, _, _ = self.post("/api/auth/login", {
+            "email": "second@example.com", "password": "wrong-password-x"})
+        self.assertEqual(status, 429)
+        self.assertIn("locked", err["error"])
+        status, err, _, _ = self.post("/api/auth/login", {
+            "email": "second@example.com", "password": "long-enough-pass-2"})
+        self.assertEqual(status, 429)
+        self.assertIn("locked", err["error"])
+        # Unknown accounts give the same generic error (no enumeration).
+        status, err, _, _ = self.post("/api/auth/login", {
+            "email": "ghost@example.com", "password": "whatever-pass-xx"})
+        self.assertEqual((status, err["error"]),
+                         (401, "invalid email or password"))
+        # Logout kills the session server-side and clears the cookie.
+        status, body, headers, _ = self.post("/api/auth/login", {
+            "email": "owner@example.com", "password": "long-enough-pass-1"})
+        self.cookie = self._cookie_from(headers)
+        status, _, headers, _ = self.post("/api/auth/logout", {})
+        self.assertEqual(status, 200)
+        self.assertIn("Max-Age=0", headers.get("Set-Cookie", ""))
+        old_cookie = self.cookie
+        self.cookie = old_cookie
+        status, _, _, _ = self.get("/api/auth/me")
+        self.assertEqual(status, 401)   # server-side session is gone
+        self.cookie = None
+
+    def test_sending_domain_flow(self):
+        status, _, headers, _ = self.post("/api/auth/register", {
+            "email": "owner2@example.com", "password": "long-enough-pass-1"})
+        self.cookie = self._cookie_from(headers)
+        # Save domains; hostile/bogus values are rejected, never stored.
+        status, _, _, _ = self.post("/api/domains", {
+            "domain": "Example.COM.", "role": "sending"})
+        self.assertEqual(status, 200)
+        status, err, _, _ = self.post("/api/domains", {
+            "domain": "<script>alert(1)</script>", "role": "sending"})
+        self.assertEqual(status, 400)
+        status, err, _, _ = self.post("/api/domains", {
+            "domain": "https://x.example/a", "role": "sending"})
+        self.assertEqual(status, 400)
+        status, err, _, _ = self.post("/api/domains", {
+            "domain": "dup.example", "role": "weird"})
+        self.assertEqual(status, 400)
+        status, err, _, _ = self.post("/api/domains", {
+            "domain": "example.com", "role": "email"})
+        self.assertEqual(status, 400)   # duplicate after normalization
+        status, d, _, _ = self.get("/api/domains")
+        self.assertEqual([x["domain"] for x in d["domains"]], ["example.com"])
+        # Record guidance: shapes, warnings, honest notice.
+        status, rec, _, _ = self.get("/api/domain-records?domain=example.com"
+                                     + "&rua=reports%40example.com"
+                                     + "&provider=sendgrid")
+        self.assertEqual(status, 200)
+        self.assertIn("v=spf1 include:sendgrid.net -all", rec["records"]["spf"]["value"])
+        self.assertIn("rua=mailto:reports@example.com", rec["records"]["dmarc"]["value"])
+        self.assertIn("_domainkey.example.com", rec["records"]["dkim"]["record"])
+        self.assertFalse(rec["records"]["spf"]["warnings"])
+        self.assertTrue(rec["records"]["dkim"]["warnings"])
+        self.assertIn("NO DNS lookups", rec["notice"])
+        # Bare SPF (no provider) carries the do-not-publish warning.
+        status, rec2, _, _ = self.get("/api/domain-records?domain=example.com")
+        self.assertTrue(rec2["records"]["spf"]["warnings"])
+        # Hostile params are rejected, never interpolated into records.
+        for bad in ("domain=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+                    "domain=x.example&rua=not-an-email",
+                    "domain=x.example&provider=dropbear"):
+            status, _, _, _ = self.get("/api/domain-records?" + bad)
+            self.assertEqual(status, 400, bad)
+        # Remove works; unauthenticated domain access is gated.
+        did = d["domains"][0]["id"]
+        status, _, _, _ = self.request("DELETE", f"/api/domains/{did}")
+        self.assertEqual(status, 200)
+        status, d2, _, _ = self.get("/api/domains")
+        self.assertEqual(d2["domains"], [])
+        self.cookie = None
+        status, _, _, _ = self.get("/api/domains")
+        self.assertEqual(status, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

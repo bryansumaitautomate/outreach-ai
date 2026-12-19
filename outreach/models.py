@@ -1,0 +1,863 @@
+"""Data-access layer: all SQL lives here.
+
+Functions take an open sqlite3 connection as the first argument so they are
+easy to unit-test against an in-memory database. Higher layers (api.py,
+csv_io.py, seed.py) compose these.
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any
+
+from . import db as dbmod
+from . import personalize, scheduler, verify
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+# --------------------------------------------------------------------------
+# Events / activity
+# --------------------------------------------------------------------------
+
+def log_event(conn: sqlite3.Connection, type_: str, summary: str = "",
+              entity: str | None = None, meta: dict | None = None) -> int:
+    cur = conn.execute(
+        "INSERT INTO events (type, entity, summary, meta) VALUES (?,?,?,?)",
+        (type_, entity, summary, dbmod.dump_json(meta or {})),
+    )
+    dbmod.safe_commit(conn)
+    return int(cur.lastrowid)
+
+
+def recent_events(conn: sqlite3.Connection, limit: int = 15) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM events ORDER BY datetime(created_at) DESC, id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    out = dbmod.rows_to_list(rows)
+    for e in out:
+        e["meta"] = dbmod.load_json(e.get("meta"), {})
+    return out
+
+
+# --------------------------------------------------------------------------
+# Companies
+# --------------------------------------------------------------------------
+
+def list_companies(conn, q: str = "", industry: str = "", signal: str = "",
+                   limit: int = 500) -> list[dict]:
+    sql = "SELECT * FROM companies WHERE 1=1"
+    args: list[Any] = []
+    if q:
+        sql += " AND (name LIKE ? OR domain LIKE ? OR location LIKE ?)"
+        like = f"%{q}%"
+        args += [like, like, like]
+    if industry:
+        sql += " AND industry = ?"
+        args.append(industry)
+    sql += " ORDER BY name LIMIT ?"
+    args.append(limit)
+    rows = conn.execute(sql, args).fetchall()
+    out = dbmod.rows_to_list(rows)
+    for c in out:
+        c["signals"] = dbmod.load_json(c.get("signals"), [])
+    if signal:
+        out = [c for c in out if signal in c["signals"]]
+    # contact counts
+    counts = dict(conn.execute(
+        "SELECT company_id, COUNT(*) FROM contacts GROUP BY company_id"
+    ).fetchall())
+    for c in out:
+        c["contact_count"] = counts.get(c["id"], 0)
+    return out
+
+
+def get_company(conn, company_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
+    c = dbmod.row_to_dict(row)
+    if c:
+        c["signals"] = dbmod.load_json(c.get("signals"), [])
+    return c
+
+
+def upsert_company(conn, data: dict) -> int:
+    """Create or update a company.
+
+    Identity: an explicit ``id`` updates exactly that row (used by the
+    update API so partial payloads never duplicate or null-out fields when
+    the caller merges first); otherwise lookup is by (name, domain).
+    """
+    signals = data.get("signals", [])
+    if isinstance(signals, str):
+        signals = [s.strip() for s in signals.split(",") if s.strip()]
+    existing = None
+    if data.get("id"):
+        existing = conn.execute(
+            "SELECT id FROM companies WHERE id=?", (data["id"],)).fetchone()
+    if existing is None:
+        existing = conn.execute(
+            "SELECT id FROM companies WHERE name=? AND IFNULL(domain,'')=IFNULL(?, '')",
+            (data.get("name"), data.get("domain")),
+        ).fetchone()
+    fields = (
+        data.get("name"), data.get("domain"), data.get("industry"),
+        data.get("size"), data.get("location"), data.get("website"),
+        dbmod.dump_json(signals), data.get("notes"),
+    )
+    if existing:
+        cid = existing["id"]
+        conn.execute(
+            "UPDATE companies SET name=?,domain=?,industry=?,size=?,location=?,"
+            "website=?,signals=?,notes=? WHERE id=?",
+            (*fields, cid),
+        )
+    else:
+        cur = conn.execute(
+            "INSERT INTO companies (name,domain,industry,size,location,website,"
+            "signals,notes) VALUES (?,?,?,?,?,?,?,?)",
+            fields,
+        )
+        cid = int(cur.lastrowid)
+    dbmod.safe_commit(conn)
+    return cid
+
+
+def delete_company(conn, company_id: int) -> None:
+    conn.execute("DELETE FROM companies WHERE id=?", (company_id,))
+    dbmod.safe_commit(conn)
+
+
+def industries(conn) -> list[str]:
+    rows = conn.execute(
+        "SELECT DISTINCT industry FROM companies WHERE industry IS NOT NULL "
+        "AND industry<>'' ORDER BY industry"
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def all_signals(conn) -> list[str]:
+    seen: dict[str, int] = {}
+    for row in conn.execute("SELECT signals FROM companies"):
+        for s in dbmod.load_json(row[0], []):
+            seen[s] = seen.get(s, 0) + 1
+    return sorted(seen, key=lambda s: (-seen[s], s))
+
+
+# --------------------------------------------------------------------------
+# Contacts
+# --------------------------------------------------------------------------
+
+def list_contacts(conn, q: str = "", company_id: int | None = None,
+                  email_status: str = "", limit: int = 1000) -> list[dict]:
+    sql = (
+        "SELECT ct.*, co.name AS company_name, co.domain AS company_domain, "
+        "co.industry AS company_industry FROM contacts ct "
+        "LEFT JOIN companies co ON co.id = ct.company_id WHERE 1=1"
+    )
+    args: list[Any] = []
+    if q:
+        like = f"%{q}%"
+        sql += (" AND (ct.first_name LIKE ? OR ct.last_name LIKE ? OR "
+                "ct.email LIKE ? OR ct.title LIKE ? OR co.name LIKE ?)")
+        args += [like, like, like, like, like]
+    if company_id:
+        sql += " AND ct.company_id = ?"
+        args.append(company_id)
+    if email_status:
+        sql += " AND ct.email_status = ?"
+        args.append(email_status)
+    sql += " ORDER BY ct.first_name, ct.last_name LIMIT ?"
+    args.append(limit)
+    return dbmod.rows_to_list(conn.execute(sql, args).fetchall())
+
+
+def get_contact(conn, contact_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT ct.*, co.name AS company_name, co.industry AS company_industry, "
+        "co.location AS company_location FROM contacts ct "
+        "LEFT JOIN companies co ON co.id = ct.company_id WHERE ct.id=?",
+        (contact_id,),
+    ).fetchone()
+    return dbmod.row_to_dict(row)
+
+
+def upsert_contact(conn, data: dict) -> int:
+    email = verify.normalize(data.get("email"))
+    status = verify.classify(email).status if email else "unverified"
+    existing = None
+    if email:
+        existing = conn.execute("SELECT id FROM contacts WHERE email=?", (email,)).fetchone()
+    fields = (
+        data.get("company_id"), data.get("first_name"), data.get("last_name"),
+        data.get("title"), email or None, status, data.get("phone"),
+        data.get("linkedin"), data.get("location"),
+    )
+    if existing:
+        cid = existing["id"]
+        conn.execute(
+            "UPDATE contacts SET company_id=?,first_name=?,last_name=?,title=?,"
+            "email=?,email_status=?,phone=?,linkedin=?,location=? WHERE id=?",
+            (*fields, cid),
+        )
+    else:
+        cur = conn.execute(
+            "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
+            "email_status,phone,linkedin,location) VALUES (?,?,?,?,?,?,?,?,?)",
+            fields,
+        )
+        cid = int(cur.lastrowid)
+        log_event(conn, "contact_added",
+                  f"{data.get('first_name','')} {data.get('last_name','')}".strip(),
+                  entity=f"contact:{cid}")
+    dbmod.safe_commit(conn)
+    return cid
+
+
+def reverify_contact(conn, contact_id: int) -> dict:
+    c = get_contact(conn, contact_id)
+    if not c:
+        raise KeyError(contact_id)
+    res = verify.classify(c.get("email"))
+    conn.execute("UPDATE contacts SET email_status=? WHERE id=?", (res.status, contact_id))
+    dbmod.safe_commit(conn)
+    return {"status": res.status, "deliverability": res.deliverability,
+            "reasons": res.reasons}
+
+
+def delete_contact(conn, contact_id: int) -> None:
+    conn.execute("DELETE FROM contacts WHERE id=?", (contact_id,))
+    dbmod.safe_commit(conn)
+
+
+# --------------------------------------------------------------------------
+# Campaigns & sequence steps
+# --------------------------------------------------------------------------
+
+def list_campaigns(conn) -> list[dict]:
+    rows = conn.execute("SELECT * FROM campaigns ORDER BY id DESC").fetchall()
+    out = dbmod.rows_to_list(rows)
+    for c in out:
+        c["step_count"] = conn.execute(
+            "SELECT COUNT(*) FROM sequence_steps WHERE campaign_id=?", (c["id"],)
+        ).fetchone()[0]
+        c["message_count"] = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE campaign_id=?", (c["id"],)
+        ).fetchone()[0]
+    return out
+
+
+def get_campaign(conn, campaign_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+    c = dbmod.row_to_dict(row)
+    if not c:
+        return None
+    c["steps"] = dbmod.rows_to_list(conn.execute(
+        "SELECT * FROM sequence_steps WHERE campaign_id=? ORDER BY step_number",
+        (campaign_id,),
+    ).fetchall())
+    return c
+
+
+def create_campaign(conn, data: dict) -> int:
+    from . import config
+    d = config.DEFAULTS
+    cur = conn.execute(
+        "INSERT INTO campaigns (name,status,from_name,from_email,daily_limit,"
+        "quiet_start,quiet_end,approval_required) VALUES (?,?,?,?,?,?,?,?)",
+        (
+            data.get("name", "Untitled campaign"),
+            data.get("status", "draft"),
+            data.get("from_name"), data.get("from_email"),
+            int(data.get("daily_limit", d["daily_limit"])),
+            data.get("quiet_start", d["quiet_start"]),
+            data.get("quiet_end", d["quiet_end"]),
+            1 if data.get("approval_required", d["approval_required"]) else 0,
+        ),
+    )
+    cid = int(cur.lastrowid)
+    dbmod.safe_commit(conn)
+    log_event(conn, "campaign_created", data.get("name", ""), entity=f"campaign:{cid}")
+    return cid
+
+
+def update_campaign(conn, campaign_id: int, data: dict) -> None:
+    allowed = ["name", "status", "from_name", "from_email", "daily_limit",
+               "quiet_start", "quiet_end", "approval_required"]
+    sets, args = [], []
+    for k in allowed:
+        if k in data:
+            v = data[k]
+            if k == "approval_required":
+                v = 1 if v else 0
+            sets.append(f"{k}=?")
+            args.append(v)
+    if not sets:
+        return
+    args.append(campaign_id)
+    conn.execute(f"UPDATE campaigns SET {','.join(sets)} WHERE id=?", args)
+    dbmod.safe_commit(conn)
+
+
+def delete_campaign(conn, campaign_id: int) -> None:
+    conn.execute("DELETE FROM campaigns WHERE id=?", (campaign_id,))
+    dbmod.safe_commit(conn)
+
+
+def set_steps(conn, campaign_id: int, steps: list[dict]) -> None:
+    conn.execute("DELETE FROM sequence_steps WHERE campaign_id=?", (campaign_id,))
+    for i, s in enumerate(steps, start=1):
+        conn.execute(
+            "INSERT INTO sequence_steps (campaign_id,step_number,wait_days,subject,body)"
+            " VALUES (?,?,?,?,?)",
+            (campaign_id, i, int(s.get("wait_days", 0)),
+             s.get("subject", ""), s.get("body", "")),
+        )
+    dbmod.safe_commit(conn)
+
+
+# --------------------------------------------------------------------------
+# Message generation & review queue
+# --------------------------------------------------------------------------
+
+def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = None,
+                      step_number: int = 1) -> dict:
+    """Render step-N drafts for the given contacts (or all contacts).
+
+    Drafts start in 'pending_approval' (approval-by-default). Contacts that
+    are suppressed or lack a usable email are skipped and reported.
+    """
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        raise KeyError(campaign_id)
+    step = next((s for s in campaign["steps"] if s["step_number"] == step_number), None)
+    if not step:
+        raise ValueError(f"campaign has no step {step_number}")
+
+    if contact_ids:
+        wanted = set(contact_ids)
+        contacts = [c for c in list_contacts(conn, limit=100000)
+                    if c["id"] in wanted]
+    else:
+        contacts = list_contacts(conn, limit=100000)
+
+    sup_emails, sup_domains = suppression_sets(conn)
+    created, skipped = 0, []
+    for ct in contacts:
+        email = (ct.get("email") or "").strip().lower()
+        if not email:
+            skipped.append({"contact_id": ct["id"], "reason": "no_email"})
+            continue
+        if scheduler.is_suppressed(email, sup_emails, sup_domains):
+            skipped.append({"contact_id": ct["id"], "reason": "suppressed"})
+            continue
+        # Avoid duplicate draft for same (campaign, contact, step).
+        dup = conn.execute(
+            "SELECT id FROM messages WHERE campaign_id=? AND contact_id=? AND step_number=?",
+            (campaign_id, ct["id"], step_number),
+        ).fetchone()
+        if dup:
+            skipped.append({"contact_id": ct["id"], "reason": "already_exists"})
+            continue
+        company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
+        ctx = personalize.build_context(ct, company, campaign.get("from_name") or "")
+        rendered = personalize.render_message(step["subject"], step["body"], ctx)
+        conn.execute(
+            "INSERT INTO messages (campaign_id,contact_id,step_number,subject,body,"
+            "token_notes,status) VALUES (?,?,?,?,?,?, 'pending_approval')",
+            (campaign_id, ct["id"], step_number, rendered["subject"], rendered["body"],
+             dbmod.dump_json({"missing": rendered["missing_tokens"],
+                              "unknown": rendered["unknown_tokens"]})),
+        )
+        created += 1
+    dbmod.safe_commit(conn)
+    log_event(conn, "messages_generated",
+              f"{created} draft(s) for {campaign['name']}",
+              entity=f"campaign:{campaign_id}", meta={"created": created})
+    return {"created": created, "skipped": skipped}
+
+
+def list_messages(conn, status: str = "", campaign_id: int | None = None,
+                  limit: int = 500) -> list[dict]:
+    sql = (
+        "SELECT m.*, ct.first_name, ct.last_name, ct.email, ct.email_status, "
+        "co.name AS company_name, cp.name AS campaign_name "
+        "FROM messages m "
+        "JOIN contacts ct ON ct.id = m.contact_id "
+        "LEFT JOIN companies co ON co.id = ct.company_id "
+        "JOIN campaigns cp ON cp.id = m.campaign_id WHERE 1=1"
+    )
+    args: list[Any] = []
+    if status:
+        sql += " AND m.status = ?"
+        args.append(status)
+    if campaign_id:
+        sql += " AND m.campaign_id = ?"
+        args.append(campaign_id)
+    sql += " ORDER BY m.updated_at DESC, m.id DESC LIMIT ?"
+    args.append(limit)
+    out = dbmod.rows_to_list(conn.execute(sql, args).fetchall())
+    for m in out:
+        m["token_notes"] = dbmod.load_json(m.get("token_notes"), {})
+    return out
+
+
+def get_message(conn, message_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT m.*, ct.first_name, ct.last_name, ct.email, co.name AS company_name "
+        "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
+        "LEFT JOIN companies co ON co.id=ct.company_id WHERE m.id=?",
+        (message_id,),
+    ).fetchone()
+    m = dbmod.row_to_dict(row)
+    if m:
+        m["token_notes"] = dbmod.load_json(m.get("token_notes"), {})
+    return m
+
+
+class StaleReviewError(ValueError):
+    """The reviewer's screen no longer matches current state (content
+    revision or recipient changed). Surfaced as HTTP 409 with a refresh
+    prompt; the current values are named in the message."""
+
+
+_NON_TERMINAL_STATUSES = "('pending_approval','approved','scheduled')"
+
+
+def update_message_content(conn, message_id: int, subject: str, body: str,
+                           expected_revision: int) -> None:
+    """Edit a draft, bound to the revision the editor opened.
+
+    * Stale editor (revision changed meanwhile) -> StaleReviewError: no
+      edit lands blind.
+    * Changed content never inherits stale approval: evidence and the
+      recipient binding are cleared, the draft returns to pending_approval,
+      any schedule is cancelled, and revision is incremented (collision-
+      safe: the increment rides the same conditional UPDATE).
+    * Terminal states (sent/replied/bounced/skipped) are not editable.
+    """
+    cur = conn.execute(
+        "UPDATE messages SET subject=?, body=?, status='pending_approval', "
+        "approved_at=NULL, approved_recipient=NULL, scheduled_at=NULL, "
+        "revision=revision+1, updated_at=? "
+        "WHERE id=? AND revision=? AND status IN " + _NON_TERMINAL_STATUSES,
+        (subject, body, _now_iso(), message_id, expected_revision),
+    )
+    if cur.rowcount == 0:
+        conn.rollback()  # the failed UPDATE left an implicit txn: end it
+        raise StaleReviewError(
+            "message changed or closed since you opened it — refresh and retry")
+    dbmod.safe_commit(conn)
+    log_event(conn, "message_edited", entity=f"message:{message_id}")
+
+
+def _set_status(conn, message_id: int, status: str, **extra) -> None:
+    sets = ["status=?", "updated_at=?"]
+    args: list[Any] = [status, _now_iso()]
+    for k, v in extra.items():
+        sets.append(f"{k}=?")
+        args.append(v)
+    args.append(message_id)
+    conn.execute(f"UPDATE messages SET {','.join(sets)} WHERE id=?", args)
+    dbmod.safe_commit(conn)
+
+
+def approve_message(conn, message_id: int, expected_revision: int,
+                    expected_recipient: str) -> None:
+    """Grant approval evidence bound to BOTH the reviewed content revision
+    and the reviewed recipient address, atomically.
+
+    * Revision mismatch   -> StaleReviewError (refresh + re-review): a
+      stale review can never approve content it did not see.
+    * Recipient mismatch  -> StaleReviewError naming the CURRENT address:
+      if the contact's email changed after the review screen loaded, the
+      approval is refused instead of silently covering a different
+      recipient. Re-approval happens against the refreshed values.
+    * The conditional UPDATE makes the grant atomic — no check-then-write
+      race; concurrent edits/dispatches make it match nothing.
+    * Idempotent only for already-evidenced ELIGIBLE states at the matching
+      revision/recipient; terminal states are always refused.
+    """
+    with dbmod.atomic(conn):
+        row = conn.execute(
+            "SELECT m.status, m.approved_at, m.approved_recipient, m.revision, "
+            "ct.email AS current_email "
+            "FROM messages m JOIN contacts ct ON ct.id = m.contact_id "
+            "WHERE m.id=?", (message_id,)).fetchone()
+        if row is None:
+            raise ValueError("message not found")
+        current_email = (row["current_email"] or "").strip().lower()
+        expected_recipient = (expected_recipient or "").strip().lower()
+        if not current_email:
+            raise ValueError("contact has no email address to approve for")
+        if row["revision"] != expected_revision:
+            raise StaleReviewError(
+                "content changed since review — refresh the review queue "
+                "and re-review")
+        if current_email != expected_recipient:
+            raise StaleReviewError(
+                f"recipient changed since review — it is now "
+                f"{current_email}; refresh and re-review")
+        if row["status"] not in ("pending_approval", "approved", "scheduled"):
+            raise ValueError(
+                f"message in status '{row['status']}' cannot be approved")
+        now = _now_iso()
+        cur = conn.execute(
+            "UPDATE messages SET "
+            "  status = CASE WHEN status='pending_approval' THEN 'approved' "
+            "           ELSE status END, "
+            "  approved_at=?, approved_recipient=?, updated_at=? "
+            "WHERE id=? AND revision=? AND status IN "
+            + _NON_TERMINAL_STATUSES,
+            (now, expected_recipient, now, message_id, expected_revision),
+        )
+        if cur.rowcount == 0:
+            # Same-connection writes are serialized, so this is defensive.
+            raise StaleReviewError(
+                "message state changed during approval — refresh and retry")
+    log_event(conn, "message_approved", entity=f"message:{message_id}")
+
+
+def reject_message(conn, message_id: int) -> None:
+    """Skip a draft. Conditional: can never overwrite a dispatched or
+    otherwise terminal state (sent/replied/bounced/skipped)."""
+    cur = conn.execute(
+        "UPDATE messages SET status='skipped', updated_at=? "
+        "WHERE id=? AND status IN " + _NON_TERMINAL_STATUSES,
+        (_now_iso(), message_id),
+    )
+    if cur.rowcount == 0:
+        conn.rollback()  # end the implicit txn the failed UPDATE opened
+        raise ValueError(
+            "message was already dispatched or closed — cannot skip")
+    dbmod.safe_commit(conn)
+    log_event(conn, "message_skipped", entity=f"message:{message_id}")
+
+
+def schedule_message(conn, message_id: int, when_iso: str,
+                     expected_revision: int) -> None:
+    """Atomically transition approved -> scheduled, bound to the revision.
+
+    Only a row that is currently 'approved' WITH evidence at the expected
+    revision becomes 'scheduled'. Scheduling can never apply to an
+    unapproved draft, invent evidence, or land on content changed since
+    approval — a concurrent edit/dispatch makes the UPDATE match nothing
+    and the scheduling is refused.
+    """
+    cur = conn.execute(
+        "UPDATE messages SET status='scheduled', scheduled_at=?, updated_at=? "
+        "WHERE id=? AND status='approved' AND approved_at IS NOT NULL "
+        "AND revision=?",
+        (when_iso, _now_iso(), message_id, expected_revision),
+    )
+    if cur.rowcount == 0:
+        conn.rollback()  # end the implicit txn the failed UPDATE opened
+        raise ValueError(
+            "scheduling requires approval of the current revision — the "
+            "draft stays in review")
+    dbmod.safe_commit(conn)
+    log_event(conn, "message_scheduled", entity=f"message:{message_id}")
+
+
+def mark_replied(conn, message_id: int) -> None:
+    """Record a reply. Conditional: only a dispatched ('sent') message can
+    become replied — never a live draft or another terminal state."""
+    cur = conn.execute(
+        "UPDATE messages SET status='replied', updated_at=? "
+        "WHERE id=? AND status='sent'",
+        (_now_iso(), message_id),
+    )
+    if cur.rowcount == 0:
+        conn.rollback()  # end the implicit txn the failed UPDATE opened
+        raise ValueError("only a sent message can be marked replied")
+    dbmod.safe_commit(conn)
+    log_event(conn, "message_replied", entity=f"message:{message_id}")
+
+
+def record_bounce(conn, message_id: int) -> None:
+    """Bounce safeguard — atomic and recipient-bound.
+
+    Restricted to 'sent' messages WITH recipient evidence: the suppressed
+    address is approved_recipient — the exact address the dispatched
+    message actually covered — never the contact's current address, which
+    may have changed since the send. Legacy sent rows without evidence are
+    refused (fail-closed; suppress manually if needed). Sibling drafts are
+    skipped only when they still target that same recipient address. The
+    status change, the suppression, and the sibling skips commit together
+    or not at all; a failure partway rolls the whole unit back.
+    """
+    with dbmod.atomic(conn):
+        msg = get_message(conn, message_id)
+        if msg is None:
+            raise ValueError("message not found")
+        # Validate BOTH evidence values in Python (strip-based, so tabs and
+        # newlines count as blank too — SQLite TRIM only removes spaces)
+        # BEFORE any mutation. Blank/whitespace evidence is treated as
+        # missing and refused.
+        approved_at = (msg.get("approved_at") or "").strip()
+        recipient = (msg.get("approved_recipient") or "").strip().lower()
+        if not approved_at or not recipient:
+            raise ValueError(
+                "bounce requires a sent message with non-blank recipient "
+                "evidence — suppress the address manually if needed")
+        cur = conn.execute(
+            "UPDATE messages SET status='bounced', updated_at=? "
+            "WHERE id=? AND status='sent'",
+            (_now_iso(), message_id),
+        )
+        if cur.rowcount == 0:
+            raise ValueError(
+                "bounce requires a sent message with recipient evidence — "
+                "suppress the address manually if needed")
+        add_suppression(conn, email=recipient, reason="bounce",
+                        note=f"auto from message {message_id}")
+        # Stop other not-yet-dispatched drafts to the SAME recipient only;
+        # drafts to a since-changed address are not implicated by this bounce.
+        conn.execute(
+            "UPDATE messages SET status='skipped', updated_at=? "
+            "WHERE contact_id=? AND status IN "
+            "('pending_approval','approved','scheduled') "
+            "AND EXISTS (SELECT 1 FROM contacts ct WHERE ct.id=messages.contact_id "
+            "            AND LOWER(IFNULL(ct.email,''))=LOWER(?))",
+            (_now_iso(), msg["contact_id"], recipient),
+        )
+        log_event(conn, "message_bounced", entity=f"message:{message_id}")
+
+
+def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
+                         evaluated_revision: int, when_iso: str) -> bool:
+    """Conditionally mark one evaluated message as simulated-sent.
+
+    The UPDATE re-binds the evaluated status AND revision: if anything
+    changed after evaluation (concurrent edit, schedule, dispatch), it
+    matches nothing and the caller counts the message as held — a stale
+    snapshot can never be marked sent. Blank-evidence rows never reach
+    this point: scheduler.evaluate's strip-based check holds them first.
+    """
+    cur = conn.execute(
+        "UPDATE messages SET status='sent', sent_at=?, updated_at=? "
+        "WHERE id=? AND status=? AND revision=? "
+        "AND approved_at IS NOT NULL",
+        (when_iso, _now_iso(), message_id, evaluated_status,
+         evaluated_revision),
+    )
+    return cur.rowcount == 1
+
+
+def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> dict:
+    """Simulate a send pass honoring all safeguards. Sends nothing externally.
+
+    Concurrency: the whole pass runs inside one atomic unit on this
+    connection. The candidate snapshot includes approval evidence
+    (approved_at), the bound recipient (approved_recipient), and the
+    content revision; each marking is a conditional UPDATE re-checked
+    against that snapshot, so an edit or schedule change that slips in
+    cannot be marked sent (it is counted as held 'stale_state'). New
+    suppressions from other connections cannot commit mid-pass: the write
+    lock is held for the whole unit.
+
+    Returns which messages were 'sent' and which were held and why.
+    """
+    now = now or datetime.now()
+    with dbmod.atomic(conn):
+        # Campaign configuration (limits, quiet hours) is read INSIDE the
+        # transaction: the write lock is held for the whole pass, so a
+        # concurrent settings change on another connection cannot commit
+        # mid-pass (it blocks/busies), and this pass uses one consistent
+        # configuration snapshot.
+        campaign = get_campaign(conn, campaign_id)
+        if not campaign:
+            raise KeyError(campaign_id)
+        today = now.date().isoformat()
+        already = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE campaign_id=? AND status='sent' "
+            "AND substr(IFNULL(sent_at,''),1,10)=?",
+            (campaign_id, today),
+        ).fetchone()[0]
+
+        # Snapshot includes the evidence the scheduler requires.
+        msgs = conn.execute(
+            "SELECT m.id, m.status, m.approved_at, m.approved_recipient, "
+            "       m.revision, m.scheduled_at, ct.email AS email "
+            "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
+            "WHERE m.campaign_id=? AND m.status IN "
+            "('approved','scheduled','pending_approval')",
+            (campaign_id,),
+        ).fetchall()
+        msgs = [dict(r) for r in msgs]
+        sup_emails, sup_domains = suppression_sets(conn)
+
+        decisions = scheduler.evaluate(
+            msgs, now=now,
+            quiet_start=campaign["quiet_start"], quiet_end=campaign["quiet_end"],
+            daily_limit=campaign["daily_limit"], already_sent_today=already,
+            suppressed_emails=sup_emails, suppressed_domains=sup_domains,
+        )
+        by_id = {m["id"]: m for m in msgs}
+        sent, held = 0, {}
+        when_iso = now.replace(microsecond=0).isoformat()
+        for d in decisions:
+            if not d.sendable:
+                held[d.reason] = held.get(d.reason, 0) + 1
+                continue
+            m = by_id[d.message_id]
+            # Recipient binding: the current address must still be the one
+            # the reviewer approved for.
+            if m.get("approved_recipient") != (m.get("email") or "").strip().lower():
+                held["recipient_changed"] = held.get("recipient_changed", 0) + 1
+                continue
+            if _mark_simulated_sent(conn, d.message_id, m["status"],
+                                    m["revision"], when_iso):
+                log_event(conn, "message_sent", entity=f"message:{d.message_id}",
+                          meta={"simulated": True})
+                sent += 1
+            else:
+                held["stale_state"] = held.get("stale_state", 0) + 1
+    return {"sent": sent, "held": held, "simulated": True}
+
+
+# --------------------------------------------------------------------------
+# Suppressions
+# --------------------------------------------------------------------------
+
+def list_suppressions(conn) -> list[dict]:
+    return dbmod.rows_to_list(conn.execute(
+        "SELECT * FROM suppressions ORDER BY datetime(created_at) DESC"
+    ).fetchall())
+
+
+def add_suppression(conn, email: str = "", domain: str = "",
+                    reason: str = "manual", note: str = "") -> int:
+    email = verify.normalize(email) or None
+    domain = (domain or "").strip().lower() or None
+    if not email and not domain:
+        raise ValueError("email or domain required")
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO suppressions (email,domain,reason,note) VALUES (?,?,?,?)",
+        (email, domain, reason, note),
+    )
+    dbmod.safe_commit(conn)
+    if cur.lastrowid:
+        log_event(conn, "opt_out" if reason == "opt_out" else "suppression_added",
+                  email or domain or "", meta={"reason": reason})
+    return int(cur.lastrowid or 0)
+
+
+def remove_suppression(conn, suppression_id: int) -> None:
+    conn.execute("DELETE FROM suppressions WHERE id=?", (suppression_id,))
+    dbmod.safe_commit(conn)
+
+
+def suppression_sets(conn) -> tuple[set[str], set[str]]:
+    emails, domains = set(), set()
+    for row in conn.execute("SELECT email, domain FROM suppressions"):
+        if row["email"]:
+            emails.add(row["email"].strip().lower())
+        if row["domain"]:
+            domains.add(row["domain"].strip().lower())
+    return emails, domains
+
+
+# --------------------------------------------------------------------------
+# Meetings
+# --------------------------------------------------------------------------
+
+def list_meetings(conn, upcoming_only: bool = False, limit: int = 200) -> list[dict]:
+    sql = (
+        "SELECT mt.*, ct.first_name, ct.last_name, co.name AS company_name "
+        "FROM meetings mt "
+        "LEFT JOIN contacts ct ON ct.id=mt.contact_id "
+        "LEFT JOIN companies co ON co.id=mt.company_id WHERE 1=1"
+    )
+    args: list[Any] = []
+    if upcoming_only:
+        sql += " AND datetime(mt.scheduled_at) >= datetime('now') AND mt.status='scheduled'"
+    sql += " ORDER BY datetime(mt.scheduled_at) ASC LIMIT ?"
+    args.append(limit)
+    return dbmod.rows_to_list(conn.execute(sql, args).fetchall())
+
+
+def create_meeting(conn, data: dict) -> int:
+    contact_id = data.get("contact_id")
+    company_id = data.get("company_id")
+    if contact_id and not company_id:
+        # Derive the company from the contact so dashboard rows join
+        # cleanly instead of showing "—" when only a contact was given.
+        contact = get_contact(conn, contact_id)
+        if contact is None:
+            raise ValueError("contact not found")
+        company_id = contact.get("company_id")
+    cur = conn.execute(
+        "INSERT INTO meetings (contact_id,company_id,title,scheduled_at,status,notes)"
+        " VALUES (?,?,?,?,?,?)",
+        (contact_id, company_id, data.get("title"),
+         data["scheduled_at"], data.get("status", "scheduled"), data.get("notes")),
+    )
+    dbmod.safe_commit(conn)
+    mid = int(cur.lastrowid)
+    log_event(conn, "meeting_booked", data.get("title", "Meeting"), entity=f"meeting:{mid}")
+    return mid
+
+
+# --------------------------------------------------------------------------
+# Dashboard metrics
+# --------------------------------------------------------------------------
+
+def dashboard_metrics(conn) -> dict:
+    def scalar(sql, args=()):
+        return conn.execute(sql, args).fetchone()[0]
+
+    companies = scalar("SELECT COUNT(*) FROM companies")
+    contacts = scalar("SELECT COUNT(*) FROM contacts")
+    verified = scalar("SELECT COUNT(*) FROM contacts WHERE email_status='valid'")
+    campaigns_active = scalar("SELECT COUNT(*) FROM campaigns WHERE status='active'")
+
+    # Outreach funnel — real counts from the messages table.
+    def mcount(status):
+        return scalar("SELECT COUNT(*) FROM messages WHERE status=?", (status,))
+
+    funnel = {
+        "pending_approval": mcount("pending_approval"),
+        "approved": mcount("approved"),
+        "scheduled": mcount("scheduled"),
+        "sent": mcount("sent"),
+        "replied": mcount("replied"),
+        "bounced": mcount("bounced"),
+    }
+    meetings_upcoming = scalar(
+        "SELECT COUNT(*) FROM meetings WHERE datetime(scheduled_at) >= datetime('now') "
+        "AND status='scheduled'"
+    )
+    suppressed = scalar("SELECT COUNT(*) FROM suppressions")
+
+    # Derived rates over TOTAL DISPATCHED (sent + replied + bounced), not the
+    # current 'sent' bucket: replied/bounced messages leave 'sent', so dividing
+    # by live 'sent' would inflate rates (1 reply of 2 sends would read 100%).
+    dispatched = funnel["sent"] + funnel["replied"] + funnel["bounced"]
+    reply_rate = round(100.0 * funnel["replied"] / dispatched, 1) if dispatched else 0.0
+    bounce_rate = round(100.0 * funnel["bounced"] / dispatched, 1) if dispatched else 0.0
+
+    # 14-day activity series for the sparkline/bars (sent per day).
+    series = conn.execute(
+        "SELECT substr(created_at,1,10) AS day, COUNT(*) AS n FROM events "
+        "WHERE type='message_sent' AND datetime(created_at) >= datetime('now','-13 days') "
+        "GROUP BY day ORDER BY day"
+    ).fetchall()
+    sent_by_day = {r["day"]: r["n"] for r in series}
+
+    return {
+        "companies": companies,
+        "contacts": contacts,
+        "verified_contacts": verified,
+        "campaigns_active": campaigns_active,
+        "funnel": funnel,
+        "meetings_upcoming": meetings_upcoming,
+        "suppressed": suppressed,
+        "reply_rate": reply_rate,
+        "bounce_rate": bounce_rate,
+        "sent_by_day": sent_by_day,
+        "notice": "Metrics reflect local synthetic data. No email is actually sent; "
+                  "'sent' means a simulated dispatch pass.",
+    }

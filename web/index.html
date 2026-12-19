@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Outreach — Local Sales Workspace</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233b82f6'/%3E%3Cpath d='M8 11l8 6 8-6M8 11v10h16V11' stroke='%23fff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <button class="icon-btn nav-toggle" id="navToggle" aria-label="Toggle navigation" aria-expanded="false">
+    <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+  </button>
+  <div class="brand">
+    <svg viewBox="0 0 32 32" class="brand-mark" aria-hidden="true"><rect width="32" height="32" rx="7" class="brand-bg"/><path d="M8 11l8 6 8-6M8 11v10h16V11" class="brand-glyph"/></svg>
+    <span class="brand-name">Outreach</span>
+    <span class="brand-tag">local workspace</span>
+  </div>
+  <div class="topbar-spacer"></div>
+  <span class="sim-chip" title="This app never sends email. Dispatch actions are labeled local simulations.">
+    <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
+    Simulation mode — nothing is sent
+  </span>
+  <span class="user-chip" id="userChip" hidden></span>
+  <button class="btn sm" id="logoutBtn" hidden>Log out</button>
+</header>
+
+<div class="shell">
+  <nav class="sidenav" id="sidenav" aria-label="Main">
+    <a href="#/dashboard" class="nav-item" data-view="dashboard">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M3 13h8V3H3zM13 21h8v-8h-8zM13 3v6h8V3zM3 21h8v-4H3z"/></svg>
+      Dashboard
+    </a>
+    <a href="#/companies" class="nav-item" data-view="companies">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 21V5a2 2 0 012-2h8a2 2 0 012 2v16M4 21h16M16 9h4v12M8 7h2m-2 4h2m-2 4h2"/></svg>
+      Companies
+    </a>
+    <a href="#/contacts" class="nav-item" data-view="contacts">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M17 4.6a3.5 3.5 0 010 6.8M21.5 20a6.5 6.5 0 00-4.5-6.2"/></svg>
+      Contacts
+    </a>
+    <a href="#/campaigns" class="nav-item" data-view="campaigns">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 6h16M4 6v12h5l3-3v3h8V6M4 18l4.5-6 3.5 3"/></svg>
+      Campaigns
+    </a>
+    <a href="#/review" class="nav-item" data-view="review">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2zM9 17l2 2 4-4"/></svg>
+      Review queue <span class="badge" id="reviewBadge" hidden>0</span>
+    </a>
+    <a href="#/suppressions" class="nav-item" data-view="suppressions">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>
+      Suppressions
+    </a>
+    <a href="#/domain" class="nav-item" data-view="domain">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 010 18M12 3a15 15 0 000 18"/></svg>
+      Sending domain
+    </a>
+    <a href="#/data" class="nav-item" data-view="data">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 4h16v4H4zM4 10h7v10H4zM13 10h7M13 14h7M13 18h7"/></svg>
+      Import / Export
+    </a>
+    <div class="nav-section">Status</div>
+    <div class="nav-note">
+      <p><strong>Local &amp; synthetic.</strong> All data lives in a SQLite file in this workspace. Sample records are invented.</p>
+      <p><strong>Not implemented:</strong> real sending, MX/deliverability checks, contact enrichment, integrations. See <a href="#/roadmap">roadmap</a>.</p>
+    </div>
+  </nav>
+
+  <main class="main" id="main" tabindex="-1"></main>
+</div>
+
+<div class="toast-region" id="toasts" aria-live="polite"></div>
+<div class="modal-backdrop" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-head">
+      <h3 id="modalTitle"></h3>
+      <button class="icon-btn" id="modalClose" aria-label="Close">
+        <svg viewBox="0 0 24 24" class="ic"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<script src="/js/app.js"></script>
+</body>
+</html>

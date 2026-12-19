@@ -1,0 +1,544 @@
+"""JSON API handlers.
+
+Handlers receive (conn, params, body) and return (status, payload). The HTTP
+layer (server.py) performs routing, origin checks, size limits and static
+serving; this module owns validation and business logic.
+
+Validation policy: reject (HTTP 400) rather than silently truncate. Length
+caps keep the local DB sane; they are not a security boundary (the server is
+loopback-only) but a correctness/UX guard.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from . import config, csv_io, db as dbmod, models
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ---- validation helpers ---------------------------------------------------
+
+LIMITS = {
+    "name": 200, "first_name": 100, "last_name": 100, "title": 200,
+    "email": 254, "phone": 60, "linkedin": 300, "location": 200,
+    "domain": 253, "industry": 100, "size": 50, "website": 300,
+    "notes": 5000, "subject": 500, "body": 20000, "reason": 60, "note": 500,
+    "campaign_name": 200, "from_name": 120, "from_email": 254,
+}
+
+
+def req_str(body: dict, key: str, *, max_key: str | None = None) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, f"'{key}' is required")
+    cap = LIMITS.get(max_key or key, 500)
+    if len(value) > cap:
+        raise ApiError(400, f"'{key}' exceeds {cap} characters")
+    return value.strip()
+
+
+def opt_str(body: dict, key: str) -> str | None:
+    if key not in body or body[key] is None:
+        return None
+    if not isinstance(body[key], str):
+        raise ApiError(400, f"'{key}' must be a string")
+    cap = LIMITS.get(key, 500)
+    if len(body[key]) > cap:
+        raise ApiError(400, f"'{key}' exceeds {cap} characters")
+    return body[key].strip()
+
+
+def opt_int(body: dict, key: str, lo: int = 0, hi: int = 100000) -> int | None:
+    if key not in body or body[key] is None:
+        return None
+    try:
+        v = int(body[key])
+    except (TypeError, ValueError):
+        raise ApiError(400, f"'{key}' must be an integer")
+    if v < lo or v > hi:
+        raise ApiError(400, f"'{key}' must be between {lo} and {hi}")
+    return v
+
+
+# ---- handlers ---------------------------------------------------------------
+
+def meta(conn, params, body):
+    from . import __version__, personalize, verify
+    return 200, {
+        "app": "Outreach (local-first workspace)",
+        "version": __version__,
+        "disclaimers": {
+            "sending": "No email is sent. Dispatch is a clearly labeled local "
+                       "simulation so the workflow can be exercised safely.",
+            "verification": "Email checks are syntax-only heuristics. "
+                            "Deliverability is NOT verified (no network).",
+            "data": "All sample data is synthetic. Metrics reflect local data only.",
+        },
+        "template_tokens": personalize.KNOWN_TOKENS,
+        "email_statuses": ["unverified", "valid", "risky", "invalid"],
+        "verify_note": verify.classify.__doc__ or "",
+    }
+
+
+def dashboard(conn, params, body):
+    m = models.dashboard_metrics(conn)
+    return 200, {
+        "metrics": m,
+        "events": models.recent_events(conn, limit=12),
+        "upcoming_meetings": models.list_meetings(conn, upcoming_only=True, limit=6),
+        "review_queue_count": len(models.list_messages(conn, status="pending_approval",
+                                                       limit=10000)),
+    }
+
+
+def companies_list(conn, params, body):
+    return 200, {
+        "companies": models.list_companies(
+            conn,
+            q=params.get("q", ""), industry=params.get("industry", ""),
+            signal=params.get("signal", "")),
+        "industries": models.industries(conn),
+        "signals": models.all_signals(conn),
+    }
+
+
+def company_get(conn, params, body, company_id: int):
+    c = models.get_company(conn, company_id)
+    if not c:
+        raise ApiError(404, "company not found")
+    c["contacts"] = models.list_contacts(conn, company_id=company_id)
+    return 200, c
+
+
+def company_create(conn, params, body):
+    name = req_str(body, "name", max_key="campaign_name")
+    cid = models.upsert_company(conn, {
+        "name": name,
+        "domain": opt_str(body, "domain"),
+        "industry": opt_str(body, "industry"),
+        "size": opt_str(body, "size"),
+        "location": opt_str(body, "location"),
+        "website": opt_str(body, "website"),
+        "signals": body.get("signals") or [],
+        "notes": opt_str(body, "notes"),
+    })
+    models.log_event(conn, "company_added", name, entity=f"company:{cid}")
+    return 200, {"id": cid}
+
+
+def company_update(conn, params, body, company_id: int):
+    existing = models.get_company(conn, company_id)
+    if not existing:
+        raise ApiError(404, "company not found")
+    # Merge the patch over the CURRENT row first: a partial update must
+    # change only what was sent (upserting by name+domain alone could
+    # duplicate the row or null out unmentioned fields).
+    merged = {k: existing.get(k) for k in
+              ("name", "domain", "industry", "size", "location", "website",
+               "signals", "notes")}
+    for k in ("domain", "industry", "size", "location", "website", "notes"):
+        if k in body:
+            merged[k] = opt_str(body, k)
+    if "name" in body:
+        merged["name"] = req_str(body, "name", max_key="campaign_name")
+    if "signals" in body:
+        merged["signals"] = body.get("signals") or []
+    models.upsert_company(conn, {"id": company_id, **merged})
+    return 200, {"ok": True}
+
+
+def company_delete(conn, params, body, company_id: int):
+    models.delete_company(conn, company_id)
+    return 200, {"ok": True}
+
+
+def contacts_list(conn, params, body):
+    cid = params.get("company_id")
+    return 200, {"contacts": models.list_contacts(
+        conn, q=params.get("q", ""),
+        company_id=int(cid) if cid else None,
+        email_status=params.get("email_status", ""))}
+
+
+def contact_get(conn, params, body, contact_id: int):
+    c = models.get_contact(conn, contact_id)
+    if not c:
+        raise ApiError(404, "contact not found")
+    return 200, c
+
+
+def contact_create(conn, params, body):
+    from . import verify
+    first = req_str(body, "first_name")
+    email = opt_str(body, "email")
+    if email:
+        if verify.classify(email).status == "invalid":
+            raise ApiError(400, "email address is not syntactically valid")
+    cid = models.upsert_contact(conn, {
+        "company_id": opt_int(body, "company_id"),
+        "first_name": first,
+        "last_name": opt_str(body, "last_name"),
+        "title": opt_str(body, "title"),
+        "email": email,
+        "phone": opt_str(body, "phone"),
+        "linkedin": opt_str(body, "linkedin"),
+        "location": opt_str(body, "location"),
+    })
+    return 200, {"id": cid}
+
+
+def contact_update(conn, params, body, contact_id: int):
+    from . import verify
+    existing = models.get_contact(conn, contact_id)
+    if not existing:
+        raise ApiError(404, "contact not found")
+    data = {k: opt_str(body, k) for k in
+            ["last_name", "title", "phone", "linkedin", "location"] if k in body}
+    if "first_name" in body:
+        data["first_name"] = req_str(body, "first_name")
+    if "email" in body:
+        email = opt_str(body, "email")
+        if email and verify.classify(email).status == "invalid":
+            raise ApiError(400, "email address is not syntactically valid")
+        data["email"] = email
+    if "company_id" in body:
+        data["company_id"] = opt_int(body, "company_id")
+    merged = {**existing, **data}
+    models.upsert_contact(conn, merged)
+    return 200, {"ok": True}
+
+
+def contact_delete(conn, params, body, contact_id: int):
+    models.delete_contact(conn, contact_id)
+    return 200, {"ok": True}
+
+
+def contact_reverify(conn, params, body, contact_id: int):
+    try:
+        result = models.reverify_contact(conn, contact_id)
+    except KeyError:
+        raise ApiError(404, "contact not found")
+    result["note"] = ("Syntax-only check. Deliverability is not verified "
+                      "(no network in this build).")
+    return 200, result
+
+
+def campaigns_list(conn, params, body):
+    return 200, {"campaigns": models.list_campaigns(conn)}
+
+
+def campaign_get(conn, params, body, campaign_id: int):
+    c = models.get_campaign(conn, campaign_id)
+    if not c:
+        raise ApiError(404, "campaign not found")
+    return 200, c
+
+
+def campaign_create(conn, params, body):
+    name = req_str(body, "name", max_key="campaign_name")
+    from_email = opt_str(body, "from_email")
+    if from_email and "@" not in from_email:
+        raise ApiError(400, "'from_email' must contain '@'")
+    cid = models.create_campaign(conn, {
+        "name": name,
+        "from_name": opt_str(body, "from_name"),
+        "from_email": from_email,
+        "daily_limit": opt_int(body, "daily_limit", lo=1, hi=2000) or config.DEFAULTS["daily_limit"],
+        "quiet_start": opt_str(body, "quiet_start") or config.DEFAULTS["quiet_start"],
+        "quiet_end": opt_str(body, "quiet_end") or config.DEFAULTS["quiet_end"],
+    })
+    if isinstance(body.get("steps"), list):
+        _validate_steps(body["steps"])
+        models.set_steps(conn, cid, body["steps"])
+    return 200, {"id": cid}
+
+
+def _validate_steps(steps) -> None:
+    if not isinstance(steps, list) or not (1 <= len(steps) <= 10):
+        raise ApiError(400, "campaign needs 1-10 steps")
+    for i, s in enumerate(steps, 1):
+        if not isinstance(s, dict):
+            raise ApiError(400, f"step {i} must be an object")
+        subj = s.get("subject", "")
+        body_ = s.get("body", "")
+        if len(subj) > LIMITS["subject"]:
+            raise ApiError(400, f"step {i} subject exceeds {LIMITS['subject']} chars")
+        if len(body_) > LIMITS["body"]:
+            raise ApiError(400, f"step {i} body exceeds {LIMITS['body']} chars")
+        wd = s.get("wait_days", 0)
+        if not isinstance(wd, int) or not (0 <= wd <= 90):
+            raise ApiError(400, f"step {i} wait_days must be 0-90")
+
+
+def campaign_update(conn, params, body, campaign_id: int):
+    existing = models.get_campaign(conn, campaign_id)
+    if not existing:
+        raise ApiError(404, "campaign not found")
+    data: dict = {}
+    if "name" in body:
+        data["name"] = req_str(body, "name", max_key="campaign_name")
+    for k in ["from_name", "from_email", "quiet_start", "quiet_end"]:
+        if k in body:
+            data[k] = opt_str(body, k)
+    if "daily_limit" in body:
+        data["daily_limit"] = opt_int(body, "daily_limit", lo=1, hi=2000)
+    if "approval_required" in body:
+        data["approval_required"] = 1 if body["approval_required"] else 0
+    if "status" in body:
+        if body["status"] not in ("draft", "active", "paused"):
+            raise ApiError(400, "status must be draft|active|paused")
+        data["status"] = body["status"]
+    models.update_campaign(conn, campaign_id, data)
+    if isinstance(body.get("steps"), list):
+        _validate_steps(body["steps"])
+        models.set_steps(conn, campaign_id, body["steps"])
+    return 200, {"ok": True}
+
+
+def campaign_delete(conn, params, body, campaign_id: int):
+    models.delete_campaign(conn, campaign_id)
+    return 200, {"ok": True}
+
+
+def campaign_generate(conn, params, body, campaign_id: int):
+    step = opt_int(body, "step_number", lo=1, hi=10) or 1
+    ids = body.get("contact_ids")
+    if ids is not None and not (isinstance(ids, list) and
+                                all(isinstance(i, int) for i in ids) and
+                                len(ids) <= 5000):
+        raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
+    try:
+        result = models.generate_messages(conn, campaign_id,
+                                          contact_ids=ids, step_number=step)
+    except KeyError:
+        raise ApiError(404, "campaign not found")
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    result["note"] = "Drafts were created in pending_approval (approval-by-default)."
+    return 200, result
+
+
+def campaign_simulate_send(conn, params, body, campaign_id: int):
+    """Explicitly a simulation. Sends nothing; flips approved->sent locally."""
+    try:
+        result = models.run_send_simulation(conn, campaign_id)
+    except KeyError:
+        raise ApiError(404, "campaign not found")
+    result["note"] = ("SIMULATION ONLY — no email left this machine. "
+                      "Message statuses were updated locally.")
+    models.log_event(conn, "send_simulated",
+                     f"campaign {campaign_id}: {result['sent']} simulated send(s)",
+                     entity=f"campaign:{campaign_id}", meta={"simulated": True})
+    return 200, result
+
+
+def messages_list(conn, params, body):
+    return 200, {"messages": models.list_messages(
+        conn, status=params.get("status", ""),
+        campaign_id=int(params["campaign_id"]) if params.get("campaign_id") else None)}
+
+
+def message_get(conn, params, body, message_id: int):
+    m = models.get_message(conn, message_id)
+    if not m:
+        raise ApiError(404, "message not found")
+    return 200, m
+
+
+def _expected_revision(body: dict) -> int:
+    rev = opt_int(body, "expected_revision", lo=1, hi=10 ** 9)
+    if rev is None:
+        raise ApiError(400, "'expected_revision' is required — reload the "
+                            "review queue and retry")
+    return rev
+
+
+def message_update(conn, params, body, message_id: int):
+    m = models.get_message(conn, message_id)
+    if not m:
+        raise ApiError(404, "message not found")
+    subject = req_str(body, "subject")
+    body_text = body.get("body")
+    if not isinstance(body_text, str) or not body_text.strip():
+        raise ApiError(400, "'body' is required")
+    if len(subject) > LIMITS["subject"] or len(body_text) > LIMITS["body"]:
+        raise ApiError(400, "subject or body exceeds length limits")
+    rev = _expected_revision(body)
+    try:
+        models.update_message_content(conn, message_id, subject, body_text, rev)
+    except models.StaleReviewError as e:
+        raise ApiError(409, str(e))
+    return 200, {"ok": True}
+
+
+def _message_action(conn, message_id: int, action: str, body: dict):
+    msg = models.get_message(conn, message_id)
+    if not msg:
+        raise ApiError(404, "message not found")
+    try:
+        if action == "approve":
+            # Approval binds to BOTH the reviewed revision and the reviewed
+            # recipient, verified atomically against current state; stale
+            # reviews get 409 + refresh prompt.
+            rev = _expected_revision(body)
+            recipient = opt_str(body, "expected_recipient")
+            if not recipient:
+                raise ApiError(400, "'expected_recipient' is required — "
+                                    "reload the review queue and retry")
+            models.approve_message(conn, message_id, rev, recipient)
+        elif action == "reject":
+            models.reject_message(conn, message_id)
+        elif action == "replied":
+            models.mark_replied(conn, message_id)
+        elif action == "bounced":
+            models.record_bounce(conn, message_id)
+        elif action == "schedule":
+            # Approval-by-default: scheduling is a downstream step, never a
+            # substitute for approval. The data layer refuses unapproved or
+            # stale-revision scheduling; an unapproved draft stays visible
+            # and actionable in the review queue.
+            rev = _expected_revision(body)
+            when = (datetime.now() + timedelta(minutes=30)).isoformat(timespec="seconds")
+            models.schedule_message(conn, message_id, when, rev)
+        else:
+            raise ApiError(404, "unknown action")
+    except models.StaleReviewError as e:
+        raise ApiError(409, str(e))
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    return 200, {"ok": True}
+
+
+def suppressions_list(conn, params, body):
+    return 200, {"suppressions": models.list_suppressions(conn)}
+
+
+def suppressions_create(conn, params, body):
+    email = (opt_str(body, "email") or "").lower()
+    domain = (opt_str(body, "domain") or "").lower()
+    if not email and not domain:
+        raise ApiError(400, "provide 'email' or 'domain'")
+    if email and "@" not in email:
+        raise ApiError(400, "'email' must contain '@'")
+    sid = models.add_suppression(conn, email=email, domain=domain,
+                                 reason=opt_str(body, "reason") or "manual",
+                                 note=opt_str(body, "note") or "")
+    return 200, {"id": sid}
+
+
+def suppressions_delete(conn, params, body, suppression_id: int):
+    models.remove_suppression(conn, suppression_id)
+    return 200, {"ok": True}
+
+
+def meetings_list(conn, params, body):
+    return 200, {"meetings": models.list_meetings(conn)}
+
+
+def meetings_create(conn, params, body):
+    title = req_str(body, "title", max_key="campaign_name")
+    when = req_str(body, "scheduled_at", max_key="domain")
+    try:
+        datetime.fromisoformat(when)
+    except ValueError:
+        raise ApiError(400, "'scheduled_at' must be an ISO datetime")
+    contact_id = opt_int(body, "contact_id")
+    company_id = opt_int(body, "company_id")
+    if not contact_id and not company_id:
+        raise ApiError(400, "provide 'contact_id' or 'company_id'")
+    status = opt_str(body, "status") or "scheduled"
+    if status not in ("scheduled", "completed", "no_show", "canceled"):
+        raise ApiError(400, "'status' must be scheduled|completed|no_show|canceled")
+    try:
+        mid = models.create_meeting(conn, {"title": title, "scheduled_at": when,
+                                           "contact_id": contact_id,
+                                           "company_id": company_id,
+                                           "status": status,
+                                           "notes": opt_str(body, "notes")})
+    except ValueError:
+        raise ApiError(404, "contact not found")
+    return 200, {"id": mid}
+
+
+def events_list(conn, params, body):
+    return 200, {"events": models.recent_events(conn, limit=100)}
+
+
+# ---- Sending domains --------------------------------------------------------
+
+def domains_list(conn, params, body):
+    rows = conn.execute(
+        "SELECT * FROM sending_domains ORDER BY role, domain").fetchall()
+    return 200, {"domains": [dict(r) for r in rows]}
+
+
+def domain_create(conn, params, body):
+    from . import domainhealth
+    domain = req_str(body, "domain", max_key="domain")
+    ok, reason = domainhealth.validate_domain(domain)
+    if not ok:
+        raise ApiError(400, reason)
+    role = body.get("role") or "sending"
+    if role not in ("email", "sending"):
+        raise ApiError(400, "role must be 'email' or 'sending'")
+    import sqlite3
+    try:
+        conn.execute("INSERT INTO sending_domains (domain, role, notes) "
+                     "VALUES (?,?,?)",
+                     (domainhealth.normalize_domain(domain), role,
+                      opt_str(body, "notes")))
+        dbmod.safe_commit(conn)
+    except sqlite3.IntegrityError:
+        raise ApiError(400, "domain already saved")
+    return 200, {"ok": True}
+
+
+def domain_delete(conn, params, body, domain_id: int):
+    conn.execute("DELETE FROM sending_domains WHERE id=?", (domain_id,))
+    dbmod.safe_commit(conn)
+    return 200, {"ok": True}
+
+
+def domain_records(conn, params, body):
+    """Guidance templates for SPF/DKIM/DMARC. No DNS lookups — see notice."""
+    from . import domainhealth
+    try:
+        result = domainhealth.build_records(
+            params.get("domain", ""), rua=params.get("rua") or None,
+            provider=params.get("provider") or None)
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    return 200, result
+
+
+# ---- CSV -------------------------------------------------------------------
+
+MAX_CSV_BODY = 2 * 1024 * 1024  # 2 MiB cap on uploaded CSV text
+
+
+def import_csv(conn, params, body, kind: str):
+    text = body.get("csv")
+    if not isinstance(text, str):
+        raise ApiError(400, "'csv' text is required")
+    if len(text.encode("utf-8")) > MAX_CSV_BODY:
+        raise ApiError(413, f"CSV larger than {MAX_CSV_BODY // 1024 // 1024} MiB")
+    result = (csv_io.import_contacts(conn, text) if kind == "contacts"
+              else csv_io.import_companies(conn, text))
+    models.log_event(conn, f"csv_import_{kind}",
+                     f"created {result['created']}, updated {result['updated']}, "
+                     f"skipped {len(result['skipped'])}")
+    return 200, result
+
+
+def export_csv(conn, params, kind: str):
+    text = (csv_io.export_contacts(conn) if kind == "contacts"
+            else csv_io.export_companies(conn))
+    return 200, {"filename": f"{kind}.csv", "csv": text,
+                 "note": "Export cells are sanitized against spreadsheet "
+                         "formula injection (leading =+-@ escaped with ')."}

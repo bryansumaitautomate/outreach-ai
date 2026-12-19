@@ -1,0 +1,30 @@
+/.claude/settings.local.json
+
+# --- outreach-app (appended; existing line above preserved) ---
+# Local data: SQLite database and exports are user data, not source.
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Secrets and local credentials — never commit.
+.env
+.env.*
+*credentials*
+*secret*
+
+# Claude local files other than the preserved line above.
+.claude/*
+
+# Local dev/fixture servers: throwaway DBs, logs, session cookies.
+.outreach-uicheck-*/
+.outreach-test-*/
+.outreach-retest-*/
+
+# OS cruft
+.DS_Store

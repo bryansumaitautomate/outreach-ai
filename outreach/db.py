@@ -1,0 +1,191 @@
+"""SQLite connection management and schema initialization.
+
+Connections use `sqlite3.Row` so rows behave like dicts. Foreign keys are
+enabled per-connection. A single module-level connection is used by the
+server (SQLite handles our low concurrency fine with check_same_thread off
+plus a short busy timeout); tests create isolated connections.
+
+Also provides the transaction gate used by the models layer:
+
+* ``safe_commit(conn)`` — what models call instead of ``conn.commit()``.
+  Behaves identically, EXCEPT while an ``atomic(conn)`` block is open on
+  the same connection, when the commit is deferred: the atomic block owns
+  transaction control.
+* ``atomic(conn)`` — runs a block inside one BEGIN IMMEDIATE …
+  COMMIT/ROLLBACK unit. The emptiness check + seeding in seed.py relies on
+  it: no concurrent writer can slip a row between the check and the seed,
+  and any failure rolls the whole unit back.
+
+The gate is keyed per connection object (id + strong reference while open,
+always removed on exit), so normal code paths are untouched and there is
+no global toggle.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+from . import config
+
+
+def connect(db_path: Path | str | None = None) -> sqlite3.Connection:
+    """Open a connection and ensure the schema exists."""
+    path = Path(db_path) if db_path is not None else config.DB_PATH
+    if str(path) != ":memory:":
+        path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    init_schema(conn)
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    schema = config.SCHEMA_PATH.read_text(encoding="utf-8")
+    conn.executescript(schema)
+    conn.commit()
+    # Bring databases created by older builds up to date (idempotent).
+    from . import migrations
+    migrations.migrate(conn)
+
+
+def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+def rows_to_list(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+# --- small JSON helpers for columns that store JSON text ---
+
+def load_json(value: str | None, default: Any) -> Any:
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def dump_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------
+# Transaction gate: connection-scoped commit deferral (see module docstring).
+#
+# Simple, no-nesting design:
+# * atomic(conn) runs ONE BEGIN IMMEDIATE ... COMMIT/ROLLBACK unit. Nested
+#   atomic() calls are REJECTED with RuntimeError before the inner body can
+#   run a single write — no savepoint complexity, no partial-write leakage.
+#   (No application path currently nests; seed_if_empty is the only caller.)
+# * models code commits via safe_commit(conn), which defers while an atomic
+#   block is open on that connection.
+# * On any verified-inoperable state (COMMIT failed and an emergency
+#   ROLLBACK also failed, so the transaction's state cannot be confirmed),
+#   the connection is QUARANTINED: safe_commit refuses to commit until a
+#   fresh atomic() proves the old transaction is gone (BEGIN succeeds).
+# --------------------------------------------------------------------------
+
+# id(conn) -> strong reference while an atomic block is open. The strong
+# reference prevents id() reuse mid-block; entries are always removed in
+# atomic()'s finally, so the dict stays bounded.
+_atomic_blocks: dict[int, sqlite3.Connection] = {}
+
+# id(conn) -> strong reference. Quarantine: set when the transaction's
+# state could NOT be definitively verified as ended (failed COMMIT and
+# failed emergency ROLLBACK). All commits through safe_commit are refused
+# while set; cleared by a verified end or a fresh successful BEGIN.
+_rollback_only: dict[int, sqlite3.Connection] = {}
+
+
+class RollbackOnlyError(RuntimeError):
+    """A quarantined transaction refused a commit (fail-closed)."""
+
+
+def safe_commit(conn: sqlite3.Connection) -> None:
+    """Models-layer commit: identical to conn.commit(), except that inside
+    an open atomic(conn) block the commit is deferred — the block owns
+    transaction control for its connection — and a quarantined connection
+    refuses to commit at all (fail-closed)."""
+    if id(conn) in _rollback_only:
+        raise RollbackOnlyError(
+            "connection is quarantined after an unverified transaction end; "
+            "commit refused until the state is confirmed")
+    if id(conn) in _atomic_blocks:
+        return
+    conn.commit()
+
+
+@contextmanager
+def atomic(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run a block inside one BEGIN IMMEDIATE ... COMMIT/ROLLBACK unit.
+
+    All writes made through `conn` during the block — including those made
+    by models functions that call safe_commit — commit together or not at
+    all.
+
+    Failure safety:
+    * Nesting is rejected up front: a nested atomic() raises RuntimeError
+      BEFORE its body runs, so no inner write can ever execute inside the
+      outer transaction without owning its own unit.
+    * BEGIN runs BEFORE registration: if it fails (e.g. database locked),
+      no gate entry exists, later safe_commit calls still commit, and a
+      retry is clean.
+    * On failure the block attempts one ROLLBACK. If that rollback cannot
+      be verified (sqlite3.Error), the connection is quarantined so no
+      commit can land through safe_commit until the state is confirmed.
+    * On success a failed COMMIT quarantines first (no further writes may
+      commit), then attempts a verified emergency ROLLBACK (this block is
+      the sole owner of the transaction). The original error is re-raised
+      untouched in every failure path.
+    * The finally block always removes the gate entry, even when COMMIT or
+      ROLLBACK raised. Quarantine persists until a verified end or the
+      next atomic() (whose successful BEGIN proves the old transaction is
+      gone), which clears it.
+    """
+    if id(conn) in _atomic_blocks:
+        # Reject BEFORE the inner body runs: no inner write may execute
+        # inside the outer transaction without owning its own unit.
+        raise RuntimeError(
+            "atomic(): nested blocks are not supported on this connection; "
+            "refused before any inner write executed")
+    conn.execute("BEGIN IMMEDIATE")   # before registration: no leak on failure
+    _atomic_blocks[id(conn)] = conn   # strong ref prevents id() reuse mid-block
+    # Any surviving quarantine flag is provably stale here: BEGIN succeeding
+    # demonstrates the previous transaction is definitively gone.
+    _rollback_only.pop(id(conn), None)
+    try:
+        yield
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+            _rollback_only.pop(id(conn), None)   # verified end
+        except sqlite3.Error:
+            # Cannot verify the transaction ended: quarantine so no later
+            # commit can land through safe_commit.
+            _rollback_only[id(conn)] = conn
+        raise   # the caller's original exception, preserved
+    else:
+        try:
+            conn.execute("COMMIT")
+            _rollback_only.pop(id(conn), None)   # verified end
+        except sqlite3.Error:
+            # COMMIT failed: the transaction may still be live. Quarantine
+            # FIRST so nothing else can commit, then — as sole owner — try
+            # to end it for real.
+            _rollback_only[id(conn)] = conn
+            try:
+                conn.execute("ROLLBACK")
+                _rollback_only.pop(id(conn), None)   # verified end
+            except sqlite3.Error:
+                pass   # quarantine persists until a fresh BEGIN confirms
+            raise   # the original sqlite3.Error, preserved
+    finally:
+        _atomic_blocks.pop(id(conn), None)

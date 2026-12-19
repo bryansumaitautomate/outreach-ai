@@ -1,0 +1,131 @@
+"""Schema migrations for existing local databases.
+
+The schema.sql script uses CREATE TABLE IF NOT EXISTS, which keeps fresh
+databases correct but does not alter tables that already exist from an
+older build. This module closes that gap:
+
+* Each migration is a small function keyed by a sequential version number.
+* The applied version is stored in ``PRAGMA user_version`` (a SQLite
+  builtin), so it survives reopen and costs no extra table.
+* The runner applies only the migrations newer than the stored version,
+  inside one transaction each, then records the new version. Running it
+  again on an up-to-date database is a no-op — idempotent by design.
+* Migrations must be additive (ALTER TABLE ADD COLUMN, new indexes, new
+  tables) and must never delete or rewrite user data.
+
+Add future migrations by appending a new entry to MIGRATIONS; never edit
+an applied one.
+"""
+from __future__ import annotations
+
+import sqlite3
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _m1_messages_token_notes(conn: sqlite3.Connection) -> None:
+    """v0.1 pre-migration databases: messages lacked token_notes."""
+    if "token_notes" not in _table_columns(conn, "messages"):
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN token_notes TEXT NOT NULL DEFAULT '{}'")
+    # Backfill any rows created before the column existed (DEFAULT '{}' covers
+    # them already, but make the guarantee explicit).
+    conn.execute(
+        "UPDATE messages SET token_notes='{}' WHERE token_notes IS NULL")
+
+
+def _m2_messages_approved_at(conn: sqlite3.Connection) -> None:
+    """Approval-evidence column. Additive and non-destructive; NO backfill.
+
+    Adds messages.approved_at if missing. Every legacy row — approved,
+    scheduled, or otherwise — deliberately gets NO evidence: backfilling a
+    timestamp would fabricate approval for content that may have changed
+    since. The scheduler therefore holds all evidence-less rows
+    (fail-closed) until a human re-approves them in the review UI, which
+    grants evidence explicitly. Content is never deleted or altered.
+    """
+    if "approved_at" not in _table_columns(conn, "messages"):
+        conn.execute("ALTER TABLE messages ADD COLUMN approved_at TEXT")
+
+
+def _m3_messages_revision_and_recipient(conn: sqlite3.Connection) -> None:
+    """Review-binding columns. Additive and non-destructive; NO backfill.
+
+    * messages.revision (default 1): collision-safe content counter that
+      edits increment; approvals bind to the revision the reviewer saw.
+    * messages.approved_recipient: the exact contact email an approval
+      covers; dispatch fails closed if the contact's email changes after.
+
+    Legacy rows get revision=1 and no evidence — consistent with v2's
+    fail-closed rule: they are held until a human re-reviews them.
+    """
+    cols = _table_columns(conn, "messages")
+    if "revision" not in cols:
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+    if "approved_recipient" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN approved_recipient TEXT")
+
+
+def _m4_operator_tables(conn: sqlite3.Connection) -> None:
+    """Operator/account tables: saved sending domains, member accounts,
+    sessions. Additive only; no user data is touched. Deliberately NOT part
+    of seed.USER_DATA_TABLES: registering a member or saving a domain must
+    not block loading the synthetic demo data (or vice versa)."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS sending_domains (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain      TEXT NOT NULL UNIQUE,
+            role        TEXT NOT NULL DEFAULT 'sending',
+            notes       TEXT,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS users (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            email           TEXT NOT NULL UNIQUE,
+            display_name    TEXT,
+            password_hash   TEXT NOT NULL,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until    TEXT,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash  TEXT NOT NULL UNIQUE,
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            expires_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    """)
+
+
+# Ordered list: (version, name, callable). Append-only.
+MIGRATIONS = [
+    (1, "messages.token_notes", _m1_messages_token_notes),
+    (2, "messages.approved_at", _m2_messages_approved_at),
+    (3, "messages.revision_and_recipient", _m3_messages_revision_and_recipient),
+    (4, "operator_tables", _m4_operator_tables),
+]
+
+
+def current_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def migrate(conn: sqlite3.Connection) -> list[str]:
+    """Apply pending migrations in order. Returns names of applied steps."""
+    applied: list[str] = []
+    version = current_version(conn)
+    for ver, name, fn in MIGRATIONS:
+        if ver <= version:
+            continue
+        # Idempotence guard even if user_version was lost or hand-edited:
+        # each migration re-checks its own precondition before acting.
+        fn(conn)
+        conn.execute(f"PRAGMA user_version = {int(ver)}")
+        conn.commit()
+        applied.append(name)
+    return applied

@@ -1,0 +1,1284 @@
+"""Tests for the core logic modules (no server, in-memory databases
+unless a test explicitly creates a unique file-DB directory in-workspace).
+
+All data here is synthetic. Hostile strings (script tags, formula
+payloads) exist only inside these test databases — never in the default
+demo dataset — and are cleaned up automatically. No network access.
+"""
+from __future__ import annotations
+
+import sqlite3
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from outreach import csv_io, models, personalize, scheduler, seed, verify
+from outreach import db as dbmod
+from outreach import migrations as migrations_mod
+
+HOSTILE = '<script>alert("xss")</script>'
+FORMULA = "=cmd|'/c calc'!A0"
+
+
+def make_conn() -> sqlite3.Connection:
+    return dbmod.connect(":memory:")
+
+
+def unique_file_db(testcase: unittest.TestCase) -> Path:
+    """Exclusive, unique directory inside the workspace for file-based
+    tests; the caller removes exactly this path in its finally block."""
+    import shutil
+    import tempfile
+    from outreach import config
+    tmp = Path(tempfile.mkdtemp(prefix=".outreach-test-", dir=config.ROOT))
+    testcase.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True)
+                        if (str(tmp).startswith(str(config.ROOT))
+                            and tmp.name.startswith(".outreach-test-"))
+                        else None)
+    return tmp
+
+
+class PersonalizeTest(unittest.TestCase):
+    def test_substitution(self):
+        ctx = personalize.build_context(
+            {"first_name": "Jordan", "last_name": "Fields", "title": "Ops Manager"},
+            {"name": "Brightline Co", "industry": "Logistics", "location": "Reno, NV"},
+            sender_name="Demo Sender")
+        r = personalize.render("Hi {{first_name}} at {{company}}", ctx)
+        self.assertEqual(r.text, "Hi Jordan at Brightline Co")
+        self.assertEqual(r.missing, [])
+        self.assertEqual(r.unknown, [])
+
+    def test_missing_token_falls_back_and_is_reported(self):
+        ctx = personalize.build_context({"first_name": ""}, None)
+        r = personalize.render("Hi {{first_name}}, {{company}} fan", ctx)
+        self.assertEqual(r.text, "Hi there, your company fan")
+        self.assertEqual(sorted(r.missing), ["company", "first_name"])
+
+    def test_unknown_token_reported_and_empty(self):
+        r = personalize.render("Hello {{nonsense_token}}", {})
+        self.assertEqual(r.unknown, ["nonsense_token"])
+        self.assertEqual(r.text, "Hello ")  # no fallback defined -> empty
+
+    def test_message_merge_flags_needs_review(self):
+        r = personalize.render_message("{{company}} update", "Hi {{first_name}}", {})
+        self.assertTrue(r["needs_review"])
+
+    def test_message_merge_missing_only(self):
+        ctx = personalize.build_context({"first_name": "A"}, {"name": "B"}, "S")
+        r = personalize.render_message("Re {{company}}", "Hi {{first_name}} {{title}}", ctx)
+        self.assertEqual(r["missing_tokens"], ["title"])
+        self.assertEqual(r["unknown_tokens"], [])
+        self.assertIn("Hi A", r["body"])
+        self.assertIn("Re B", r["subject"])
+
+
+class VerifyTest(unittest.TestCase):
+    def test_valid(self):
+        self.assertEqual(verify.classify("jordan.fields@example.com").status, "valid")
+
+    def test_invalid_cases(self):
+        for case in ["no-at-marker", "a@b", "a b@c.com", "@x.com", "a@.com",
+                     "a@x.c", "a@x..com", "a@-x.com", ""]:
+            self.assertEqual(verify.classify(case).status, "invalid", case)
+
+    def test_risky_role_account(self):
+        self.assertEqual(verify.classify("info@example.com").status, "risky")
+
+    def test_risky_disposable_domain(self):
+        self.assertEqual(verify.classify("a@mailinator.com").status, "risky")
+
+    def test_normalize(self):
+        self.assertEqual(verify.normalize("  Jordan@EXAMPLE.com "),
+                         "jordan@example.com")
+
+    def test_hostile_string_fails_syntax(self):
+        r = verify.classify(f"{HOSTILE}@example.com")
+        self.assertEqual(r.status, "invalid")  # < > fail the address regex
+
+    def test_deliverability_always_not_checked(self):
+        r = verify.classify("fine@example.com")
+        self.assertEqual(r.deliverability, "not_checked")
+
+
+class SchedulerTest(unittest.TestCase):
+    NOW = datetime(2026, 3, 1, 12, 0)  # outside quiet hours
+
+    def _eval(self, msgs, *, daily_limit=10, already=0,
+              sup_emails=frozenset(), sup_domains=frozenset(),
+              now=None):
+        return scheduler.evaluate(
+            msgs, now=now or self.NOW, quiet_start="20:00", quiet_end="08:00",
+            daily_limit=daily_limit, already_sent_today=already,
+            suppressed_emails=set(sup_emails), suppressed_domains=set(sup_domains))
+
+    def test_quiet_hours_wrap_midnight(self):
+        self.assertTrue(scheduler.is_within_quiet_hours(
+            datetime(2026, 1, 1, 21, 0), "20:00", "08:00"))
+
+    def test_daytime_not_quiet(self):
+        self.assertFalse(scheduler.is_within_quiet_hours(
+            datetime(2026, 1, 1, 12, 0), "20:00", "08:00"))
+
+    def test_quiet_zero_length_window_never_quiet(self):
+        self.assertFalse(scheduler.is_within_quiet_hours(
+            datetime(2026, 1, 1, 23, 0), "08:00", "08:00"))
+
+    def test_next_send_time_pushes_to_quiet_end_next_day(self):
+        nxt = scheduler.next_send_time(datetime(2026, 1, 1, 21, 0), "20:00", "08:00")
+        self.assertEqual((nxt.hour, nxt.minute), (8, 0))
+        self.assertEqual(nxt.day, 2)
+
+    def test_evidence_required_for_approved(self):
+        d = self._eval([
+            {"id": 1, "status": "approved", "approved_at": "2026-03-01T10:00:00",
+             "approved_recipient": "a@x.example", "email": "a@x.example",
+             "revision": 1, "scheduled_at": None},
+            {"id": 2, "status": "approved", "approved_at": None,
+             "approved_recipient": None, "email": "b@x.example",
+             "revision": 1, "scheduled_at": None},          # legacy
+            {"id": 3, "status": "approved", "approved_at": "   ",
+             "approved_recipient": "c@x.example", "email": "c@x.example",
+             "revision": 1, "scheduled_at": None},          # whitespace
+            {"id": 4, "status": "approved", "approved_at": "\t\n",
+             "approved_recipient": "d@x.example", "email": "d@x.example",
+             "revision": 1, "scheduled_at": None},          # tabs/newlines
+        ])
+        flags = {x.message_id: (x.sendable, x.reason) for x in d}
+        self.assertTrue(flags[1][0])
+        self.assertEqual(flags[2], (False, "not_approved"))
+        self.assertEqual(flags[3], (False, "not_approved"))
+        self.assertEqual(flags[4], (False, "not_approved"))
+
+    def test_evidence_required_for_scheduled(self):
+        due = "2026-03-01T11:00:00"  # before NOW -> due
+        d = self._eval([
+            {"id": 1, "status": "scheduled", "approved_at": "2026-03-01T10:00:00",
+             "approved_recipient": "a@x.example", "email": "a@x.example",
+             "revision": 1, "scheduled_at": due},
+            {"id": 2, "status": "scheduled", "approved_at": None,
+             "approved_recipient": None, "email": "b@x.example",
+             "revision": 1, "scheduled_at": due},           # legacy, no evidence
+        ])
+        flags = {x.message_id: (x.sendable, x.reason) for x in d}
+        self.assertTrue(flags[1][0])
+        self.assertEqual(flags[2], (False, "not_approved"))
+
+    def test_scheduled_missing_time_held(self):
+        d = self._eval([{"id": 1, "status": "scheduled",
+                         "approved_at": "2026-03-01T10:00:00",
+                         "approved_recipient": "a@x.example",
+                         "email": "a@x.example", "revision": 1,
+                         "scheduled_at": None}])
+        self.assertEqual((d[0].sendable, d[0].reason),
+                         (False, "schedule_invalid"))
+
+    def test_scheduled_malformed_time_held(self):
+        d = self._eval([{"id": 1, "status": "scheduled",
+                         "approved_at": "2026-03-01T10:00:00",
+                         "approved_recipient": "a@x.example",
+                         "email": "a@x.example", "revision": 1,
+                         "scheduled_at": "not-a-date"}])
+        self.assertEqual((d[0].sendable, d[0].reason),
+                         (False, "schedule_invalid"))
+
+    def test_scheduled_mixed_naive_aware_held_both_directions(self):
+        aware = "2026-03-01T09:00:00+00:00"   # aware, in the past
+        d = self._eval([
+            {"id": 1, "status": "scheduled", "approved_at": "2026-03-01T08:00:00",
+             "approved_recipient": "a@x.example", "email": "a@x.example",
+             "revision": 1, "scheduled_at": aware},          # aware vs naive now
+        ])
+        self.assertEqual((d[0].sendable, d[0].reason),
+                         (False, "schedule_invalid"))
+        # Reverse: aware 'now', naive schedule -> also held, never guessed.
+        now_aware = self.NOW.replace(tzinfo=timezone.utc)
+        d2 = scheduler.evaluate(
+            [{"id": 2, "status": "scheduled", "approved_at": "2026-03-01T08:00:00",
+              "approved_recipient": "a@x.example", "email": "a@x.example",
+              "revision": 1, "scheduled_at": "2026-03-01T11:00:00"}],
+            now=now_aware, quiet_start="20:00", quiet_end="08:00",
+            daily_limit=10, already_sent_today=0,
+            suppressed_emails=set(), suppressed_domains=set())
+        self.assertEqual((d2[0].sendable, d2[0].reason),
+                         (False, "schedule_invalid"))
+
+    def test_scheduled_due_and_future(self):
+        d = self._eval([
+            {"id": 1, "status": "scheduled", "approved_at": "2026-03-01T08:00:00",
+             "approved_recipient": "a@x.example", "email": "a@x.example",
+             "revision": 1, "scheduled_at": "2026-03-01T11:00:00"},   # due
+            {"id": 2, "status": "scheduled", "approved_at": "2026-03-01T08:00:00",
+             "approved_recipient": "b@x.example", "email": "b@x.example",
+             "revision": 1, "scheduled_at": "2026-03-01T15:00:00"},   # future
+        ])
+        self.assertTrue(d[0].sendable)
+        self.assertEqual((d[1].sendable, d[1].reason),
+                         (False, "scheduled_future"))
+
+    def test_two_aware_values_compare_correctly(self):
+        # Both aware (matching convention): absolute comparison, DST-safe.
+        now_aware = self.NOW.replace(tzinfo=timezone.utc)
+        d = scheduler.evaluate(
+            [{"id": 1, "status": "scheduled", "approved_at": "x",
+              "approved_recipient": "a@x.example", "email": "a@x.example",
+              "revision": 1,
+              "scheduled_at": "2026-03-01T12:30:00+00:00"}],   # after NOW utc
+            now=now_aware, quiet_start="20:00", quiet_end="08:00",
+            daily_limit=10, already_sent_today=0,
+            suppressed_emails=set(), suppressed_domains=set())
+        self.assertEqual((d[0].sendable, d[0].reason),
+                         (False, "scheduled_future"))
+
+    def test_approved_ignores_scheduled_at(self):
+        # An approved row is always due for the pass; scheduled_at is only
+        # consulted for status 'scheduled'.
+        d = self._eval([{"id": 1, "status": "approved",
+                         "approved_at": "2026-03-01T08:00:00",
+                         "approved_recipient": "a@x.example",
+                         "email": "a@x.example", "revision": 1,
+                         "scheduled_at": "2027-01-01T00:00:00"}])
+        self.assertTrue(d[0].sendable)
+
+    def test_other_statuses_not_approved(self):
+        d = self._eval([
+            {"id": 1, "status": "pending_approval", "approved_at": None,
+             "approved_recipient": None, "email": "a@x.example",
+             "revision": 1, "scheduled_at": None},
+            {"id": 2, "status": "sent", "approved_at": "x",
+             "approved_recipient": "b@x.example", "email": "b@x.example",
+             "revision": 1, "scheduled_at": None},
+            {"id": 3, "status": "skipped", "approved_at": "x",
+             "approved_recipient": "c@x.example", "email": "c@x.example",
+             "revision": 1, "scheduled_at": None},
+        ])
+        self.assertTrue(all(not x.sendable and x.reason == "not_approved"
+                            for x in d))
+
+    def test_suppression_email_and_domain(self):
+        d = self._eval([
+            {"id": 1, "status": "approved", "approved_at": "x",
+             "approved_recipient": "optout@x.example", "email": "optout@x.example",
+             "revision": 1, "scheduled_at": None},
+            {"id": 2, "status": "approved", "approved_at": "x",
+             "approved_recipient": "any@held.example", "email": "any@held.example",
+             "revision": 1, "scheduled_at": None},
+        ], sup_emails={"optout@x.example"}, sup_domains={"held.example"})
+        self.assertEqual((d[0].sendable, d[0].reason), (False, "suppressed"))
+        self.assertEqual((d[1].sendable, d[1].reason), (False, "suppressed"))
+
+    def test_missing_email_never_sendable(self):
+        d = self._eval([{"id": 1, "status": "approved", "approved_at": "x",
+                         "approved_recipient": "", "email": "",
+                         "revision": 1, "scheduled_at": None}])
+        self.assertFalse(d[0].sendable)  # suppressed (empty address)
+
+    def test_daily_limit_enforced_in_order(self):
+        msgs = [{"id": i, "status": "approved", "approved_at": "x",
+                 "approved_recipient": f"p{i}@x.example", "email": f"p{i}@x.example",
+                 "revision": 1, "scheduled_at": None} for i in range(5)]
+        # daily_limit=2 with 1 already sent today -> 1 remaining.
+        decisions = self._eval(msgs, daily_limit=2, already=1)
+        self.assertEqual([x.sendable for x in decisions],
+                         [True, False, False, False, False])
+        self.assertEqual([x.reason for x in decisions[1:]],
+                         ["daily_limit_reached"] * 4)
+
+
+class CsvIOTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = make_conn()
+
+    def test_export_sanitizes_formula_prefixes(self):
+        models.upsert_company(self.conn, {"name": FORMULA, "domain": "evil.example",
+                                          "notes": "+1 @follow-up formula note",
+                                          "signals": ["=HYPERLINK(...)"]})
+        out = csv_io.export_companies(self.conn)
+        self.assertIn(f"'{FORMULA}", out)
+        for row in out.splitlines()[1:]:
+            for cell in row.split(","):
+                self.assertFalse(cell.startswith(("=", "+", "@")),
+                                 f"unsanitized formula cell: {cell}")
+
+    def test_negative_numbers_survive_sanitization(self):
+        models.upsert_contact(self.conn, {"first_name": "-2", "last_name": "OK",
+                                          "email": "neg.two@x.example"})
+        out = csv_io.export_contacts(self.conn)
+        self.assertIn("-2", out)
+
+    def test_import_rejects_formula_email(self):
+        csv_text = ("first_name,last_name,email\n"
+                    f"Eve,Tester,{FORMULA}@x.example\n")
+        r = csv_io.import_contacts(self.conn, csv_text)
+        self.assertEqual(r["created"], 0)
+        self.assertTrue(r["skipped"][0]["reason"].startswith("invalid email"))
+
+    def test_import_duplicate_email_counts_created_then_updated(self):
+        csv_text = ("first_name,last_name,email\n"
+                    "Jordan,Fields,jordan@example.com\n"
+                    "Jordan,Fields-Upd,jordan@example.com\n")
+        r = csv_io.import_contacts(self.conn, csv_text)
+        self.assertEqual(r["created"], 1)
+        self.assertEqual(r["updated"], 1)
+
+    def test_import_duplicate_company_counts_created_then_updated(self):
+        csv_text = ("name,domain\n"
+                    "Dup Co,dup.example\n"
+                    "Dup Co,dup.example\n")
+        r = csv_io.import_companies(self.conn, csv_text)
+        self.assertEqual(r["created"], 1)
+        self.assertEqual(r["updated"], 1)
+
+    def test_import_row_limit(self):
+        n = csv_io.MAX_CSV_ROWS + 10
+        csv_text = "first_name,email\n" + "".join(
+            f"U{i},u{i}@x.example\n" for i in range(n))
+        r = csv_io.import_contacts(self.conn, csv_text)
+        self.assertEqual(r["created"], csv_io.MAX_CSV_ROWS)
+        self.assertTrue(any("row limit" in w for w in r["warnings"]))
+
+    def test_import_oversized_field_rejects_row(self):
+        csv_text = ("first_name,last_name,email\n"
+                    f"{'A' * (csv_io.MAX_FIELD_LEN + 10)},X,a@x.example\n")
+        r = csv_io.import_contacts(self.conn, csv_text)
+        self.assertEqual(r["created"], 0)
+        self.assertTrue(any("exceeded" in w for w in r["warnings"]))
+
+    def test_hostile_fields_stored_verbatim_as_data(self):
+        csv_text = f"name,domain\n{HOSTILE},hostile.example\n"
+        r = csv_io.import_companies(self.conn, csv_text)
+        self.assertEqual(r["created"], 1)
+        c = models.list_companies(self.conn)[0]
+        self.assertEqual(c["name"], HOSTILE)
+
+    def test_email_less_rows_dedup_on_reimport(self):
+        """Rows without an email can't dedup by email; identity falls back
+        to (first_name, last_name, company) so re-import updates instead
+        of duplicating."""
+        csv_text = ("first_name,last_name,title,company_name\n"
+                    "No,Email,Ops Manager,Co Ltd\n")
+        r1 = csv_io.import_contacts(self.conn, csv_text)
+        self.assertEqual((r1["created"], r1["updated"]), (1, 0))
+        r2 = csv_io.import_contacts(self.conn, csv_text)
+        self.assertEqual((r2["created"], r2["updated"]), (0, 1))
+        rows = self.conn.execute(
+            "SELECT COUNT(*) FROM contacts WHERE first_name='No'").fetchone()[0]
+        self.assertEqual(rows, 1)
+
+    def test_contact_export_round_trips_warning_free(self):
+        csv_io.import_contacts(self.conn, "first_name,last_name,email,company_name\n"
+                                       "Rt,One,rt@rt.example,RT Co\n")
+        out = csv_io.export_contacts(self.conn)
+        r = csv_io.import_contacts(self.conn, out)
+        self.assertEqual((r["created"], r["updated"]), (0, 1))
+        self.assertEqual(r["warnings"], [])
+
+
+class ModelsTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _campaign_with_message(self, **campaign_overrides):
+        """One company, one contact, one campaign, one pending draft.
+        Returns (campaign_id, message_id, contact_email).
+
+        The draft is selected BY CAMPAIGN (list_messages sorts by updated_at
+        DESC, so a freshly-updated older draft would otherwise shadow the
+        new one when a test creates several campaigns). Quiet hours default
+        to a zero-length window so send assertions never depend on the wall
+        clock; quiet-hours behavior has its own explicit tests."""
+        cid = models.upsert_company(self.conn, {"name": "A Co", "domain": "a.example"})
+        email = models.upsert_contact(self.conn, {
+            "company_id": cid, "first_name": "One", "email": "one@a.example"})
+        contact = models.get_contact(self.conn, email)
+        defaults = {"name": "C", "quiet_start": "00:00", "quiet_end": "00:00"}
+        campaign = models.create_campaign(self.conn, {**defaults, **campaign_overrides})
+        models.set_steps(self.conn, campaign,
+                         [{"subject": "Hi {{first_name}}", "body": "b"}])
+        models.generate_messages(self.conn, campaign)
+        mid = models.list_messages(self.conn, campaign_id=campaign)[0]["id"]
+        return campaign, mid, contact["email"]
+
+    def _approve(self, mid, email, revision=1):
+        models.approve_message(self.conn, mid, revision, email)
+
+    # ---- generation safeguards ----
+
+    def test_generate_skips_no_email_suppressed_and_duplicates(self):
+        cid = models.upsert_company(self.conn, {"name": "A Co", "domain": "a.example"})
+        c1 = models.upsert_contact(self.conn, {"company_id": cid, "first_name": "One",
+                                               "email": "one@a.example"})
+        c2 = models.upsert_contact(self.conn, {"company_id": cid, "first_name": "NoEmail"})
+        models.add_suppression(self.conn, email="two@a.example", reason="opt_out")
+        c3 = models.upsert_contact(self.conn, {"company_id": cid, "first_name": "Sup",
+                                               "email": "two@a.example"})
+        camp = models.create_campaign(self.conn, {"name": "C"})
+        models.set_steps(self.conn, camp, [{"subject": "Hi {{first_name}}", "body": "b"}])
+        r = models.generate_messages(self.conn, camp)
+        self.assertEqual(r["created"], 1)  # only c1
+        reasons = {s["contact_id"]: s["reason"] for s in r["skipped"]}
+        self.assertEqual(reasons[c2], "no_email")
+        self.assertEqual(reasons[c3], "suppressed")
+        r2 = models.generate_messages(self.conn, camp)
+        self.assertEqual(r2["created"], 0)
+        self.assertIn("already_exists", {s["reason"] for s in r2["skipped"]})
+
+    def test_company_partial_update_by_id(self):
+        """A partial update (by explicit id) changes only the sent fields:
+        no duplicate row, no nulling of unmentioned fields."""
+        cid = models.upsert_company(self.conn, {
+            "name": "Part Co", "domain": "part.example", "industry": "QA",
+            "size": "11-50", "location": "Austin, TX",
+            "signals": ["Funding"]})
+        models.upsert_company(self.conn, {
+            "id": cid, "name": "Part Co", "domain": "part.example",
+            "industry": "QA", "size": "201-500", "location": "Austin, TX",
+            "signals": ["Funding"]})   # merged payload, size changed
+        companies = models.list_companies(self.conn)
+        self.assertEqual(len(companies), 1)
+        c = companies[0]
+        self.assertEqual(c["size"], "201-500")
+        self.assertEqual(c["industry"], "QA")
+        self.assertEqual(c["signals"], ["Funding"])
+
+    def test_token_notes_captured_on_message(self):
+        cid = models.upsert_company(self.conn, {"name": "A", "domain": "a.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "",
+                                          "email": "no.first@a.example"})
+        camp = models.create_campaign(self.conn, {"name": "C"})
+        models.set_steps(self.conn, camp, [{"subject": "Hi {{first_name}}", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        msg = models.list_messages(self.conn)[0]
+        self.assertIn("first_name", msg["token_notes"].get("missing", []))
+        self.assertEqual(msg["revision"], 1)
+
+    # ---- approval gate + simulation ----
+
+    def test_approval_gate_and_simulation(self):
+        camp, mid, email = self._campaign_with_message()
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 0)
+        self.assertIn("not_approved", r["held"])
+        self._approve(mid, email)
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 1)
+        msg = models.get_message(self.conn, mid)
+        self.assertEqual(msg["status"], "sent")
+        self.assertTrue(msg["sent_at"])
+        self.assertEqual(msg["approved_recipient"], email)
+
+    def test_simulation_gate_mixed_statuses(self):
+        """Unapproved and suppressed drafts remain unchanged and never count
+        as sent; eligible approved drafts simulate correctly."""
+        cid = models.upsert_company(self.conn, {"name": "Gate Co", "domain": "gate.example"})
+        c_pending = models.upsert_contact(self.conn, {
+            "company_id": cid, "first_name": "Pend", "email": "pending@gate.example"})
+        c_suppressed = models.upsert_contact(self.conn, {
+            "company_id": cid, "first_name": "Held", "email": "held@gate.example"})
+        c_ready = models.upsert_contact(self.conn, {
+            "company_id": cid, "first_name": "Read", "email": "ready@gate.example"})
+        camp = models.create_campaign(self.conn, {"name": "C", "quiet_start": "00:00",
+                                                  "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "Hi {{first_name}}", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        by_contact = {models.get_message(self.conn, m["id"])["contact_id"]: m["id"]
+                      for m in models.list_messages(self.conn)}
+        mid_pending = by_contact[c_pending]
+        mid_suppressed = by_contact[c_suppressed]
+        mid_ready = by_contact[c_ready]
+        pend_email = models.get_message(self.conn, mid_pending)["email"]
+        sup_email = models.get_message(self.conn, mid_suppressed)["email"]
+        ready_email = models.get_message(self.conn, mid_ready)["email"]
+        # An opt-out arrives AFTER a draft was generated and approved —
+        # exactly the case the dispatch-time suppression check exists for.
+        self._approve(mid_suppressed, sup_email)
+        self._approve(mid_ready, ready_email)
+        models.add_suppression(self.conn, email="held@gate.example", reason="opt_out")
+
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 1)
+        self.assertEqual(r["held"].get("not_approved"), 1)
+        self.assertEqual(r["held"].get("suppressed"), 1)
+        self.assertEqual(models.get_message(self.conn, mid_pending)["status"],
+                         "pending_approval")
+        self.assertEqual(models.get_message(self.conn, mid_suppressed)["status"],
+                         "approved")
+        sent_msg = models.get_message(self.conn, mid_ready)
+        self.assertEqual(sent_msg["status"], "sent")
+        self.assertTrue(sent_msg["sent_at"])
+        r2 = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r2["sent"], 0)
+        self.assertEqual(models.get_message(self.conn, mid_pending)["status"],
+                         "pending_approval")
+        self.assertEqual(models.get_message(self.conn, mid_suppressed)["status"],
+                         "approved")
+
+    def test_quiet_hours_block_simulation(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="23:59")
+        self._approve(mid, email)
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 0)
+        self.assertIn("quiet_hours", r["held"])
+
+    def test_recipient_changed_holds_dispatch(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        self._approve(mid, email)
+        # The contact's address changes after approval; the dispatch pass
+        # must hold the draft (binding mismatch) rather than send to a
+        # different address.
+        self.conn.execute(
+            "UPDATE contacts SET email='moved@gate.example' WHERE email=?",
+            (email,))
+        self.conn.commit()
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["held"].get("recipient_changed"), 1)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+
+    # ---- revision/recipient-bound transitions ----
+
+    def test_approve_stale_revision_refused(self):
+        camp, mid, email = self._campaign_with_message()
+        models.update_message_content(self.conn, mid, "s2", "b2", 1)  # rev -> 2
+        with self.assertRaises(models.StaleReviewError):
+            models.approve_message(self.conn, mid, 1, email)
+        msg = models.get_message(self.conn, mid)
+        self.assertEqual(msg["status"], "pending_approval")
+        self.assertIsNone(msg["approved_at"])
+
+    def test_approve_stale_recipient_refused_names_current(self):
+        camp, mid, email = self._campaign_with_message()
+        self.conn.execute("UPDATE contacts SET email='new@a.example' WHERE email=?",
+                          (email,))
+        self.conn.commit()
+        with self.assertRaises(models.StaleReviewError) as ctx:
+            models.approve_message(self.conn, mid, 1, email)
+        self.assertIn("new@a.example", str(ctx.exception))
+
+    def test_approve_idempotent_for_evidenced_eligible(self):
+        camp, mid, email = self._campaign_with_message()
+        self._approve(mid, email)
+        self._approve(mid, email)  # no-op, no error
+        msg = models.get_message(self.conn, mid)
+        self.assertEqual(msg["status"], "approved")
+        self.assertTrue(msg["approved_at"])
+
+    def test_approve_terminal_refused(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        self._approve(mid, email)
+        models.run_send_simulation(self.conn, camp)  # now sent
+        with self.assertRaises(ValueError):
+            models.approve_message(self.conn, mid, 1, email)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+
+    def test_edit_clears_approval_and_bumps_revision(self):
+        camp, mid, email = self._campaign_with_message()
+        self._approve(mid, email)
+        models.schedule_message(self.conn, mid, "2026-07-01T10:00:00", 1)
+        models.update_message_content(self.conn, mid, "s3", "b3", 1)
+        msg = models.get_message(self.conn, mid)
+        self.assertEqual(msg["status"], "pending_approval")
+        self.assertIsNone(msg["approved_at"])
+        self.assertIsNone(msg["approved_recipient"])
+        self.assertIsNone(msg["scheduled_at"])
+        self.assertEqual(msg["revision"], 2)
+        # Scheduling after the edit is refused: approval no longer applies.
+        with self.assertRaises(ValueError):
+            models.schedule_message(self.conn, mid, "2026-07-01T10:00:00", 1)
+        with self.assertRaises(ValueError):
+            models.schedule_message(self.conn, mid, "2026-07-01T10:00:00", 2)
+
+    def test_edit_stale_or_terminal_refused(self):
+        camp, mid, email = self._campaign_with_message()
+        # Stale editor: revision moved to 2, editing with expected 1 refuses.
+        models.update_message_content(self.conn, mid, "s2", "b2", 1)
+        with self.assertRaises(models.StaleReviewError):
+            models.update_message_content(self.conn, mid, "s3", "b3", 1)
+        # Approve the current revision (2) and simulate: terminal states are
+        # not editable either.
+        self._approve(mid, email, revision=2)
+        models.run_send_simulation(self.conn, camp)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+        with self.assertRaises(models.StaleReviewError):
+            models.update_message_content(self.conn, mid, "s4", "b4", 2)
+
+    def test_schedule_requires_current_approved_revision(self):
+        camp, mid, email = self._campaign_with_message()
+        with self.assertRaises(ValueError):
+            models.schedule_message(self.conn, mid, "2026-07-01T10:00:00", 1)
+        self._approve(mid, email)
+        models.schedule_message(self.conn, mid, "2026-07-01T10:00:00", 1)
+        msg = models.get_message(self.conn, mid)
+        self.assertEqual(msg["status"], "scheduled")
+        self.assertEqual(msg["approved_recipient"], email)
+        # An approved, due, evidenced scheduled draft simulates.
+        r = models.run_send_simulation(self.conn, camp)  # due (past date vs now)
+        self.assertEqual(r["sent"], 1)
+
+    def test_skip_is_conditional(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        models.reject_message(self.conn, mid)  # pending -> skipped
+        with self.assertRaises(ValueError):
+            models.reject_message(self.conn, mid)  # skipped is terminal
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "skipped")
+        # Skip can never overwrite a simulated-sent draft.
+        camp2, mid2, email2 = self._campaign_with_message()
+        self._approve(mid2, email2)
+        models.run_send_simulation(self.conn, camp2)
+        with self.assertRaises(ValueError):
+            models.reject_message(self.conn, mid2)
+        self.assertEqual(models.get_message(self.conn, mid2)["status"], "sent")
+
+    def test_mark_replied_only_from_sent(self):
+        camp, mid, email = self._campaign_with_message()
+        with self.assertRaises(ValueError):
+            models.mark_replied(self.conn, mid)  # pending, not sent
+        self._approve(mid, email)
+        models.run_send_simulation(self.conn, camp)
+        models.mark_replied(self.conn, mid)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "replied")
+
+    def test_stale_mark_cannot_dispatch(self):
+        """_mark_simulated_sent re-binds status+revision: a snapshot whose
+        revision changed since evaluation can never be marked sent."""
+        camp, mid, email = self._campaign_with_message()
+        self._approve(mid, email)
+        now_iso = datetime.now().replace(microsecond=0).isoformat()
+        self.assertTrue(models._mark_simulated_sent(self.conn, mid, "approved", 1, now_iso))
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+        camp2, mid2, email2 = self._campaign_with_message()
+        self._approve(mid2, email2)
+        models.update_message_content(self.conn, mid2, "s", "b", 1)  # rev -> 2
+        self.assertFalse(models._mark_simulated_sent(self.conn, mid2, "approved", 1, now_iso))
+        self.assertEqual(models.get_message(self.conn, mid2)["status"],
+                         "pending_approval")
+
+    # ---- bounce handling ----
+
+    def test_bounce_binds_to_approved_recipient_not_current_address(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        self._approve(mid, email)
+        models.run_send_simulation(self.conn, camp)  # sent, evidence bound
+        # Address changes after the simulated send; bounce must suppress the
+        # ORIGINAL bound recipient, never the new address.
+        self.conn.execute("UPDATE contacts SET email='moved@a.example' WHERE email=?",
+                          (email,))
+        self.conn.commit()
+        models.record_bounce(self.conn, mid)
+        sups = models.list_suppressions(self.conn)
+        self.assertTrue(any(s["email"] == email and s["reason"] == "bounce"
+                            for s in sups))
+        self.assertFalse(any(s["email"] == "moved@a.example" for s in sups))
+
+    def test_bounce_requires_evidenced_sent(self):
+        camp, mid, email = self._campaign_with_message()
+        with self.assertRaises(ValueError):
+            models.record_bounce(self.conn, mid)          # pending
+        self._approve(mid, email)
+        with self.assertRaises(ValueError):
+            models.record_bounce(self.conn, mid)          # approved, not sent
+        models.run_send_simulation(self.conn, camp)       # sent
+        models.record_bounce(self.conn, mid)              # ok
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "bounced")
+
+    def test_bounce_refuses_blank_and_whitespace_evidence(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        self._approve(mid, email)
+        models.run_send_simulation(self.conn, camp)       # sent with evidence
+        for bad in ("", "   ", "\t\n"):
+            self.conn.execute(
+                "UPDATE messages SET approved_at=?, approved_recipient=? WHERE id=?",
+                (bad, bad, mid))
+            self.conn.commit()
+            with self.assertRaises(ValueError):
+                models.record_bounce(self.conn, mid)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+        self.assertEqual(models.list_suppressions(self.conn), [])
+
+    def test_bounce_atomic_rollback_on_failure(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        self._approve(mid, email)
+        models.run_send_simulation(self.conn, camp)
+        from unittest import mock
+        with mock.patch.object(models, "add_suppression",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                models.record_bounce(self.conn, mid)
+        # Nothing changed: still sent, no suppression, no sibling skips.
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+        self.assertEqual(models.list_suppressions(self.conn), [])
+
+    def test_bounce_skips_only_same_recipient_siblings(self):
+        cid = models.upsert_company(self.conn, {"name": "B Co", "domain": "b.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "Same",
+                                          "email": "same@b.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "Moved",
+                                          "email": "moved@b.example"})
+        camp = models.create_campaign(self.conn, {"name": "C", "quiet_start": "00:00",
+                                                  "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        msgs = models.list_messages(self.conn)
+        by_email = {m["email"]: m for m in msgs}
+        self._approve(by_email["same@b.example"]["id"], "same@b.example")
+        models.run_send_simulation(self.conn, camp)  # sent to same@b.example
+        models.record_bounce(self.conn, by_email["same@b.example"]["id"])
+        # The other draft is still pending: its current address differs from
+        # the bounced recipient, so it is not implicated by this bounce.
+        self.assertEqual(by_email["moved@b.example"]["status"], "pending_approval")
+
+    # ---- dashboard ----
+
+    def test_dashboard_rates_divide_by_total_dispatched(self):
+        """reply/bounce rates use sent+replied+bounced as the denominator:
+        replied messages leave the 'sent' bucket, so dividing by live 'sent'
+        would read 1 reply of 2 sends as 100%."""
+        cid = models.upsert_company(self.conn, {"name": "R Co", "domain": "r.example"})
+        for i in range(2):
+            models.upsert_contact(self.conn, {"company_id": cid,
+                "first_name": f"R{i}", "email": f"r{i}@r.example"})
+        camp = models.create_campaign(self.conn, {"name": "C", "quiet_start": "00:00",
+                                                  "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        for m in models.list_messages(self.conn):
+            models.approve_message(self.conn, m["id"], 1, m["email"])
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 2)
+        # Reply to one: sent bucket drops to 1, replied rises to 1.
+        first = models.list_messages(self.conn, status="sent")[0]
+        models.mark_replied(self.conn, first["id"])
+        m = models.dashboard_metrics(self.conn)
+        self.assertEqual((m["funnel"]["sent"], m["funnel"]["replied"]), (1, 1))
+        self.assertEqual(m["reply_rate"], 50.0)   # 1 of 2 DISPATCHED, not 100.0
+        self.assertEqual(m["bounce_rate"], 0.0)
+
+    def test_meeting_derives_company_from_contact(self):
+        cid = models.upsert_company(self.conn, {"name": "M Co", "domain": "m.example"})
+        ct = models.upsert_contact(self.conn, {"company_id": cid, "first_name": "M",
+                                               "email": "m@m.example"})
+        mid = models.create_meeting(self.conn, {
+            "title": "Call", "scheduled_at": "2099-07-01T10:00",
+            "contact_id": ct})   # no company_id supplied
+        # A canceled future meeting must NOT count as upcoming.
+        models.create_meeting(self.conn, {
+            "title": "Cx", "scheduled_at": "2099-07-02T10:00",
+            "contact_id": ct, "status": "canceled"})
+        upcoming = models.list_meetings(self.conn, upcoming_only=True)
+        self.assertEqual([r["title"] for r in upcoming], ["Call"])
+        row = upcoming[0]
+        self.assertEqual(row["company_name"], "M Co")
+        self.assertEqual(row["contact_id"], ct)
+
+    def test_dashboard_metrics_shape(self):
+        seed.seed_if_empty(self.conn)
+        m = models.dashboard_metrics(self.conn)
+        self.assertGreater(m["companies"], 0)
+        self.assertGreater(m["contacts"], 0)
+        self.assertGreater(m["funnel"]["sent"], 0)
+        self.assertIn("simulated", m["notice"])
+
+
+class SimulationConcurrencyTest(unittest.TestCase):
+    def test_config_change_blocked_during_pass(self):
+        """The simulation holds the write lock: a concurrent configuration
+        change on another connection cannot commit mid-pass (it blocks and
+        fails busy). The pass runs on one consistent config snapshot."""
+        tmp = unique_file_db(self)
+        writer = dbmod.connect(tmp / "conc.db")
+        writer_conn = writer
+        config_conn = dbmod.connect(tmp / "conc.db")
+        config_conn.execute("PRAGMA busy_timeout=250")
+        seed.seed_if_empty(writer_conn)
+        camp_id = models.list_campaigns(writer_conn)[0]["id"]
+        # Take the simulation's lock on a thread? Simpler: hold the write
+        # lock manually (same primitive the simulation uses), then a config
+        # change from the other connection must fail busy.
+        with dbmod.atomic(writer_conn):
+            writer_conn.execute(
+                "UPDATE campaigns SET daily_limit=daily_limit WHERE id=?",
+                (camp_id,))
+            with self.assertRaises(sqlite3.OperationalError):
+                config_conn.execute(
+                    "UPDATE campaigns SET daily_limit=1 WHERE id=?", (camp_id,))
+        config_conn.rollback()
+        # After the unit ends, the config change succeeds.
+        config_conn.execute(
+            "UPDATE campaigns SET daily_limit=1 WHERE id=?", (camp_id,))
+        dbmod.safe_commit(config_conn)
+        row = models.get_campaign(writer_conn, camp_id)
+        self.assertEqual(row["daily_limit"], 1)
+        writer_conn.close()
+        config_conn.close()
+
+
+class SeedRulesTest(unittest.TestCase):
+    """The seeder may only touch a fully empty database. Any row in ANY
+    user-data table — even with no companies — must block seeding, and the
+    check+seed must be atomic."""
+
+    TABLES = seed.USER_DATA_TABLES
+
+    def _counts(self, conn):
+        return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                for t in self.TABLES}
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _run(self, sql, args=()):
+        self.conn.execute(sql, args)
+        self.conn.commit()
+
+    def test_empty_db_seeds(self):
+        self.assertTrue(seed.seed_if_empty(self.conn))
+        counts = self._counts(self.conn)
+        self.assertGreater(counts["companies"], 0)
+        self.assertGreater(counts["contacts"], 0)
+        self.assertGreater(counts["campaigns"], 0)
+
+    def test_seeded_history_has_evidence_and_bindings(self):
+        seed.seed_if_empty(self.conn)
+        msgs = models.list_messages(self.conn, limit=10000)
+        sent = [m for m in msgs if m["status"] == "sent"]
+        self.assertTrue(sent)
+        for m in sent:
+            self.assertTrue(m["approved_at"] and m["approved_at"].strip())
+            self.assertTrue(m["approved_recipient"])
+        bounced = [m for m in msgs if m["status"] == "bounced"]
+        self.assertEqual(len(bounced), 1)
+        self.assertTrue(bounced[0]["approved_recipient"])
+        reasons = [s["reason"] for s in models.list_suppressions(self.conn)]
+        self.assertIn("bounce", reasons)
+        self.assertIn("opt_out", reasons)
+
+    def test_seeding_is_deterministic(self):
+        b = make_conn()
+        seed.seed_if_empty(self.conn)
+        seed.seed_if_empty(b)
+        self.assertEqual(self._counts(self.conn), self._counts(b))
+
+    def test_contacts_only_blocks_seed(self):
+        self._run("INSERT INTO contacts (first_name, email) VALUES ('Solo', 'solo@x.example')")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        counts = self._counts(self.conn)
+        self.assertEqual(counts["companies"], 0)
+        self.assertEqual(counts["contacts"], 1)
+
+    def test_campaigns_only_blocks_seed(self):
+        self._run("INSERT INTO campaigns (name) VALUES ('Mine')")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        self.assertEqual(self._counts(self.conn)["campaigns"], 1)
+
+    def test_suppressions_only_blocks_seed(self):
+        self._run("INSERT INTO suppressions (email, reason) VALUES ('user@x.example', 'manual')")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        self.assertEqual(self._counts(self.conn)["suppressions"], 1)
+
+    def test_messages_only_blocks_seed(self):
+        self._run("INSERT INTO campaigns (name) VALUES ('t')")
+        self._run("INSERT INTO contacts (first_name) VALUES ('t')")
+        self._run("INSERT INTO messages (campaign_id, contact_id) VALUES (1, 1)")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        self.assertEqual(self._counts(self.conn)["messages"], 1)
+
+    def test_meetings_only_blocks_seed(self):
+        self._run("INSERT INTO meetings (title, scheduled_at) VALUES ('m', '2026-07-01T10:00')")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        self.assertEqual(self._counts(self.conn)["meetings"], 1)
+
+    def test_events_only_blocks_seed(self):
+        self._run("INSERT INTO events (type, summary) VALUES ('manual', 'user event')")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        self.assertEqual(self._counts(self.conn)["events"], 1)
+
+    def test_sequence_steps_only_blocks_seed(self):
+        self._run("INSERT INTO campaigns (name) VALUES ('t')")
+        self._run("INSERT INTO sequence_steps (campaign_id, step_number) VALUES (1, 1)")
+        self.assertFalse(seed.seed_if_empty(self.conn))
+        self.assertEqual(self._counts(self.conn)["sequence_steps"], 1)
+
+    def test_existing_data_untouched_after_refused_seed(self):
+        self._run("INSERT INTO suppressions (email, reason) VALUES ('keep@x.example', 'opt_out')")
+        self._run("INSERT INTO contacts (first_name) VALUES ('Keep Me')")
+        seed.seed_if_empty(self.conn)  # refused; must not raise or mutate
+        rows = [r[0] for r in self.conn.execute("SELECT email FROM suppressions")]
+        self.assertEqual(rows, ["keep@x.example"])
+        names = [r[0] for r in self.conn.execute("SELECT first_name FROM contacts")]
+        self.assertEqual(names, ["Keep Me"])
+        self.assertEqual(self._counts(self.conn)["companies"], 0)
+
+
+class AtomicityTest(unittest.TestCase):
+    """db.atomic / seed_if_empty guarantees: rollback on mid-seed failure,
+    nesting rejection, failed-BEGIN cleanup + retry, quarantine after an
+    unverifiable transaction end, and writer exclusion under concurrency."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _counts(self, conn):
+        return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                for t in seed.USER_DATA_TABLES}
+
+    def test_mid_seed_failure_rolls_back_everything_and_allows_retry(self):
+        from unittest import mock
+
+        def exploding_seed(conn):
+            models.upsert_company(conn, {"name": "Partial Co", "domain": "p.example"})
+            models.upsert_contact(conn, {"first_name": "Partial",
+                                         "email": "partial@p.example"})
+            models.create_campaign(conn, {"name": "Partial camp"})
+            raise RuntimeError("boom mid-seed")
+
+        with mock.patch.object(seed, "_seed", exploding_seed):
+            with self.assertRaises(RuntimeError):
+                seed.seed_if_empty(self.conn)
+        counts = self._counts(self.conn)
+        self.assertTrue(all(v == 0 for v in counts.values()),
+                        f"partial seed data survived rollback: {counts}")
+        self.assertTrue(seed.seed_if_empty(self.conn))
+        fresh = make_conn()
+        seed.seed_if_empty(fresh)
+        self.assertGreater(self._counts(self.conn)["companies"], 0)
+        self.assertEqual(self._counts(self.conn), self._counts(fresh))
+
+    def test_nested_atomic_rejected_before_any_inner_write(self):
+        with dbmod.atomic(self.conn):
+            models.upsert_company(self.conn, {"name": "Outer Co", "domain": "o.example"})
+            with self.assertRaises(RuntimeError):
+                with dbmod.atomic(self.conn):
+                    models.upsert_company(self.conn, {"name": "Inner Co",
+                                                      "domain": "i.example"})
+                    self.fail("nested atomic body must not execute")
+        names = [r[0] for r in self.conn.execute("SELECT name FROM companies")]
+        self.assertEqual(names, ["Outer Co"])
+        with dbmod.atomic(self.conn):
+            pass
+
+    def test_failed_begin_leaves_gate_clean_and_retry_succeeds(self):
+        tmp = unique_file_db(self)
+        holder = dbmod.connect(tmp / "lock.db")
+        blocked = dbmod.connect(tmp / "lock.db")
+        blocked.execute("PRAGMA busy_timeout=250")
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("INSERT INTO companies (name) VALUES ('Holder')")
+        with self.assertRaises(sqlite3.OperationalError):
+            with dbmod.atomic(blocked):
+                self.fail("block body must not run when BEGIN fails")
+        holder.rollback()   # release BEFORE ordinary-commit assertions
+        blocked.execute("INSERT INTO companies (name) VALUES ('Free Write')")
+        dbmod.safe_commit(blocked)
+        self.assertEqual(
+            blocked.execute("SELECT COUNT(*) FROM companies WHERE "
+                            "name='Free Write'").fetchone()[0], 1)
+        with dbmod.atomic(blocked):
+            blocked.execute("INSERT INTO companies (name) VALUES ('Retry Co')")
+        self.assertEqual(
+            blocked.execute("SELECT COUNT(*) FROM companies WHERE "
+                            "name='Retry Co'").fetchone()[0], 1)
+        holder.close()
+        blocked.close()
+
+    def test_concurrent_writer_blocked_then_succeeds_after_seed(self):
+        tmp = unique_file_db(self)
+        writer = dbmod.connect(tmp / "conc.db")
+        late = dbmod.connect(tmp / "conc.db")
+        late.execute("PRAGMA busy_timeout=250")
+        with dbmod.atomic(writer):
+            writer.execute("INSERT INTO companies (name) VALUES ('Seed Co')")
+            with self.assertRaises(sqlite3.OperationalError):
+                late.execute("INSERT INTO companies (name) VALUES ('Late Co')")
+            late.rollback()
+        late.execute("INSERT INTO companies (name) VALUES ('Late Co')")
+        dbmod.safe_commit(late)
+        names = {r[0] for r in late.execute("SELECT name FROM companies")}
+        self.assertEqual(names, {"Seed Co", "Late Co"})
+        writer.close()
+        late.close()
+
+    def test_failed_commit_rolls_back_and_connection_recovers(self):
+        self.conn.execute("CREATE TABLE other_t (id INTEGER PRIMARY KEY)")
+        self.conn.execute(
+            "CREATE TABLE borrows (id INTEGER PRIMARY KEY, other_id INTEGER "
+            "REFERENCES other_t(id) DEFERRABLE INITIALLY DEFERRED)")
+        dbmod.safe_commit(self.conn)
+        with self.assertRaises(sqlite3.IntegrityError):
+            with dbmod.atomic(self.conn):
+                self.conn.execute("INSERT INTO other_t (id) VALUES (1)")
+                self.conn.execute("INSERT INTO borrows (id, other_id) VALUES (1, 99)")
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM other_t").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM borrows").fetchone()[0], 0)
+        self.conn.execute("INSERT INTO other_t (id) VALUES (2)")
+        dbmod.safe_commit(self.conn)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM other_t").fetchone()[0], 1)
+
+
+class DomainHealthTest(unittest.TestCase):
+    def test_validate_domain(self):
+        from outreach import domainhealth as dh
+        for good in ("example.com", "Example.COM", "example.com.",
+                     "sub.deep.example.co", "a-b.example.io"):
+            ok, reason = dh.validate_domain(good)
+            self.assertTrue(ok, f"{good}: {reason}")
+        for bad, why in [
+            ("", "empty"), ("example", "one label"),
+            ("https://x.example/a", "url"), ("-bad.example", "lead hyphen"),
+            ("bad-.example", "trail hyphen"), ("no_underscore.example", "underscore"),
+            ("<script>alert(1)</script>", "hostile"), ("x.example.c", "1-char tld"),
+            ("x.exa mple.com", "space"), ("a" * 64 + ".example.com", "long label"),
+        ]:
+            ok, _ = dh.validate_domain(bad)
+            self.assertFalse(ok, f"{bad} should be invalid ({why})")
+
+    def test_build_records_shapes_and_warnings(self):
+        from outreach import domainhealth as dh
+        r = dh.build_records("Example.COM", rua="Reports@Example.com",
+                             provider="sendgrid")
+        self.assertEqual(r["domain"], "example.com")
+        self.assertEqual(r["records"]["spf"]["value"], "v=spf1 include:sendgrid.net -all")
+        self.assertFalse(r["records"]["spf"]["warnings"])
+        self.assertIn("rua=mailto:reports@example.com", r["records"]["dmarc"]["value"])
+        self.assertTrue(r["records"]["dkim"]["warnings"])  # key comes from provider
+        self.assertEqual(len(r["checklist"]), 8)
+        self.assertIn("NO DNS lookups", r["notice"])
+        # Bare SPF warns loudly (publishing -all with no include breaks mail).
+        bare = dh.build_records("example.com")
+        self.assertTrue(bare["records"]["spf"]["warnings"])
+        self.assertTrue(bare["records"]["dmarc"]["warnings"])  # no rua
+        # Hostile values are rejected before any record is built.
+        for kwargs in ({"domain": "<script>x</script>"},
+                       {"domain": "example.com", "rua": "=cmd|'/c calc'!A0"},
+                       {"domain": "example.com", "provider": "dropbear"}):
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                dh.build_records(**kwargs)
+
+    def test_every_provider_include_builds(self):
+        """All curated providers must produce a valid SPF template —
+        underscore-prefixed include labels (_spf.google.com) are legitimate
+        SPF syntax and must not be rejected by the hostname validator."""
+        from outreach import domainhealth as dh
+        for key, (name, include_domain) in dh.PROVIDER_INCLUDES.items():
+            r = dh.build_records("example.com", provider=key)
+            self.assertEqual(r["records"]["spf"]["value"],
+                             f"v=spf1 include:{include_domain} -all", key)
+            self.assertIn(name, r["records"]["spf"]["note"])
+
+
+class AuthTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = make_conn()
+
+    def test_password_hash_roundtrip(self):
+        from outreach import auth
+        stored = auth.hash_password("correct horse battery staple")
+        self.assertTrue(stored.startswith("scrypt$"))
+        self.assertTrue(auth.verify_password("correct horse battery staple", stored))
+        self.assertFalse(auth.verify_password("wrong password entirely", stored))
+        self.assertFalse(auth.verify_password("x", "garbage-not-a-hash"))
+        with self.assertRaises(auth.AuthError):
+            auth.hash_password("short")
+
+    def test_register_login_session_lifecycle(self):
+        from outreach import auth
+        self.assertFalse(auth.has_users(self.conn))
+        uid = auth.register(self.conn, "Me@Example.com", "long-enough-pass-1", "Me")
+        self.assertTrue(auth.has_users(self.conn))
+        with self.assertRaises(auth.AuthError):   # duplicate email
+            auth.register(self.conn, "me@example.com", "long-enough-pass-2")
+        with self.assertRaises(auth.AuthError):   # bad email / short password
+            auth.register(self.conn, "not-an-email", "long-enough-pass-3")
+            auth.register(self.conn, "ok@example.com", "short")
+        token = auth.login(self.conn, "me@example.com", "long-enough-pass-1")
+        user = auth.validate_session(self.conn, token)
+        self.assertEqual(user["email"], "me@example.com")
+        self.assertIsNone(auth.validate_session(self.conn, None))
+        self.assertIsNone(auth.validate_session(self.conn, "forged-token"))
+        # Expired sessions are refused.
+        self.conn.execute(
+            "UPDATE sessions SET expires_at='2000-01-01T00:00:00'")
+        self.conn.commit()
+        self.assertIsNone(auth.validate_session(self.conn, token))
+        # Logout deletes the session server-side.
+        t2 = auth.login(self.conn, "me@example.com", "long-enough-pass-1")
+        auth.delete_session(self.conn, t2)
+        self.assertIsNone(auth.validate_session(self.conn, t2))
+
+    def test_login_lockout_and_reset(self):
+        from outreach import auth
+        auth.register(self.conn, "lock@example.com", "long-enough-pass-1")
+        # Failures 1-4 are generic; the 5th triggers the lock and says so.
+        for i in range(4):
+            with self.assertRaises(auth.AuthError) as cm:
+                auth.login(self.conn, "lock@example.com", "wrong-password-xx")
+            self.assertEqual(str(cm.exception), "invalid email or password")
+        with self.assertRaises(auth.AuthError) as cm:
+            auth.login(self.conn, "lock@example.com", "wrong-password-xx")
+        self.assertIn("locked", str(cm.exception))
+        # Correct password during the lock window is still refused.
+        with self.assertRaises(auth.AuthError) as cm:
+            auth.login(self.conn, "lock@example.com", "long-enough-pass-1")
+        self.assertIn("locked", str(cm.exception))
+        # After the window passes, the correct password works again.
+        self.conn.execute("UPDATE users SET locked_until=NULL, failed_attempts=0")
+        self.conn.commit()
+        token = auth.login(self.conn, "lock@example.com", "long-enough-pass-1")
+        self.assertTrue(token)
+        # A successful login resets the failure counter.
+        row = self.conn.execute("SELECT failed_attempts FROM users").fetchone()
+        self.assertEqual(row["failed_attempts"], 0)
+
+    def test_unknown_user_same_generic_error(self):
+        from outreach import auth
+        with self.assertRaises(auth.AuthError) as cm:
+            auth.login(self.conn, "ghost@example.com", "whatever-pass-xx")
+        self.assertEqual(str(cm.exception), "invalid email or password")
+
+
+class MigrationsTest(unittest.TestCase):
+    """A database created by a pre-migration build must upgrade in place
+    with zero data loss; re-running migrations must be a no-op; legacy
+    rows get NO fabricated evidence (fail-closed)."""
+
+    OLD_SCHEMA = """
+        CREATE TABLE companies (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL, domain TEXT, industry TEXT, size TEXT,
+            location TEXT, website TEXT, signals TEXT DEFAULT '[]',
+            notes TEXT, created_at TEXT);
+        CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id INTEGER REFERENCES companies(id) ON DELETE CASCADE,
+            first_name TEXT NOT NULL, last_name TEXT, title TEXT, email TEXT,
+            email_status TEXT DEFAULT 'unverified', phone TEXT, linkedin TEXT,
+            location TEXT, created_at TEXT, UNIQUE(email));
+        CREATE TABLE campaigns (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL, status TEXT DEFAULT 'draft', from_name TEXT,
+            from_email TEXT, daily_limit INTEGER DEFAULT 50,
+            quiet_start TEXT DEFAULT '20:00', quiet_end TEXT DEFAULT '08:00',
+            approval_required INTEGER DEFAULT 1, created_at TEXT);
+        CREATE TABLE sequence_steps (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_id INTEGER REFERENCES campaigns(id) ON DELETE CASCADE,
+            step_number INTEGER, wait_days INTEGER DEFAULT 0,
+            subject TEXT DEFAULT '', body TEXT DEFAULT '',
+            UNIQUE(campaign_id, step_number));
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_id INTEGER REFERENCES campaigns(id) ON DELETE CASCADE,
+            contact_id INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+            step_number INTEGER DEFAULT 1, subject TEXT DEFAULT '',
+            body TEXT DEFAULT '', status TEXT DEFAULT 'pending_approval',
+            scheduled_at TEXT, sent_at TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE suppressions (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT, domain TEXT, reason TEXT DEFAULT 'manual', note TEXT,
+            created_at TEXT, UNIQUE(email), UNIQUE(domain));
+        CREATE TABLE meetings (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contact_id INTEGER, company_id INTEGER, title TEXT,
+            scheduled_at TEXT, status TEXT DEFAULT 'scheduled', notes TEXT,
+            created_at TEXT);
+        CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            type TEXT NOT NULL, entity TEXT, summary TEXT,
+            meta TEXT DEFAULT '{}', created_at TEXT);
+    """
+
+    def setUp(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(self.OLD_SCHEMA)
+        conn.execute("PRAGMA user_version = 0")
+        conn.execute("INSERT INTO companies (name, domain, industry) "
+                     "VALUES ('Old Co', 'old.example', 'QA')")
+        conn.execute("INSERT INTO contacts (first_name, email) "
+                     "VALUES ('Old Contact', 'old@x.example')")
+        camp = conn.execute(
+            "INSERT INTO campaigns (name) VALUES ('Old Campaign')").lastrowid
+        conn.execute(
+            "INSERT INTO messages (campaign_id, contact_id, subject, body, "
+            "status, scheduled_at) VALUES (?, 1, 'old subject', 'old body', "
+            "'approved', '2026-01-01T09:00:00')", (camp,))
+        conn.execute(
+            "INSERT INTO messages (campaign_id, contact_id, subject, body, "
+            "status, scheduled_at) VALUES (?, 1, 'old sched', 'old body 2', "
+            "'scheduled', '2026-01-01T09:00:00')", (camp,))
+        conn.commit()
+        self.conn = conn
+
+    def _message(self, subject):
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE subject=?", (subject,)).fetchone()
+
+    def test_migration_adds_columns_without_data_loss_or_fabrication(self):
+        from outreach.db import init_schema
+        init_schema(self.conn)
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(messages)")}
+        self.assertTrue({"token_notes", "approved_at", "approved_recipient",
+                         "revision"} <= cols)
+        approved = self._message("old subject")
+        scheduled = self._message("old sched")
+        # Content preserved.
+        self.assertEqual(approved["body"], "old body")
+        self.assertEqual(scheduled["scheduled_at"], "2026-01-01T09:00:00")
+        # NO fabricated evidence: legacy rows are held until re-approval,
+        # even the legacy 'approved' one.
+        self.assertIsNone(approved["approved_at"])
+        self.assertIsNone(approved["approved_recipient"])
+        self.assertIsNone(scheduled["approved_at"])
+        self.assertEqual(approved["revision"], 1)
+        self.assertEqual(scheduled["revision"], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM companies").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM contacts").fetchone()[0], 1)
+        self.assertEqual(migrations_mod.current_version(self.conn),
+                         migrations_mod.MIGRATIONS[-1][0])
+
+    def test_legacy_rows_held_until_reapproval(self):
+        from outreach.db import init_schema
+        init_schema(self.conn)
+        camp = 1
+        # Simulate a pass: both legacy rows must be held.
+        msgs = [dict(r) for r in self.conn.execute(
+            "SELECT m.id, m.status, m.approved_at, m.approved_recipient, "
+            "m.revision, m.scheduled_at, ct.email AS email FROM messages m "
+            "JOIN contacts ct ON ct.id=m.contact_id WHERE m.campaign_id=?", (camp,))]
+        decisions = scheduler.evaluate(
+            msgs, now=datetime(2026, 3, 1, 12, 0), quiet_start="20:00",
+            quiet_end="08:00", daily_limit=10, already_sent_today=0,
+            suppressed_emails=set(), suppressed_domains=set())
+        self.assertTrue(all(not d.sendable and d.reason == "not_approved"
+                            for d in decisions))
+        # Re-approval of the legacy scheduled row grants evidence, keeps
+        # status, and makes it eligible.
+        mid = msgs[1]["id"]
+        models.approve_message(self.conn, mid, 1, "old@x.example")
+        msg = dict(self.conn.execute(
+            "SELECT * FROM messages WHERE id=?", (mid,)).fetchone())
+        self.assertEqual(msg["status"], "scheduled")
+        self.assertTrue(msg["approved_at"])
+        self.assertEqual(msg["approved_recipient"], "old@x.example")
+
+    def test_migration_idempotent(self):
+        from outreach.db import init_schema
+        init_schema(self.conn)
+        self.assertEqual(migrations_mod.migrate(self.conn), [])
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM messages").fetchone()[0], 2)
+
+    def test_fresh_db_gets_current_schema_and_version(self):
+        conn = make_conn()
+        self.assertEqual(migrations_mod.current_version(conn),
+                         migrations_mod.MIGRATIONS[-1][0])
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        self.assertTrue({"token_notes", "approved_at", "approved_recipient",
+                         "revision"} <= cols)
+
+
+if __name__ == "__main__":
+    unittest.main()

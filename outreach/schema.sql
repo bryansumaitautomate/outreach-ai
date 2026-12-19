@@ -1,0 +1,177 @@
+-- Outreach database schema (SQLite).
+-- Clean-room design; no third-party schema was copied.
+
+PRAGMA foreign_keys = ON;
+
+-- Companies: prospecting targets. `signals` holds a JSON array of buying
+-- signals (synthetic in the current slice; see docs/ROADMAP.md).
+CREATE TABLE IF NOT EXISTS companies (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    domain      TEXT,
+    industry    TEXT,
+    size        TEXT,                 -- e.g. "11-50", "201-500"
+    location    TEXT,
+    website     TEXT,
+    signals     TEXT NOT NULL DEFAULT '[]',   -- JSON array of strings
+    notes       TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(name, domain)
+);
+
+-- Contacts belong to a company.
+-- email_status: unverified | valid | risky | invalid  (see verify.py).
+CREATE TABLE IF NOT EXISTS contacts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id    INTEGER REFERENCES companies(id) ON DELETE CASCADE,
+    first_name    TEXT NOT NULL,
+    last_name     TEXT,
+    title         TEXT,
+    email         TEXT,
+    email_status  TEXT NOT NULL DEFAULT 'unverified',
+    phone         TEXT,
+    linkedin      TEXT,
+    location      TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(email)
+);
+
+-- Campaigns group a sequence of steps and carry safety settings.
+-- status: draft | active | paused
+CREATE TABLE IF NOT EXISTS campaigns (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'draft',
+    from_name         TEXT,
+    from_email        TEXT,
+    daily_limit       INTEGER NOT NULL DEFAULT 50,
+    quiet_start       TEXT NOT NULL DEFAULT '20:00',
+    quiet_end         TEXT NOT NULL DEFAULT '08:00',
+    approval_required INTEGER NOT NULL DEFAULT 1,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Ordered steps within a campaign. Templates use {{token}} placeholders.
+CREATE TABLE IF NOT EXISTS sequence_steps (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    step_number INTEGER NOT NULL,
+    wait_days   INTEGER NOT NULL DEFAULT 0,   -- days to wait after prior step
+    subject     TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL DEFAULT '',
+    UNIQUE(campaign_id, step_number)
+);
+
+-- Messages are the rendered, per-contact outbound drafts.
+-- status lifecycle:
+--   draft -> pending_approval -> approved -> scheduled -> sent
+--   (branches: skipped, bounced, replied)
+-- Approval-by-default: messages start in pending_approval and cannot be
+-- scheduled/sent until explicitly approved.
+-- token_notes: JSON {missing: [...], unknown: [...]} captured at render time
+--   so the review queue can flag drafts that used fallback text.
+-- approved_at: timestamp set when a human approved the draft. Dispatch
+--   eligibility requires this evidence; 'scheduled' rows without it
+--   (legacy or tampered) are conservatively held.
+-- approved_recipient: the exact contact email the reviewer approved for.
+--   Dispatch fails closed if the contact's current email differs.
+-- revision: collision-safe content counter, incremented by every edit.
+--   Approvals bind to the revision AND recipient the reviewer saw; stale
+--   reviews are refused so nobody approves unseen content or recipients.
+CREATE TABLE IF NOT EXISTS messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id   INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    contact_id    INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    step_number   INTEGER NOT NULL DEFAULT 1,
+    subject       TEXT NOT NULL DEFAULT '',
+    body          TEXT NOT NULL DEFAULT '',
+    token_notes   TEXT NOT NULL DEFAULT '{}',
+    status        TEXT NOT NULL DEFAULT 'pending_approval',
+    approved_at   TEXT,
+    approved_recipient TEXT,
+    revision      INTEGER NOT NULL DEFAULT 1,
+    scheduled_at  TEXT,
+    sent_at       TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Suppression list. A match on email OR domain blocks all sends.
+-- reason: opt_out | bounce | manual | complaint
+CREATE TABLE IF NOT EXISTS suppressions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    email       TEXT,
+    domain      TEXT,
+    reason      TEXT NOT NULL DEFAULT 'manual',
+    note        TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(email),
+    UNIQUE(domain)
+);
+
+-- Meetings booked from outreach (used by the dashboard).
+-- status: scheduled | completed | no_show | canceled
+CREATE TABLE IF NOT EXISTS meetings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id  INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
+    company_id  INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    title       TEXT,
+    scheduled_at TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'scheduled',
+    notes       TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Append-only activity/event log. Powers funnel metrics & recent activity.
+-- type examples: contact_added, message_approved, message_sent,
+--   message_replied, message_bounced, opt_out, meeting_booked
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    type        TEXT NOT NULL,
+    entity      TEXT,              -- "contact:42", "message:7", etc.
+    summary     TEXT,
+    meta        TEXT NOT NULL DEFAULT '{}',   -- JSON
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Sending/email domains the operator says they use. role: 'email' | 'sending'.
+-- No verification is performed in this build: verified_at stays NULL and the
+-- UI says so. Kept for guidance + campaign sanity checks later.
+CREATE TABLE IF NOT EXISTS sending_domains (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain      TEXT NOT NULL UNIQUE,
+    role        TEXT NOT NULL DEFAULT 'sending',
+    notes       TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Membership accounts. Passwords are scrypt-hashed (salt + parameters
+-- encoded in password_hash); plaintext is never stored. failed_attempts /
+-- locked_until implement a simple login-throttle.
+CREATE TABLE IF NOT EXISTS users (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    email           TEXT NOT NULL UNIQUE,
+    display_name    TEXT,
+    password_hash   TEXT NOT NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until    TEXT,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Sessions: the bearer token lives only in an HttpOnly cookie; the DB
+-- stores its SHA-256 so a DB leak cannot be replayed as logins.
+CREATE TABLE IF NOT EXISTS sessions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash  TEXT NOT NULL UNIQUE,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_company ON contacts(company_id);
+CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(status);
+CREATE INDEX IF NOT EXISTS idx_messages_campaign ON messages(campaign_id);
+CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);

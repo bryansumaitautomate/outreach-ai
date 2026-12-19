@@ -1,0 +1,1302 @@
+/* Outreach — front-end app (vanilla JS, no frameworks).
+   Hash-based views over the local JSON API. All rendering is client-side
+   template literals; state is fetched fresh per view. */
+
+"use strict";
+
+/* ---------------- utilities ---------------- */
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: opts.body ? {"Content-Type": "application/json"} : {},
+    method: opts.method || (opts.body ? "POST" : "GET"),
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  let data = {};
+  try { data = await res.json(); } catch { /* non-JSON */ }
+  if (!res.ok) {
+    // Session expired/absent: bounce to the login view. Auth endpoints
+    // themselves report their own errors instead.
+    if (res.status === 401 && !path.startsWith("/api/auth")) {
+      ME = null;
+      if (location.hash !== "#/login") location.hash = "#/login";
+    }
+    const msg = data.error || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+/* Signed-in member (null until /api/auth/me succeeds). */
+let ME = null;
+
+function toast(msg, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+/* modal */
+function openModal(title, bodyHtml) {
+  $("#modalTitle").textContent = title;
+  $("#modalBody").innerHTML = bodyHtml;
+  $("#modal").hidden = false;
+  const first = $("#modalBody input, #modalBody select, #modalBody textarea, #modalBody .btn");
+  if (first) first.focus();
+}
+function closeModal() { $("#modal").hidden = true; $("#modalBody").innerHTML = ""; }
+$("#modalClose").addEventListener("click", closeModal);
+$("#modal").addEventListener("click", (e) => { if (e.target === $("#modal")) closeModal(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+
+function fmtWhen(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return iso;
+  return d.toLocaleString(undefined, {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"});
+}
+function fmtDay(iso) {
+  const d = new Date(iso + "T00:00:00");
+  return isNaN(d) ? iso.slice(5) : d.toLocaleDateString(undefined, {month:"short", day:"numeric"});
+}
+
+/* status chips */
+const EMAIL_CHIP = {
+  valid:     '<span class="chip ok" title="Passed syntax checks. Deliverability NOT verified (no network in this build).">valid*</span>',
+  risky:     '<span class="chip warn" title="Role account or disposable domain (heuristic). Deliverability NOT verified.">risky*</span>',
+  invalid:   '<span class="chip bad" title="Fails syntax checks.">invalid</span>',
+  unverified:'<span class="chip dim" title="Not checked yet.">unverified</span>',
+};
+const MSG_CHIP = {
+  pending_approval:'<span class="chip accent">needs approval</span>',
+  approved:'<span class="chip dim">approved</span>',
+  scheduled:'<span class="chip purple">scheduled</span>',
+  sent:'<span class="chip ok" title="Simulated dispatch — no email left this machine.">sent*</span>',
+  replied:'<span class="chip ok">replied</span>',
+  bounced:'<span class="chip bad">bounced</span>',
+  skipped:'<span class="chip dim">skipped</span>',
+};
+const CAMPAIGN_CHIP = {
+  draft:'<span class="chip dim">draft</span>',
+  active:'<span class="chip ok">active</span>',
+  paused:'<span class="chip warn">paused</span>',
+};
+
+const NOT_SIM_NOTE = '* "sent" marks a simulated local dispatch. No email leaves this machine.';
+
+/* ---------------- routing ---------------- */
+
+const views = {};
+const NAV_ALIAS = {company: "companies", contact: "contacts", campaign: "campaigns"};
+function navigate() {
+  const hash = location.hash || "#/dashboard";
+  const [_, name, arg] = hash.split("/");
+  // Membership gate: everything except the login view needs a signed-in
+  // member. The data endpoints enforce this too (401 -> api() bounces here).
+  if (!ME && name !== "login") {
+    if (hash !== "#/login") { location.hash = "#/login"; return; }
+  }
+  if (ME && name === "login") {
+    location.hash = "#/dashboard";
+    return;
+  }
+  const view = views[name] || views.dashboard;
+  closeModal();
+  const activeName = NAV_ALIAS[name] || name;
+  $$(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.view === activeName));
+  $("#main").innerHTML = '<div class="empty">Loading…</div>';
+  view($("#main"), arg).catch((e) => {
+    $("#main").innerHTML = `<div class="notice warn"><div><strong>Could not load view.</strong><br>${esc(e.message)}</div></div>`;
+  });
+  if (window.innerWidth <= 760) {
+    $("#sidenav").classList.remove("open");
+    $("#navToggle").setAttribute("aria-expanded", "false");
+  }
+  window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", navigate);
+
+$("#navToggle").addEventListener("click", () => {
+  const nav = $("#sidenav");
+  const open = nav.classList.toggle("open");
+  $("#navToggle").setAttribute("aria-expanded", String(open));
+});
+
+/* ---------------- dashboard ---------------- */
+
+views.dashboard = async (el) => {
+  const d = await api("/api/dashboard");
+  const m = d.metrics;
+  const f = m.funnel;
+  const maxF = Math.max(1, f.pending_approval, f.approved, f.scheduled, f.sent, f.replied);
+  const funnel = [
+    ["Needs approval", f.pending_approval, "var(--accent)"],
+    ["Approved", f.approved, "var(--purple)"],
+    ["Scheduled", f.scheduled, "var(--purple)"],
+    ["Sent*", f.sent, "var(--ok)"],
+    ["Replied", f.replied, "var(--ok)"],
+  ].map(([label, n, color]) => `
+    <div class="funnel-row">
+      <div class="funnel-label">${esc(label)}</div>
+      <div class="funnel-track"><div class="funnel-fill" style="width:${Math.round(100*n/maxF)}%;background:${color}"></div></div>
+      <div class="funnel-num">${n}</div>
+    </div>`).join("");
+
+  // 14-day simulated-send bars (local event log)
+  const days = [];
+  const today = new Date();
+  for (let i = 13; i >= 0; i--) {
+    const dt = new Date(today); dt.setDate(dt.getDate() - i);
+    days.push(dt.toISOString().slice(0, 10));
+  }
+  const byDay = m.sent_by_day || {};
+  const maxDay = Math.max(1, ...days.map((k) => byDay[k] || 0));
+  const bars = days.map((k) =>
+    `<div class="bar" style="height:${Math.round(100*(byDay[k]||0)/maxDay)}%" title="${esc(fmtDay(k))}: ${byDay[k]||0} simulated send(s)"></div>`).join("");
+  const axis = days.map((k, i) => (i % 2 === 0 ? `<span>${esc(fmtDay(k))}</span>` : "<span></span>")).join("");
+
+  const events = (d.events || []).map((e) => `
+    <li><span class="dot" style="background:${eventColor(e.type)}"></span>
+      <span>${esc(e.summary || prettyEvent(e.type))}</span>
+      <span class="t">${esc(fmtWhen(e.created_at))}</span>
+    </li>`).join("") || '<li class="empty">No activity yet.</li>';
+
+  const meetings = (d.upcoming_meetings || []).map((mt) => `
+    <tr><td><span class="cell-main">${esc(mt.title || "Meeting")}</span>
+      <div class="cell-sub">${esc([mt.first_name, mt.last_name].filter(Boolean).join(" ") || "")}</div></td>
+    <td><span class="chip dim">${esc(mt.company_name || "—")}</span></td>
+    <td class="num">${esc(fmtWhen(mt.scheduled_at))}</td></tr>`).join("")
+    || '<tr><td colspan="3" class="empty">No upcoming meetings.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow">
+        <h1>Dashboard</h1>
+        <p class="page-sub">Your local outreach workspace — synthetic sample data included.</p>
+      </div>
+      <a class="btn primary" href="#/review">
+        Review queue (${d.review_queue_count})
+      </a>
+    </div>
+
+    <div class="notice">
+      <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
+      <div><strong>What the numbers mean.</strong> Everything here reflects data stored locally in this workspace.
+      “Sent*” counts are <strong>simulated dispatches</strong> — no email is transmitted. Metrics are not
+      comparable to real campaign results.</div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric"><div class="m-label">Companies</div><div class="m-value">${m.companies}</div>
+        <div class="m-extra">${m.contacts} contacts · ${m.verified_contacts} syntax-valid*</div></div>
+      <div class="metric"><div class="m-label">Needs approval</div>
+        <div class="m-value ${f.pending_approval ? "tone-warn" : ""}">${f.pending_approval}</div>
+        <div class="m-extra">drafts awaiting review</div></div>
+      <div class="metric"><div class="m-label">Sent*</div><div class="m-value">${f.sent}</div>
+        <div class="m-extra">simulated dispatches</div></div>
+      <div class="metric"><div class="m-label">Replies</div><div class="m-value">${f.replied}</div>
+        <div class="m-extra">${m.reply_rate}% of simulated sends</div></div>
+      <div class="metric"><div class="m-label">Bounces</div><div class="m-value ${f.bounced ? "tone-bad" : ""}">${f.bounced}</div>
+        <div class="m-extra">${m.bounce_rate}% · auto-suppressed</div></div>
+      <div class="metric"><div class="m-label">Meetings</div><div class="m-value tone-accent">${m.meetings_upcoming}</div>
+        <div class="m-extra">upcoming · ${m.suppressed} suppressed</div></div>
+    </div>
+
+    <div class="grid-2">
+      <div>
+        <div class="card">
+          <div class="card-head">
+            <div class="grow"><h2>Message pipeline</h2>
+              <p class="card-sub">Local message counts by approval stage — nothing is transmitted.</p></div>
+          </div>
+          <div class="funnel">${funnel}</div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div class="grow"><h2>Simulated sends — last 14 days</h2>
+              <p class="card-sub">From the local event log. Hover a bar for detail.</p></div>
+          </div>
+          <div class="bars">${bars}</div>
+          <div class="bar-axis">${axis}</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Upcoming meetings</h2></div>
+            <a class="btn sm" href="#/contacts">Add from a contact →</a></div>
+          <div class="table-wrap"><table class="tbl">
+            <thead><tr><th>Meeting</th><th>Company</th><th class="num">When</th></tr></thead>
+            <tbody>${meetings}</tbody></table></div>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Recent activity</h2></div></div>
+          <ul class="feed">${events}</ul>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Build status</h2></div></div>
+          <div class="notice ok" style="margin-bottom:10px"><div><strong>Working now:</strong> prospecting lists, contacts,
+          CSV import/export, campaign drafting, review queue, suppressions, simulated dispatch.</div></div>
+          <div class="notice warn" style="margin-bottom:0"><div><strong>Not implemented:</strong> real sending,
+          deliverability checks, enrichment, integrations. See the
+          <a href="#/roadmap">roadmap</a>.</div></div>
+        </div>
+      </div>
+    </div>`;
+  refreshReviewBadge();
+};
+
+function eventColor(type) {
+  if (type.includes("sent")) return "var(--ok)";
+  if (type.includes("bounce")) return "var(--bad)";
+  if (type.includes("opt_out") || type.includes("suppress")) return "var(--warn)";
+  return "var(--accent)";
+}
+function prettyEvent(type) {
+  return type.replace(/_/g, " ");
+}
+
+/* ---------------- companies ---------------- */
+
+views.companies = async (el, arg) => {
+  if (arg) return companyDetail(el, arg);
+  const params = new URLSearchParams(location.hash.split("?")[1] || "");
+  const q = params.get("q") || "";
+  // All three toolbar filters (q, industry, signal) must reach the API —
+  // previously only q was sent, so the dropdowns changed the hash but not
+  // the table.
+  const apiQ = new URLSearchParams();
+  for (const k of ["q", "industry", "signal"]) {
+    const v = params.get(k);
+    if (v) apiQ.set(k, v);
+  }
+  const data = await api(`/api/companies?${apiQ.toString()}`);
+  const industryOpts = ['<option value="">All industries</option>']
+    .concat(data.industries.map((i) => `<option ${params.get("industry")===i?"selected":""}>${esc(i)}</option>`)).join("");
+  const signalOpts = ['<option value="">Any signal</option>']
+    .concat(data.signals.map((s) => `<option ${params.get("signal")===s?"selected":""}>${esc(s)}</option>`)).join("");
+
+  const rows = data.companies.map((c) => `
+    <tr>
+      <td><a class="rowlink" href="#/company/${c.id}"><span class="cell-main">${esc(c.name)}</span></a>
+        <div class="cell-sub">${esc(c.domain || "")}</div></td>
+      <td>${esc(c.industry || "—")}</td>
+      <td>${esc(c.size || "—")}</td>
+      <td>${esc(c.location || "—")}</td>
+      <td>${(c.signals||[]).slice(0,2).map((s)=>`<span class="chip accent" title="${esc(s)}">${esc(s)}</span>`).join(" ")}
+        ${(c.signals||[]).length>2?`<span class="cell-sub">+${c.signals.length-2}</span>`:""}</td>
+      <td class="num">${c.contact_count}</td>
+    </tr>`).join("") || '<tr><td colspan="6" class="empty">No companies match. Add one or import a CSV.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Companies</h1>
+        <p class="page-sub">Prospect list with signal tags. ${data.companies.length} shown.</p></div>
+      <button class="btn primary" id="addCompany">+ Add company</button>
+    </div>
+    <form class="toolbar" id="filterForm">
+      <input type="search" name="q" placeholder="Search name, domain, location…" value="${esc(q)}">
+      <select name="industry">${industryOpts}</select>
+      <select name="signal">${signalOpts}</select>
+      <button class="btn" type="submit">Filter</button>
+    </form>
+    <div class="card" style="padding:0">
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th>Company</th><th>Industry</th><th>Size</th><th>Location</th><th>Signals</th><th class="num">Contacts</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+    </div>`;
+
+  $("#filterForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const p = new URLSearchParams();
+    for (const [k, v] of fd.entries()) if (v) p.set(k, v);
+    location.hash = "#/companies" + (p.toString() ? "?" + p.toString() : "");
+  });
+  $("#addCompany").addEventListener("click", () => companyForm());
+};
+
+async function companyDetail(el, id) {
+  const c = await api(`/api/companies/${id}`);
+  const contacts = (c.contacts || []).map((ct) => `
+    <tr>
+      <td><a class="rowlink" href="#/contact/${ct.id}"><span class="cell-main">${esc(ct.first_name)} ${esc(ct.last_name||"")}</span></a>
+        <div class="cell-sub">${esc(ct.title||"")}</div></td>
+      <td>${esc(ct.email||"—")}</td>
+      <td>${EMAIL_CHIP[ct.email_status]||""}</td>
+      <td class="num"><button class="btn sm" data-del-contact="${ct.id}">Remove</button></td>
+    </tr>`).join("") || '<tr><td colspan="4" class="empty">No contacts yet.</td></tr>';
+
+  el.innerHTML = `
+    <p><a href="#/companies" style="color:var(--text-dim)">← Companies</a></p>
+    <div class="page-head">
+      <div class="grow"><h1>${esc(c.name)}</h1>
+        <p class="page-sub">${esc([c.industry, c.size, c.location].filter(Boolean).join(" · ") || "—")}
+        ${c.domain ? ` · <span style="font-family:var(--mono)">${esc(c.domain)}</span>` : ""}</p></div>
+      <button class="btn" id="editCompany">Edit</button>
+      <button class="btn danger" id="delCompany">Delete</button>
+    </div>
+    ${(c.signals||[]).length ? `<div style="margin-bottom:14px">${c.signals.map((s)=>`<span class="chip accent">${esc(s)}</span>`).join(" ")}</div>` : ""}
+    <div class="card" style="padding:0">
+      <div class="card-head" style="padding:14px 16px 0;margin-bottom:0"><div class="grow"><h2>Contacts</h2></div>
+        <button class="btn sm primary" id="addContact">+ Add contact</button></div>
+      <div class="table-wrap" style="margin-top:8px"><table class="tbl">
+        <thead><tr><th>Name</th><th>Email</th><th>Check*</th><th class="num">Actions</th></tr></thead>
+        <tbody>${contacts}</tbody></table></div>
+    </div>
+    <p class="page-sub" style="margin-top:8px">* Email checks are syntax-only; deliverability is not verified in this build.</p>`;
+
+  $("#editCompany").addEventListener("click", () => companyForm(c));
+  $("#delCompany").addEventListener("click", async () => {
+    if (!confirm(`Delete ${c.name} and its contacts?`)) return;
+    await api(`/api/companies/${c.id}`, {method: "DELETE"});
+    toast("Company deleted", "ok");
+    location.hash = "#/companies";
+  });
+  $("#addContact").addEventListener("click", () => contactForm({company_id: c.id, company_name: c.name}));
+  $$("[data-del-contact]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("Remove this contact?")) return;
+    await api(`/api/contacts/${b.dataset.delContact}`, {method: "DELETE"});
+    toast("Contact removed", "ok");
+    companyDetail(el, id);
+  }));
+}
+
+async function companyForm(existing = null) {
+  openModal(existing ? "Edit company" : "Add company", `
+    <label>Company name *</label>
+    <input type="text" id="f_name" maxlength="200" value="${esc(existing?.name||"")}">
+    <label>Domain</label>
+    <input type="text" id="f_domain" maxlength="253" placeholder="acme.example" value="${esc(existing?.domain||"")}">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+      <div><label>Industry</label><input type="text" id="f_industry" maxlength="100" value="${esc(existing?.industry||"")}"></div>
+      <div><label>Size</label><input type="text" id="f_size" maxlength="50" placeholder="51-200" value="${esc(existing?.size||"")}"></div>
+      <div><label>Location</label><input type="text" id="f_location" maxlength="200" value="${esc(existing?.location||"")}"></div>
+      <div><label>Website</label><input type="text" id="f_website" maxlength="300" value="${esc(existing?.website||"")}"></div>
+    </div>
+    <label>Signals (comma-separated)</label>
+    <input type="text" id="f_signals" value="${esc((existing?.signals||[]).join(", "))}">
+    <div class="field-hint">e.g. “Job post: Data Engineer”, “New VP Sales” — used to filter the prospect list.</div>
+    <div class="modal-actions">
+      <button class="btn" id="f_cancel">Cancel</button>
+      <button class="btn primary" id="f_save">${existing ? "Save" : "Add"}</button>
+    </div>`);
+  $("#f_cancel").addEventListener("click", closeModal);
+  $("#f_save").addEventListener("click", async () => {
+    const body = {
+      name: $("#f_name").value.trim(), domain: $("#f_domain").value.trim() || null,
+      industry: $("#f_industry").value.trim() || null, size: $("#f_size").value.trim() || null,
+      location: $("#f_location").value.trim() || null, website: $("#f_website").value.trim() || null,
+      signals: $("#f_signals").value.split(",").map((s) => s.trim()).filter(Boolean),
+    };
+    if (!body.name) return toast("Name is required", "bad");
+    try {
+      if (existing) await api(`/api/companies/${existing.id}`, {method:"PUT", body});
+      else await api("/api/companies", {body});
+      closeModal(); toast(existing ? "Company updated" : "Company added", "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+/* ---------------- contacts ---------------- */
+
+views.contacts = async (el, arg) => {
+  if (arg) return contactDetail(el, arg);
+  const params = new URLSearchParams(location.hash.split("?")[1] || "");
+  const data = await api(`/api/contacts?q=${encodeURIComponent(params.get("q")||"")}` +
+    `&email_status=${encodeURIComponent(params.get("email_status")||"")}`);
+  const rows = data.contacts.map((c) => `
+    <tr>
+      <td><a class="rowlink" href="#/contact/${c.id}"><span class="cell-main">${esc(c.first_name)} ${esc(c.last_name||"")}</span></a>
+        <div class="cell-sub">${esc(c.title||"")}</div></td>
+      <td>${esc(c.email||"—")}</td>
+      <td>${EMAIL_CHIP[c.email_status]||""}</td>
+      <td><a class="rowlink" href="#/company/${c.company_id}">${esc(c.company_name||"—")}</a></td>
+      <td class="num"><button class="btn sm" data-add-msg="${c.id}" title="Draft step-1 message for this contact">Draft</button></td>
+    </tr>`).join("") || '<tr><td colspan="5" class="empty">No contacts match.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Contacts</h1>
+        <p class="page-sub">${data.contacts.length} shown. Email status comes from syntax-only checks —
+        deliverability is not verified.</p></div>
+      <button class="btn primary" id="addContact">+ Add contact</button>
+    </div>
+    <form class="toolbar" id="filterForm">
+      <input type="search" name="q" placeholder="Search name, email, title, company…" value="${esc(params.get("q")||"")}">
+      <select name="email_status">
+        <option value="">Any status</option>
+        ${["valid","risky","invalid","unverified"].map((s)=>`<option value="${s}" ${params.get("email_status")===s?"selected":""}>${s}</option>`).join("")}
+      </select>
+      <button class="btn" type="submit">Filter</button>
+    </form>
+    <div class="card" style="padding:0">
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th>Contact</th><th>Email</th><th>Check*</th><th>Company</th><th class="num">Draft</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+    </div>`;
+
+  $("#filterForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const p = new URLSearchParams();
+    for (const [k, v] of fd.entries()) if (v) p.set(k, v);
+    location.hash = "#/contacts" + (p.toString() ? "?" + p.toString() : "");
+  });
+  $("#addContact").addEventListener("click", () => contactForm());
+  $$("[data-add-msg]", el).forEach((b) => b.addEventListener("click", async () => {
+    const campaigns = (await api("/api/campaigns")).campaigns;
+    if (!campaigns.length) return toast("Create a campaign first", "bad");
+    openModal("Draft message", `
+      <p class="page-sub" style="margin-top:0">Generate a step-1 draft for this contact. The draft starts in
+      <strong>needs-approval</strong> — nothing is sent automatically.</p>
+      <label>Campaign</label>
+      <select id="f_campaign">${campaigns.map((c)=>`<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select>
+      <div class="modal-actions">
+        <button class="btn" id="f_cancel">Cancel</button>
+        <button class="btn primary" id="f_go">Create draft</button>
+      </div>`);
+    $("#f_cancel").addEventListener("click", closeModal);
+    $("#f_go").addEventListener("click", async () => {
+      try {
+        const r = await api(`/api/campaigns/${$("#f_campaign").value}/generate`,
+          {body: {contact_ids: [Number(b.dataset.addMsg)]}});
+        closeModal();
+        toast(r.created ? "Draft created — it needs approval in the review queue" : `Not created: ${r.skipped[0]?.reason||"skipped"}`, r.created ? "ok" : "bad");
+        navigate();
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  }));
+};
+
+async function contactDetail(el, id) {
+  const c = await api(`/api/contacts/${id}`);
+  el.innerHTML = `
+    <p><a href="#/contacts" style="color:var(--text-dim)">← Contacts</a></p>
+    <div class="page-head">
+      <div class="grow"><h1>${esc(c.first_name)} ${esc(c.last_name||"")}</h1>
+        <p class="page-sub">${esc(c.title||"—")} · ${c.company_id?`<a href="#/company/${c.company_id}">${esc(c.company_name||"company")}</a>`:"no company"}</p></div>
+      <button class="btn" id="editContact">Edit</button>
+      <button class="btn" id="reverify">Re-check email</button>
+      <button class="btn danger" id="delContact">Delete</button>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="grow"><h2>Email</h2></div>${EMAIL_CHIP[c.email_status]||""}</div>
+      <div style="font-family:var(--mono);font-size:13px">${esc(c.email||"—")}</div>
+      <p class="card-sub" style="margin-top:6px">Checks in this build are syntax-only (format, role-account and
+      disposable-domain heuristics). <strong>Deliverability is NOT verified</strong> — that requires DNS/SMTP
+      probing, planned but not implemented. See the roadmap.</p>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="grow"><h2>Details</h2></div></div>
+      <table class="tbl">
+        <tr><td class="cell-sub">Phone</td><td>${esc(c.phone||"—")}</td></tr>
+        <tr><td class="cell-sub">LinkedIn</td><td>${esc(c.linkedin||"—")}</td></tr>
+        <tr><td class="cell-sub">Location</td><td>${esc(c.location||"—")}</td></tr>
+        <tr><td class="cell-sub">Added</td><td>${esc(fmtWhen(c.created_at))}</td></tr>
+      </table>
+    </div>`;
+  $("#editContact").addEventListener("click", () => contactForm(c));
+  $("#reverify").addEventListener("click", async () => {
+    const r = await api(`/api/contacts/${id}/reverify`, {method: "POST", body: {}});
+    toast(`Check result: ${r.status}${(r.reasons||[]).length ? " (" + r.reasons.join(", ") + ")" : ""} — syntax-only`, "ok");
+    contactDetail(el, id);
+  });
+  $("#delContact").addEventListener("click", async () => {
+    if (!confirm("Delete this contact?")) return;
+    await api(`/api/contacts/${id}`, {method: "DELETE"});
+    toast("Contact deleted", "ok");
+    location.hash = "#/contacts";
+  });
+}
+
+async function contactForm(existing = null) {
+  const companies = (await api("/api/companies")).companies;
+  openModal(existing ? "Edit contact" : "Add contact", `
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+      <div><label>First name *</label><input type="text" id="c_first" maxlength="100" value="${esc(existing?.first_name||"")}"></div>
+      <div><label>Last name</label><input type="text" id="c_last" maxlength="100" value="${esc(existing?.last_name||"")}"></div>
+    </div>
+    <label>Title</label><input type="text" id="c_title" maxlength="200" value="${esc(existing?.title||"")}">
+    <label>Email</label><input type="email" id="c_email" maxlength="254" value="${esc(existing?.email||"")}">
+    <div class="field-hint">Syntax-checked on save; deliverability is not verified.</div>
+    <label>Company</label>
+    <select id="c_company"><option value="">— none —</option>
+      ${companies.map((co)=>`<option value="${co.id}" ${existing?.company_id===co.id?"selected":""}>${esc(co.name)}</option>`).join("")}
+    </select>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+      <div><label>Phone</label><input type="text" id="c_phone" maxlength="60" value="${esc(existing?.phone||"")}"></div>
+      <div><label>Location</label><input type="text" id="c_location" maxlength="200" value="${esc(existing?.location||"")}"></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="c_cancel">Cancel</button>
+      <button class="btn primary" id="c_save">${existing ? "Save" : "Add"}</button>
+    </div>`);
+  $("#c_cancel").addEventListener("click", closeModal);
+  $("#c_save").addEventListener("click", async () => {
+    const body = {
+      first_name: $("#c_first").value.trim(), last_name: $("#c_last").value.trim() || null,
+      title: $("#c_title").value.trim() || null, email: $("#c_email").value.trim() || null,
+      company_id: $("#c_company").value ? Number($("#c_company").value) : null,
+      phone: $("#c_phone").value.trim() || null, location: $("#c_location").value.trim() || null,
+    };
+    if (!body.first_name) return toast("First name is required", "bad");
+    try {
+      if (existing) await api(`/api/contacts/${existing.id}`, {method:"PUT", body});
+      else await api("/api/contacts", {body});
+      closeModal(); toast(existing ? "Contact updated" : "Contact added", "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+/* ---------------- campaigns ---------------- */
+
+views.campaigns = async (el) => {
+  const data = await api("/api/campaigns");
+  const rows = data.campaigns.map((c) => `
+    <tr>
+      <td><a class="rowlink" href="#/campaign/${c.id}"><span class="cell-main">${esc(c.name)}</span></a>
+        <div class="cell-sub">${c.step_count} step(s) · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)}</div></td>
+      <td>${CAMPAIGN_CHIP[c.status]||esc(c.status)}</td>
+      <td class="num">${c.message_count}</td>
+      <td class="num">
+        <button class="btn sm" data-gen="${c.id}">Generate drafts</button>
+        <button class="btn sm" data-sim="${c.id}" title="Simulated dispatch — approved messages are marked sent locally. Nothing is emailed.">Simulate send*</button>
+      </td>
+    </tr>`).join("") || '<tr><td colspan="4" class="empty">No campaigns yet. Create one to start drafting.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Campaigns</h1>
+        <p class="page-sub">Sequences with safety settings. Dispatch is a labeled simulation in this build.</p></div>
+      <button class="btn primary" id="addCampaign">+ New campaign</button>
+    </div>
+    <div class="notice warn">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M12 9v4m0 4h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
+      <div><strong>“Simulate send*” does not email anyone.</strong> It runs the safety pipeline locally
+      (approval → suppression → quiet hours → daily limit) and marks eligible approved messages as
+      sent* in the local database, so you can exercise the full workflow safely.</div>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th>Campaign</th><th>Status</th><th class="num">Messages</th><th class="num">Actions</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+    </div>`;
+
+  $("#addCampaign").addEventListener("click", () => campaignForm(null));
+  $$("[data-gen]", el).forEach((b) => b.addEventListener("click", () => generateForm(Number(b.dataset.gen))));
+  $$("[data-sim]", el).forEach((b) => b.addEventListener("click", async () => {
+    try {
+      const r = await api(`/api/campaigns/${b.dataset.sim}/simulate-send`, {body: {}});
+      const held = Object.entries(r.held).map(([k, v]) => `${k}: ${v}`).join(", ") || "none";
+      toast(`SIMULATION ONLY — ${r.sent} marked sent. Held: ${held}`, "ok");
+      navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  }));
+};
+
+async function generateForm(campaignId) {
+  const contacts = (await api("/api/contacts")).contacts;
+  openModal("Generate drafts", `
+    <p class="page-sub" style="margin-top:0">Render step-1 templates for selected contacts. Drafts land in the
+    review queue as <strong>needs-approval</strong> (approval-by-default).</p>
+    <label>Contacts (${contacts.length} available)</label>
+    <div style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:7px;padding:8px">
+      ${contacts.map((c)=>`<label style="display:flex;gap:8px;align-items:center;margin:4px 0">
+        <input type="checkbox" value="${c.id}" style="width:auto" checked>
+        <span>${esc(c.first_name)} ${esc(c.last_name||"")} — ${esc(c.email||"no email")} ${EMAIL_CHIP[c.email_status]||""}</span>
+      </label>`).join("") || '<span class="empty">No contacts.</span>'}
+    </div>
+    <div class="field-hint">Contacts without an email, suppressed contacts, and contacts who already have a
+    draft for the step are skipped automatically.</div>
+    <div class="modal-actions">
+      <button class="btn" id="g_cancel">Cancel</button>
+      <button class="btn primary" id="g_go">Generate drafts</button>
+    </div>`);
+  $("#g_cancel").addEventListener("click", closeModal);
+  $("#g_go").addEventListener("click", async () => {
+    const ids = $$('#modalBody input[type="checkbox"]:checked').map((i) => Number(i.value));
+    if (!ids.length) return toast("Select at least one contact", "bad");
+    try {
+      const r = await api(`/api/campaigns/${campaignId}/generate`, {body: {contact_ids: ids}});
+      closeModal();
+      toast(`${r.created} draft(s) created · skipped: ${r.skipped.length}`, "ok");
+      location.hash = "#/review";
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+views.campaign = async (el, id) => {
+  const c = await api(`/api/campaigns/${id}`);
+  const steps = c.steps.map((s) => `
+    <div class="review-card">
+      <div class="rc-head"><span class="chip accent">Step ${s.step_number}</span>
+        <span class="chip dim">wait ${s.wait_days}d</span>
+        <div class="grow"></div>
+        <button class="btn sm" data-edit-step="${s.step_number}">Edit</button></div>
+      <div class="rc-subject" style="font-weight:600">${esc(s.subject)||"(no subject)"}</div>
+      <div class="rc-sub" style="white-space:pre-wrap">${esc(s.body)||"(empty)"}</div>
+    </div>`).join("") || '<div class="empty">No steps yet — add the first one.</div>';
+
+  el.innerHTML = `
+    <p><a href="#/campaigns" style="color:var(--text-dim)">← Campaigns</a></p>
+    <div class="page-head">
+      <div class="grow"><h1>${esc(c.name)}</h1>
+        <p class="page-sub">${CAMPAIGN_CHIP[c.status]} · from ${esc(c.from_name||"—")} &lt;${esc(c.from_email||"—")}&gt;
+        · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)}
+        · ${c.approval_required ? "approval required" : "approval NOT required"}</p></div>
+      <button class="btn" id="editCampaign">Edit settings</button>
+      ${c.status !== "active" ? '<button class="btn primary" id="activate">Set active</button>' : '<button class="btn" id="pause">Pause</button>'}
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="grow"><h2>Sequence</h2>
+        <p class="card-sub">Tokens: {{first_name}} {{last_name}} {{full_name}} {{title}} {{company}} {{industry}} {{location}} {{sender_name}}.
+        Missing tokens fall back to neutral text and drafts get flagged for review.</p></div>
+        <button class="btn sm" id="addStep">+ Add step</button></div>
+      ${steps}
+    </div>`;
+
+  $("#editCampaign").addEventListener("click", () => campaignForm(c));
+  $("#addStep").addEventListener("click", () => stepForm(c.id, null, c.steps.length));
+  $$("[data-edit-step]", el).forEach((b) => b.addEventListener("click", () => {
+    const s = c.steps.find((x) => x.step_number === Number(b.dataset.editStep));
+    stepForm(c.id, s, c.steps.length);
+  }));
+  const act = $("#activate") || $("#pause");
+  act.addEventListener("click", async () => {
+    await api(`/api/campaigns/${id}`, {method: "PUT", body: {status: c.status !== "active" ? "active" : "paused"}});
+    toast(c.status !== "active" ? "Campaign active — drafts still require approval" : "Campaign paused", "ok");
+    views.campaign(el, id);
+  });
+};
+
+async function campaignForm(existing = null) {
+  openModal(existing ? "Campaign settings" : "New campaign", `
+    <label>Name *</label><input type="text" id="k_name" maxlength="200" value="${esc(existing?.name||"")}">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+      <div><label>From name</label><input type="text" id="k_fromname" maxlength="120" value="${esc(existing?.from_name||"")}"></div>
+      <div><label>From email</label><input type="text" id="k_fromemail" maxlength="254" value="${esc(existing?.from_email||"")}"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 12px">
+      <div><label>Daily limit</label><input type="number" id="k_limit" min="1" max="2000" value="${existing?.daily_limit ?? 50}">
+        <div class="field-hint">Max simulated sends per day.</div></div>
+      <div><label>Quiet from</label><input type="text" id="k_qs" placeholder="20:00" value="${esc(existing?.quiet_start||"")}"></div>
+      <div><label>Quiet until</label><input type="text" id="k_qe" placeholder="08:00" value="${esc(existing?.quiet_end||"")}"></div>
+    </div>
+    <div class="field-hint">Quiet hours block simulated sends inside the window (wraps midnight).</div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:14px">
+      <input type="checkbox" id="k_approval" style="width:auto" ${(!existing || existing.approval_required) ? "checked" : ""} disabled>
+      Require approval before dispatch (always on in this build)
+    </label>
+    <div class="modal-actions">
+      <button class="btn" id="k_cancel">Cancel</button>
+      <button class="btn primary" id="k_save">${existing ? "Save" : "Create"}</button>
+    </div>`);
+  $("#k_cancel").addEventListener("click", closeModal);
+  $("#k_save").addEventListener("click", async () => {
+    const body = {
+      name: $("#k_name").value.trim(),
+      from_name: $("#k_fromname").value.trim() || null,
+      from_email: $("#k_fromemail").value.trim() || null,
+      daily_limit: Number($("#k_limit").value || 50),
+      quiet_start: $("#k_qs").value.trim() || undefined,
+      quiet_end: $("#k_qe").value.trim() || undefined,
+    };
+    if (!body.name) return toast("Name is required", "bad");
+    try {
+      if (existing) await api(`/api/campaigns/${existing.id}`, {method: "PUT", body});
+      else {
+        const r = await api("/api/campaigns", {body});
+        location.hash = `#/campaign/${r.id}`;
+      }
+      closeModal(); toast(existing ? "Saved" : "Campaign created — add sequence steps next", "ok");
+      if (existing) navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+async function stepForm(campaignId, step, count) {
+  const n = step ? step.step_number : count + 1;
+  openModal(step ? `Edit step ${n}` : `Add step ${n}`, `
+    <label>Wait days before this step</label>
+    <input type="number" id="s_wait" min="0" max="90" value="${step?.wait_days ?? 3}">
+    <label>Subject</label>
+    <input type="text" id="s_subject" maxlength="500" value="${esc(step?.subject||"")}">
+    <div class="field-hint">Tokens like {{first_name}} and {{company}} are substituted per contact.</div>
+    <label>Body</label>
+    <textarea id="s_body" rows="8">${esc(step?.body||"")}</textarea>
+    <div class="modal-actions">
+      <button class="btn" id="s_cancel">Cancel</button>
+      <button class="btn primary" id="s_save">Save step</button>
+    </div>`);
+  $("#s_cancel").addEventListener("click", closeModal);
+  $("#s_save").addEventListener("click", async () => {
+    const c = await api(`/api/campaigns/${campaignId}`);
+    const steps = c.steps.map((s) => ({...s}));
+    const data = {
+      wait_days: Math.max(0, Number($("#s_wait").value || 0)),
+      subject: $("#s_subject").value,
+      body: $("#s_body").value,
+    };
+    if (step) Object.assign(steps[n - 1], data);
+    else steps.push({step_number: n, ...data});
+    try {
+      await api(`/api/campaigns/${campaignId}`, {method: "PUT", body: {steps}});
+      closeModal(); toast("Step saved", "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+/* ---------------- review queue ---------------- */
+
+views.review = async (el) => {
+  // Fetch every actionable bucket, then classify EXACTLY like the backend:
+  // a row is dispatch-ready only when its status is approved/scheduled AND
+  // it has non-blank approval evidence AND a non-blank recipient binding
+  // that equals the current address. Everything else — pending drafts,
+  // null/blank/whitespace evidence, missing recipient, changed recipient —
+  // is shown under "needs (re-)approval" with a working re-approve action.
+  // Fail-closed: nothing is labeled ready unless the simulated dispatch
+  // would actually accept it. A future schedule or a suppression is a
+  // DIFFERENT kind of hold (labeled as such, still backend-gated) — it
+  // never demands re-approval.
+  const [pending, scheduled, approved] = await Promise.all([
+    api("/api/messages?status=pending_approval"),
+    api("/api/messages?status=scheduled"),
+    api("/api/messages?status=approved"),
+  ]);
+  const all = [...pending.messages, ...scheduled.messages, ...approved.messages];
+  const nonBlank = (v) => typeof v === "string" && v.trim().length > 0;
+  const isReady = (m) =>
+    (m.status === "approved" || m.status === "scheduled") &&
+    nonBlank(m.approved_at) &&
+    nonBlank(m.approved_recipient) &&
+    m.approved_recipient.trim().toLowerCase() ===
+      (m.email || "").trim().toLowerCase();
+  const needsApproval = all.filter((m) => !isReady(m));
+  const ready = all.filter(isReady);
+  const evidenceHeld = (m) =>
+    m.status !== "pending_approval" &&
+    (!nonBlank(m.approved_at) || !nonBlank(m.approved_recipient));
+  const recipientChanged = (m) =>
+    m.status !== "pending_approval" &&
+    nonBlank(m.approved_recipient) && nonBlank(m.email) &&
+    m.approved_recipient.trim().toLowerCase() !== m.email.trim().toLowerCase();
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Review queue</h1>
+        <p class="page-sub">${needsApproval.length} awaiting approval or re-approval ·
+        ${ready.length} fully approved awaiting (simulated) dispatch.
+        Approval-by-default: nothing dispatches until approved here.</p></div>
+    </div>
+    <div class="notice">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2z"/></svg>
+      <div>Drafts flagged <strong>“missing tokens”</strong> used neutral fallback text — edit before approving.
+      Rows marked <strong>evidence held</strong> (legacy/blank approval data) or <strong>recipient changed</strong>
+      are held by the backend until re-approved. A future schedule or a suppression is a separate,
+      normal hold — shown in its chip, no re-approval needed.</div>
+    </div>
+    <h2 style="margin:14px 0 8px">Needs approval or re-approval</h2>
+    <div id="reviewList">
+      ${needsApproval.map((m) => reviewCard(m, "review", evidenceHeld(m), recipientChanged(m))).join("") ||
+        '<div class="empty"><div>No drafts waiting. Generate some from a campaign page.</div></div>'}
+    </div>
+    <h2 style="margin:18px 0 8px">Approved — awaiting simulated dispatch</h2>
+    <div id="readyList">
+      ${ready.map((m) => reviewCard(m, "ready", false, false)).join("") ||
+        '<div class="empty"><div>Nothing fully approved right now. Approve drafts above, then run “Simulate send” from the campaign page.</div></div>'}
+    </div>`;
+  bindReviewCards(el);
+  refreshReviewBadge();
+};
+
+function reviewCard(m, section, evidenceHeldFlag, changed) {
+  const who = `${m.first_name || ""} ${m.last_name || ""}`.trim();
+  const notes = JSON.stringify(m.token_notes || {});
+  const legacy = evidenceHeldFlag || changed;
+  const actions = section === "review"
+    ? `<button class="btn sm primary" data-act="approve">${legacy ? "Re-approve" : "Approve"}</button>
+       <button class="btn sm" data-act="edit">Edit</button>
+       <button class="btn sm danger" data-act="reject">Skip</button>`
+    : `<button class="btn sm" data-act="schedule" title="Schedules 30 minutes ahead (local wall-clock). Simulation-only — no email is sent.">Schedule (local)</button>
+       <button class="btn sm" data-act="edit">Edit</button>`;
+  return `
+  <div class="review-card" data-mid="${m.id}" data-rev="${m.revision}" data-recipient="${esc(m.email||"")}" data-notes="${esc(notes)}">
+    <div class="rc-head">
+      <div class="grow">
+        <span class="cell-main">${esc(who)}</span>
+        <span class="cell-sub">· ${esc(m.email||"")} ${EMAIL_CHIP[m.email_status]||""}</span>
+        <div class="rc-sub">${esc(m.company_name||"—")} · ${esc(m.campaign_name)} · step ${m.step_number}
+          ${evidenceHeldFlag ? '<span class="chip warn" title="Held: approval evidence is missing, blank or whitespace (legacy row) — re-approve to make it eligible.">evidence held</span>' : ""}
+          ${changed ? '<span class="chip warn" title="The contact\'s email changed after approval — dispatch is held until re-approval for the current address.">recipient changed</span>' : ""}
+          ${m.status === "scheduled" && m.scheduled_at && !changed
+            ? `<span class="chip purple" title="Future schedule — a normal hold; local wall-clock time, simulation-only">${esc(fmtWhen(m.scheduled_at))} (local)</span>` : ""}
+        </div>
+      </div>
+      ${MSG_CHIP[m.status] || ""}
+    </div>
+    <div class="rc-body"><div class="rc-subject">${esc(m.subject)}</div>${esc(m.body)}</div>
+    <div class="token-warn" data-tokewarn hidden></div>
+    <div class="rc-actions">${actions}</div>
+    <div class="edit-area">
+      <label>Subject</label><input type="text" maxlength="500" data-edit-subject value="${esc(m.subject)}">
+      <label>Body</label><textarea data-edit-body rows="7">${esc(m.body)}</textarea>
+      <div class="rc-actions">
+        <button class="btn sm primary" data-act="save-edit">Save changes</button>
+        <button class="btn sm" data-act="cancel-edit">Cancel</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function bindReviewCards(el) {
+  $$(".review-card", el).forEach((card) => {
+    const mid = card.dataset.mid;         // used by every action handler below
+    const rev = Number(card.dataset.rev); // approval/edit bind to this revision
+    const recipient = card.dataset.recipient;
+    // Server captured per-draft token health at render time (token_notes).
+    let notes = {};
+    try { notes = JSON.parse(card.dataset.notes || "{}"); } catch { /* ignore */ }
+    const problems = [].concat(notes.missing || [], notes.unknown || []);
+    const warnEl = card.querySelector("[data-tokewarn]");
+    if (problems.length) {
+      warnEl.hidden = false;
+      warnEl.textContent =
+        "Flagged at render time — these tokens fell back or were unknown: " +
+        problems.join(", ") + ". Edit before approving.";
+    }
+    const reload = () => views.review(card.closest("#main") || el);
+
+    card.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", async () => {
+      const act = b.dataset.act;
+      try {
+        if (act === "edit" || act === "cancel-edit") {
+          card.querySelector(".edit-area").classList.toggle("open", act === "edit");
+          return;
+        }
+        if (act === "save-edit") {
+          await api(`/api/messages/${mid}`, {method: "PUT", body: {
+            subject: card.querySelector("[data-edit-subject]").value,
+            body: card.querySelector("[data-edit-body]").value,
+            expected_revision: rev,
+          }});
+          toast("Draft updated — re-approval required for changed content", "ok");
+          return reload();
+        }
+        if (act === "approve") {
+          await api(`/api/messages/${mid}/approve`, {method: "POST",
+            body: {expected_revision: rev, expected_recipient: recipient}});
+        }
+        if (act === "reject") await api(`/api/messages/${mid}/reject`, {method: "POST", body: {}});
+        toast({approve: "Approved — bound to this revision and recipient",
+               reject: "Skipped"}[act], "ok");
+        reload();
+      } catch (e) {
+        toast(e.message, "bad");
+        if (e.message && e.message.includes("refresh")) reload();
+      }
+    }));
+  });
+}
+
+async function refreshReviewBadge() {
+  try {
+    const d = await api("/api/messages?status=pending_approval");
+    const badge = $("#reviewBadge");
+    badge.hidden = !d.messages.length;
+    badge.textContent = d.messages.length;
+  } catch { /* ignore */ }
+}
+
+/* ---------------- suppressions ---------------- */
+
+views.suppressions = async (el) => {
+  const data = await api("/api/suppressions");
+  const rows = data.suppressions.map((s) => `
+    <tr>
+      <td><span class="cell-main">${esc(s.email || `@${s.domain}`)}</span>
+        <div class="cell-sub">${esc(s.note||"")}</div></td>
+      <td><span class="chip ${s.reason === "opt_out" ? "warn" : s.reason === "bounce" ? "bad" : "dim"}">${esc(s.reason)}</span></td>
+      <td>${esc(fmtWhen(s.created_at))}</td>
+      <td class="num"><button class="btn sm" data-del="${s.id}">Remove</button></td>
+    </tr>`).join("") || '<tr><td colspan="4" class="empty">Suppression list is empty.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Suppressions</h1>
+        <p class="page-sub">Emails and domains that must never be contacted. Enforced on draft
+        generation and on every dispatch pass (simulated or, later, real).</p></div>
+      <button class="btn primary" id="addSup">+ Suppress email or domain</button>
+    </div>
+    <div class="notice warn">
+      <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>
+      <div><strong>Opt-outs are permanent in spirit:</strong> removing an opt-out entry is possible for
+      data hygiene, but the honorable default is to leave it. Bounces are auto-suppressed and stop the
+      contact's other pending drafts.</div>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th>Email / domain</th><th>Reason</th><th>Added</th><th class="num">Actions</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+    </div>`;
+
+  $("#addSup").addEventListener("click", () => {
+    openModal("Add suppression", `
+      <label>Email address</label><input type="text" id="sup_email" maxlength="254" placeholder="person@company.example">
+      <label>or whole domain</label><input type="text" id="sup_domain" maxlength="253" placeholder="company.example">
+      <label>Reason</label>
+      <select id="sup_reason"><option>opt_out</option><option>bounce</option><option>manual</option><option>complaint</option></select>
+      <label>Note</label><input type="text" id="sup_note" maxlength="500">
+      <div class="modal-actions">
+        <button class="btn" id="sup_cancel">Cancel</button>
+        <button class="btn primary" id="sup_save">Suppress</button>
+      </div>`);
+    $("#sup_cancel").addEventListener("click", closeModal);
+    $("#sup_save").addEventListener("click", async () => {
+      try {
+        await api("/api/suppressions", {body: {
+          email: $("#sup_email").value.trim(), domain: $("#sup_domain").value.trim(),
+          reason: $("#sup_reason").value, note: $("#sup_note").value.trim()}});
+        closeModal(); toast("Suppression added", "ok"); views.suppressions(el);
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  });
+  $$("[data-del]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("Remove this suppression? Opt-outs should generally stay.")) return;
+    await api(`/api/suppressions/${b.dataset.del}`, {method: "DELETE"});
+    toast("Suppression removed", "ok"); views.suppressions(el);
+  }));
+};
+
+/* ---------------- import / export ---------------- */
+
+views.data = async (el) => {
+  el.innerHTML = `
+    <h1>Import / Export</h1>
+    <p class="page-sub">Everything happens locally — files never leave this machine.</p>
+
+    <div class="grid-2">
+      <div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Import contacts</h2>
+            <p class="card-sub">CSV with headers: first_name, last_name, title, email, company_name,
+            company_domain… Common synonyms accepted. Duplicate emails update the existing contact
+            (reported as “updated”). Max 5,000 rows; oversized fields reject that row.</p></div></div>
+          <textarea id="imp_contacts" rows="7" placeholder="first_name,last_name,title,email,company_name,company_domain"></textarea>
+          <div class="rc-actions" style="margin-top:10px">
+            <button class="btn sm" id="loadSample">Load example rows</button>
+            <button class="btn sm primary" id="runContacts">Import contacts</button>
+          </div>
+          <div id="resContacts" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Import companies</h2>
+            <p class="card-sub">Headers: name, domain, industry, size, location, website, signals, notes.
+            Duplicate name+domain updates the existing company.</p></div></div>
+          <textarea id="imp_companies" rows="5" placeholder="name,domain,industry,size,location"></textarea>
+          <div class="rc-actions" style="margin-top:10px">
+            <button class="btn sm primary" id="runCompanies">Import companies</button>
+          </div>
+          <div id="resCompanies" style="margin-top:10px"></div>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Export</h2>
+            <p class="card-sub">Downloads a CSV of the current local data. Exported cells are sanitized
+            against spreadsheet formula injection (leading = + - @ get a leading apostrophe).</p></div></div>
+          <div class="rc-actions">
+            <a class="btn sm primary" href="/api/export/contacts?download=1" download>Export contacts CSV</a>
+            <a class="btn sm primary" href="/api/export/companies?download=1" download>Export companies CSV</a>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="grow"><h2>Sample data</h2>
+            <p class="card-sub">Loads the synthetic demo set — only when the database is completely
+            empty. Existing data is never deleted or overwritten.</p></div></div>
+          <button class="btn" id="reseed">Load sample data</button>
+          <div class="field-hint" style="margin-top:8px" id="reseedNote">
+            If any companies, contacts, campaigns, messages, suppressions or meetings exist, this is a no-op.</div>
+        </div>
+      </div>
+    </div>`;
+
+  $("#loadSample").addEventListener("click", () => {
+    $("#imp_contacts").value =
+      "first_name,last_name,title,email,company_name,company_domain\n" +
+      "Jordan,Fields,Ops Manager,jordan.fields@brightline.example,Brightline Co,brightline.example\n" +
+      "Casey,Rivera,VP Sales,casey.rivera@brightline.example,Brightline Co,brightline.example\n" +
+      "=HYPERLINK(\"http://evil.example\",\"click\"),Eve,CEO,=cmd|'/c calc'!A0@x.example,Formula Test,formula.example";
+  });
+  $("#runContacts").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/import/contacts", {body: {csv: $("#imp_contacts").value}});
+      $("#resContacts").innerHTML = importResult(r);
+      toast(`Imported: ${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok");
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  $("#runCompanies").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/import/companies", {body: {csv: $("#imp_companies").value}});
+      $("#resCompanies").innerHTML = importResult(r);
+      toast(`Imported: ${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok");
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  $("#reseed").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/reseed", {body: {}});
+      toast(r.note, r.seeded ? "ok" : "");
+      if (r.seeded) navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+};
+
+function importResult(r) {
+  return `<div class="notice ok" style="margin:0"><div>
+    <strong>${r.created} created · ${r.updated} updated · ${r.skipped.length} skipped.</strong>
+    ${r.warnings.length ? "<br>Warnings: " + esc(r.warnings.join("; ")) : ""}
+    ${r.skipped.length ? "<br>" + r.skipped.slice(0, 5).map((s) => `row ${s.line}: ${esc(s.reason)}`).join("<br>") +
+      (r.skipped.length > 5 ? `<br>…and ${r.skipped.length - 5} more` : "") : ""}
+  </div></div>`;
+}
+
+/* ---------------- roadmap ---------------- */
+
+views.roadmap = async (el) => {
+  el.innerHTML = `
+    <h1>Roadmap</h1>
+    <p class="page-sub">What works today, and the honest order of what comes next.</p>
+    <div class="md card">
+      <h2>Working now (v0.1 vertical slice)</h2>
+      <ul>
+        <li><strong>Prospecting lists</strong> — companies with signal tags, search + industry/signal filters.</li>
+        <li><strong>Contacts</strong> — CRUD, company linking, syntax-only email checks with clear labels.</li>
+        <li><strong>CSV import/export</strong> — header synonyms, duplicate handling, formula-injection-safe export, row/field limits.</li>
+        <li><strong>Campaigns</strong> — sequences with token templates, fallbacks, and safety settings.</li>
+        <li><strong>Review queue</strong> — approval-by-default, per-draft edit/approve/schedule/skip.</li>
+        <li><strong>Safeguards</strong> — suppressions (email/domain), quiet hours, daily limits, bounce auto-suppression — enforced on every dispatch pass.</li>
+        <li><strong>Simulated dispatch</strong> — clearly labeled; exercises the full pipeline without email.</li>
+        <li><strong>Dashboard</strong> — funnel, activity, meetings; local data only.</li>
+      </ul>
+      <h2>Next (planned, not implemented)</h2>
+      <ul>
+        <li><strong>Signal-based prospecting</strong> — scheduled local signal feeds (job posts, funding), scoring. <em>Requires an approved data source; nothing wired yet.</em></li>
+        <li><strong>Deliverability checks</strong> — DNS/MX probing with explicit consent (network). <em>Design only; no code.</em></li>
+        <li><strong>Address verification</strong> — one-off SMTP handshake behind an allowlist, off by default.</li>
+        <li><strong>Real dispatch</strong> — optional SMTP provider integration, still approval-gated, dry-run default. <em>Not built.</em></li>
+        <li><strong>Reply detection</strong> — local IMAP poll to flag replies. <em>Not built.</em></li>
+        <li><strong>Domain health guidance</strong> — SPF/DKIM/DMARC checklist docs and local config generator. <em>Docs first.</em></li>
+        <li><strong>Integrations</strong> — calendar sync, CRM export. <em>Later.</em></li>
+      </ul>
+      <h2>Non-goals</h2>
+      <ul>
+        <li>Scraping or purchasing contact data inside the app; compliance remains the operator's responsibility.</li>
+        <li>Automatic sending of any kind — approval stays mandatory by design.</li>
+      </ul>
+    </div>`;
+};
+
+/* ---------------- auth (membership login) ---------------- */
+
+function syncUserChip() {
+  const chip = document.getElementById("userChip");
+  const btn = document.getElementById("logoutBtn");
+  if (ME) {
+    chip.textContent = ME.display_name || ME.email;
+    chip.hidden = false;
+    btn.hidden = false;
+  } else {
+    chip.hidden = true;
+    btn.hidden = true;
+  }
+}
+
+views.login = async (el) => {
+  let hasUsers = true;
+  try { hasUsers = (await api("/api/auth/status")).has_users; } catch { /* ignore */ }
+  const form = hasUsers ? `
+    <label>Email</label><input type="email" id="lg_email" maxlength="254" autocomplete="username">
+    <label>Password</label><input type="password" id="lg_pass" autocomplete="current-password">
+    <div class="modal-actions">
+      <button class="btn primary" id="lg_go">Sign in</button>
+    </div>`
+    : `
+    <div class="notice ok" style="margin-top:0"><div><strong>First run:</strong> create the first
+    member account. Additional members can be added later via the API while signed in.</div></div>
+    <label>Your email</label><input type="email" id="lg_email" maxlength="254" autocomplete="username">
+    <label>Display name (optional)</label><input type="text" id="lg_name" maxlength="120">
+    <label>Password <span class="cell-sub">(min 10 characters)</span></label>
+    <input type="password" id="lg_pass" autocomplete="new-password">
+    <div class="modal-actions">
+      <button class="btn primary" id="lg_go">${hasUsers ? "Sign in" : "Create account"}</button>
+    </div>`;
+  el.innerHTML = `
+    <div class="login-wrap">
+      <div class="card" style="max-width:420px;margin:6vh auto">
+        <div class="card-head"><div class="grow"><h2>${hasUsers ? "Sign in" : "Welcome"}</h2>
+          <p class="card-sub">Outreach — local workspace membership.</p></div></div>
+        ${form}
+        <p class="field-hint" style="margin-top:12px">Passwords are scrypt-hashed; sessions are
+        HttpOnly cookies bound to this loopback server.</p>
+      </div>
+    </div>`;
+  document.getElementById("lg_go").addEventListener("click", async () => {
+    const email = document.getElementById("lg_email").value.trim();
+    const password = document.getElementById("lg_pass").value;
+    try {
+      const path = hasUsers ? "/api/auth/login" : "/api/auth/register";
+      const body = hasUsers ? {email, password}
+        : {email, password, display_name: document.getElementById("lg_name").value.trim()};
+      const r = await api(path, {body});
+      ME = r.user;
+      syncUserChip();
+      toast(`Signed in as ${ME.email}`, "ok");
+      location.hash = "#/dashboard";
+    } catch (e) { toast(e.message, "bad"); }
+  });
+};
+
+/* ---------------- sending domain ---------------- */
+
+views.domain = async (el) => {
+  const data = await api("/api/domains");
+  const saved = data.domains;
+  const rows = saved.map((d) => `
+    <tr>
+      <td><span class="cell-main" style="font-family:var(--mono)">${esc(d.domain)}</span></td>
+      <td><span class="chip ${d.role === "sending" ? "accent" : "dim"}">${esc(d.role)}</span></td>
+      <td>${esc(fmtWhen(d.created_at))}</td>
+      <td class="num"><button class="btn sm" data-del-domain="${d.id}">Remove</button></td>
+    </tr>`).join("") || '<tr><td colspan="4" class="empty">No domains saved yet.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Sending domain</h1>
+        <p class="page-sub">Save the domains you send from, and get DNS record guidance
+        (SPF / DKIM / DMARC) for each.</p></div>
+    </div>
+    <div class="notice warn">
+      <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
+      <div><strong>Guidance only — nothing is verified.</strong> This build performs no DNS
+      lookups and cannot confirm any record exists or is correct, and it does not send email.
+      Publishing DNS records affects your domain's mail deliverability; check with your DNS
+      host before applying anything shown here.</div>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="card-head" style="padding:14px 16px 0;margin-bottom:0"><div class="grow"><h2>Your domains</h2></div></div>
+      <div class="table-wrap" style="margin-top:8px"><table class="tbl">
+        <thead><tr><th>Domain</th><th>Role</th><th>Added</th><th class="num">Actions</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+      <div style="padding:12px 16px">
+        <label>Add a domain</label>
+        <div class="toolbar" style="margin-bottom:0">
+          <input type="text" id="dm_domain" maxlength="253" placeholder="example.com" style="max-width:280px">
+          <select id="dm_role" style="width:auto">
+            <option value="sending">sending domain</option>
+            <option value="email">email domain</option>
+          </select>
+          <button class="btn primary sm" id="dm_add">Save domain</button>
+        </div>
+        <div class="field-hint">Syntactically validated only — saving does not verify ownership.</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="grow"><h2>DNS record guidance</h2>
+        <p class="card-sub">Templates for the domain you send from. Copy-paste shapes, not verified values.</p></div></div>
+      <div class="toolbar">
+        <input type="text" id="dr_domain" maxlength="253" placeholder="example.com" style="max-width:240px" list="dm_saved">
+        <datalist id="dm_saved">${saved.map((d) => `<option value="${esc(d.domain)}">`).join("")}</datalist>
+        <input type="email" id="dr_rua" maxlength="254" placeholder="reports@example.com (for DMARC)" style="max-width:240px">
+        <select id="dr_provider" style="width:auto">
+          <option value="">No provider chosen</option>
+          <option value="google_workspace">Google Workspace</option>
+          <option value="microsoft_365">Microsoft 365</option>
+          <option value="sendgrid">SendGrid</option>
+          <option value="mailgun">Mailgun</option>
+          <option value="zoho">Zoho</option>
+        </select>
+        <button class="btn primary sm" id="dr_go">Generate records</button>
+      </div>
+      <div id="dr_out"></div>
+    </div>`;
+
+  document.getElementById("dm_add").addEventListener("click", async () => {
+    try {
+      await api("/api/domains", {body: {
+        domain: document.getElementById("dm_domain").value.trim(),
+        role: document.getElementById("dm_role").value}});
+      toast("Domain saved", "ok");
+      views.domain(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  el.querySelectorAll("[data-del-domain]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm("Remove this domain?")) return;
+      await api(`/api/domains/${b.dataset.delDomain}`, {method: "DELETE"});
+      toast("Domain removed", "ok");
+      views.domain(el);
+    }));
+  document.getElementById("dr_go").addEventListener("click", async () => {
+    const p = new URLSearchParams();
+    p.set("domain", document.getElementById("dr_domain").value.trim());
+    if (document.getElementById("dr_rua").value.trim())
+      p.set("rua", document.getElementById("dr_rua").value.trim());
+    if (document.getElementById("dr_provider").value)
+      p.set("provider", document.getElementById("dr_provider").value);
+    try {
+      const r = await api(`/api/domain-records?${p.toString()}`);
+      const rec = (key, title) => {
+        const x = r.records[key];
+        return `<div class="card" style="margin-top:10px">
+          <div class="card-head"><div class="grow"><h2>${title}</h2></div></div>
+          <div style="font-family:var(--mono);font-size:12.5px;background:var(--bg);
+               border:1px solid var(--border-soft);border-radius:7px;padding:10px 12px;
+               overflow-x:auto;white-space:pre">${esc(x.record)}</div>
+          ${x.warnings.map((w) => `<div class="token-warn" style="display:block">${esc(w)}</div>`).join("")}
+          ${x.note ? `<p class="card-sub" style="margin-top:6px">${esc(x.note)}</p>` : ""}
+        </div>`;
+      };
+      document.getElementById("dr_out").innerHTML = `
+        ${rec("spf", "SPF (who may send as this domain)")}
+        ${rec("dkim", "DKIM (signature key from your provider)")}
+        ${rec("dmarc", "DMARC (policy + reports)")}
+        <div class="card" style="margin-top:10px">
+          <div class="card-head"><div class="grow"><h2>Manual checklist</h2>
+            <p class="card-sub">Verify each item yourself — this build checks nothing for you.</p></div></div>
+          <ul class="md" style="margin:6px 0 0">${r.checklist.map((c) =>
+            `<li><label style="display:flex;gap:8px;align-items:center;margin:4px 0">
+             <input type="checkbox" style="width:auto"><span>${esc(c)}</span></label></li>`).join("")}</ul>
+        </div>`;
+    } catch (e) { toast(e.message, "bad"); }
+  });
+};
+
+/* ---------------- boot ---------------- */
+
+/* Singular detail routes: #/company/<id> and #/contact/<id> reuse the list
+   views, which render detail pages when an id is supplied. (views.campaign
+   is defined separately; #/campaign/<id> has its own view.) */
+views.company = (el, arg) => views.companies(el, arg);
+views.contact = (el, arg) => views.contacts(el, arg);
+
+document.getElementById("logoutBtn").addEventListener("click", async () => {
+  try { await api("/api/auth/logout", {body: {}}); } catch { /* ignore */ }
+  ME = null;
+  syncUserChip();
+  toast("Signed out");
+  location.hash = "#/login";
+});
+
+(async function boot() {
+  try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
+  syncUserChip();
+  navigate();
+  if (ME) refreshReviewBadge();
+})();
