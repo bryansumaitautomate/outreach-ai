@@ -237,7 +237,21 @@ def campaign_get(conn, params, body, campaign_id: int):
     c = models.get_campaign(conn, campaign_id)
     if not c:
         raise ApiError(404, "campaign not found")
+    c["sender_warning"] = models.sender_domain_warning(conn, c.get("from_email"))
     return 200, c
+
+
+def campaign_preview(conn, params, body, campaign_id: int):
+    """Read-only render of the offer a contact would receive (no draft)."""
+    cid_raw = params.get("contact_id")
+    contact_id = int(cid_raw) if cid_raw not in (None, "") else None
+    step = int(params.get("step") or params.get("step_number") or 1)
+    try:
+        return 200, models.preview_message(conn, campaign_id, contact_id, step)
+    except KeyError:
+        raise ApiError(404, "campaign not found")
+    except (ValueError, TypeError) as e:
+        raise ApiError(400, str(e))
 
 
 def campaign_create(conn, params, body):
@@ -260,7 +274,8 @@ def campaign_create(conn, params, body):
     if isinstance(body.get("steps"), list):
         _validate_steps(body["steps"])
         models.set_steps(conn, cid, body["steps"])
-    return 200, {"id": cid}
+    return 200, {"id": cid,
+                 "sender_warning": models.sender_domain_warning(conn, from_email)}
 
 
 def _validate_steps(steps) -> None:
@@ -307,7 +322,10 @@ def campaign_update(conn, params, body, campaign_id: int):
     if isinstance(body.get("steps"), list):
         _validate_steps(body["steps"])
         models.set_steps(conn, campaign_id, body["steps"])
-    return 200, {"ok": True}
+    effective_from = data["from_email"] if "from_email" in data \
+        else existing.get("from_email")
+    return 200, {"ok": True,
+                 "sender_warning": models.sender_domain_warning(conn, effective_from)}
 
 
 def campaign_delete(conn, params, body, campaign_id: int):

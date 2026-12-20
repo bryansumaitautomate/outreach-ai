@@ -54,6 +54,7 @@ ROUTES = [
     ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_get),
     ("PUT",    r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_update),
     ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_delete),
+    ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)/preview$", api.campaign_preview),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/generate$", api.campaign_generate),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/simulate-send$", api.campaign_simulate_send),
     ("GET",    r"^/api/messages$", api.messages_list),
@@ -334,6 +335,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(405, {"error": "method not allowed"})
 
     def _handle_api(self, path: str, params: dict) -> None:
+        from . import models
+        models.set_actor(None)  # clear any stale actor if the thread is reused
         body = self._read_json_body() if self.command in ("POST", "PUT") else {}
 
         # Membership gate: everything except /api/auth/* and /api/meta
@@ -345,9 +348,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not path.startswith(PUBLIC_API):
             from . import auth
-            if auth.validate_session(self.conn, self._session_token()) is None:
+            user = auth.validate_session(self.conn, self._session_token())
+            if user is None:
                 self._json(401, {"error": "authentication required"})
                 return
+            # Attribute every event this request logs to the acting member.
+            models.set_actor(user["email"])
 
         # Special-cased routes that need extra path parts.
         m = re.match(r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$", path)

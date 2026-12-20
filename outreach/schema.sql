@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS events (
     entity      TEXT,              -- "contact:42", "message:7", etc.
     summary     TEXT,
     meta        TEXT NOT NULL DEFAULT '{}',   -- JSON
+    actor       TEXT,              -- acting member's email; NULL for system
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

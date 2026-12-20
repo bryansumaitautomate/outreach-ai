@@ -167,7 +167,8 @@ views.dashboard = async (el) => {
 
   const events = (d.events || []).map((e) => `
     <li><span class="dot" style="background:${eventColor(e.type)}"></span>
-      <span>${esc(e.summary || prettyEvent(e.type))}</span>
+      <span>${esc(e.summary || prettyEvent(e.type))}${
+        e.actor ? ` <span class="t" style="font-style:italic">· ${esc(e.actor)}</span>` : ""}</span>
       <span class="t">${esc(fmtWhen(e.created_at))}</span>
     </li>`).join("") || '<li class="empty">No activity yet.</li>';
 
@@ -231,7 +232,7 @@ views.dashboard = async (el) => {
         </div>
         <div class="card">
           <div class="card-head"><div class="grow"><h2>Upcoming meetings</h2></div>
-            <a class="btn sm" href="#/contacts">Add from a contact →</a></div>
+            <button class="btn sm" id="dashAddMeeting">+ Add meeting</button></div>
           <div class="table-wrap"><table class="tbl">
             <thead><tr><th>Meeting</th><th>Company</th><th class="num">When</th></tr></thead>
             <tbody>${meetings}</tbody></table></div>
@@ -252,8 +253,47 @@ views.dashboard = async (el) => {
         </div>
       </div>
     </div>`;
+  $("#dashAddMeeting").addEventListener("click", () => meetingForm(el));
   refreshReviewBadge();
 };
+
+async function meetingForm(el) {
+  const contacts = (await api("/api/contacts")).contacts;
+  openModal("Add meeting", `
+    <label for="mt_title">Title</label>
+    <input type="text" id="mt_title" maxlength="200" placeholder="Intro call">
+    <label for="mt_contact">Contact</label>
+    <select id="mt_contact">${contacts.map((c) =>
+      `<option value="${c.id}">${esc(c.first_name)} ${esc(c.last_name||"")}${
+        c.email ? " — " + esc(c.email) : ""}</option>`).join("") ||
+      '<option value="">no contacts — add one first</option>'}</select>
+    <div class="field-hint">The company is derived from the contact.</div>
+    <label for="mt_when">When</label>
+    <input type="datetime-local" id="mt_when">
+    <label for="mt_notes">Notes <span class="label-opt">optional</span></label>
+    <textarea id="mt_notes" rows="3"></textarea>
+    <div class="modal-actions">
+      <button class="btn" id="mt_cancel">Cancel</button>
+      <button class="btn primary" id="mt_save">Add meeting</button>
+    </div>`);
+  $("#mt_cancel").addEventListener("click", closeModal);
+  $("#mt_save").addEventListener("click", async () => {
+    const contactId = $("#mt_contact").value;
+    const when = $("#mt_when").value;
+    if (!contactId) return toast("Select a contact", "bad");
+    if (!when) return toast("Pick a date and time", "bad");
+    try {
+      await api("/api/meetings", {body: {
+        title: $("#mt_title").value.trim() || "Meeting",
+        contact_id: Number(contactId),
+        scheduled_at: when,
+        notes: $("#mt_notes").value.trim() || null,
+      }});
+      closeModal(); toast("Meeting added", "ok");
+      if (el) views.dashboard(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
 
 function eventColor(type) {
   if (type.includes("sent")) return "var(--ok)";
@@ -605,19 +645,29 @@ views.campaigns = async (el) => {
 };
 
 async function generateForm(campaignId) {
-  const contacts = (await api("/api/contacts")).contacts;
+  const [contacts, campaign] = await Promise.all([
+    api("/api/contacts").then((r) => r.contacts),
+    api(`/api/campaigns/${campaignId}`),
+  ]);
+  const steps = campaign.steps || [];
+  const stepOpts = steps.map((s) =>
+    `<option value="${s.step_number}">Step ${s.step_number}${
+      s.subject ? " — " + esc(s.subject) : ""}</option>`).join("");
   openModal("Generate drafts", `
-    <p class="page-sub" style="margin-top:0">Render step-1 templates for selected contacts. Drafts land in the
+    <p class="page-sub" style="margin-top:0">Render a sequence step for selected contacts. Drafts land in the
     review queue as <strong>needs-approval</strong> (approval-by-default).</p>
-    <label>Contacts (${contacts.length} available)</label>
-    <div style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:7px;padding:8px">
+    <label for="g_step">Sequence step</label>
+    <select id="g_step" ${steps.length ? "" : "disabled"}>${
+      stepOpts || '<option value="1">Step 1</option>'}</select>
+    <label style="margin-top:10px">Contacts (${contacts.length} available)</label>
+    <div style="max-height:200px;overflow-y:auto;border:1px solid var(--border);border-radius:7px;padding:8px">
       ${contacts.map((c)=>`<label style="display:flex;gap:8px;align-items:center;margin:4px 0">
         <input type="checkbox" value="${c.id}" style="width:auto" checked>
         <span>${esc(c.first_name)} ${esc(c.last_name||"")} — ${esc(c.email||"no email")} ${EMAIL_CHIP[c.email_status]||""}</span>
       </label>`).join("") || '<span class="empty">No contacts.</span>'}
     </div>
     <div class="field-hint">Contacts without an email, suppressed contacts, and contacts who already have a
-    draft for the step are skipped automatically.</div>
+    draft for the chosen step are skipped automatically.</div>
     <div class="modal-actions">
       <button class="btn" id="g_cancel">Cancel</button>
       <button class="btn primary" id="g_go">Generate drafts</button>
@@ -626,10 +676,12 @@ async function generateForm(campaignId) {
   $("#g_go").addEventListener("click", async () => {
     const ids = $$('#modalBody input[type="checkbox"]:checked').map((i) => Number(i.value));
     if (!ids.length) return toast("Select at least one contact", "bad");
+    const step = Number($("#g_step").value) || 1;
     try {
-      const r = await api(`/api/campaigns/${campaignId}/generate`, {body: {contact_ids: ids}});
+      const r = await api(`/api/campaigns/${campaignId}/generate`,
+        {body: {contact_ids: ids, step_number: step}});
       closeModal();
-      toast(`${r.created} draft(s) created · skipped: ${r.skipped.length}`, "ok");
+      toast(`${r.created} step-${step} draft(s) created · skipped: ${r.skipped.length}`, "ok");
       location.hash = "#/review";
     } catch (e) { toast(e.message, "bad"); }
   });
@@ -654,9 +706,13 @@ views.campaign = async (el, id) => {
         <p class="page-sub">${CAMPAIGN_CHIP[c.status]} · from ${esc(c.from_name||"—")} &lt;${esc(c.from_email||"—")}&gt;
         · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)} (${esc(c.timezone||"UTC")})
         · ${c.approval_required ? "approval required" : "approval NOT required"}</p></div>
+      <button class="btn" id="previewOffer">Preview offer</button>
       <button class="btn" id="editCampaign">Edit settings</button>
       ${c.status !== "active" ? '<button class="btn primary" id="activate">Set active</button>' : '<button class="btn" id="pause">Pause</button>'}
     </div>
+    ${c.sender_warning ? `<div class="notice warn">
+      <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
+      <div><strong>Sender domain:</strong> ${esc(c.sender_warning)}</div></div>` : ""}
     <div class="card">
       <div class="card-head"><div class="grow"><h2>Sequence</h2>
         <p class="card-sub">Tokens: {{first_name}} {{last_name}} {{full_name}} {{title}} {{company}} {{industry}} {{location}} {{sender_name}}.
@@ -665,6 +721,7 @@ views.campaign = async (el, id) => {
       ${steps}
     </div>`;
 
+  $("#previewOffer").addEventListener("click", () => previewForm(c));
   $("#editCampaign").addEventListener("click", () => campaignForm(c));
   $("#addStep").addEventListener("click", () => stepForm(c.id, null, c.steps.length));
   $$("[data-edit-step]", el).forEach((b) => b.addEventListener("click", () => {
@@ -678,6 +735,60 @@ views.campaign = async (el, id) => {
     views.campaign(el, id);
   });
 };
+
+async function previewForm(c) {
+  const contacts = (await api("/api/contacts")).contacts.filter((x) => x.email);
+  const steps = c.steps || [];
+  openModal(`Preview offer — ${esc(c.name)}`, `
+    <div style="display:grid;grid-template-columns:1fr auto;gap:0 12px">
+      <div><label for="pv_contact">Recipient</label>
+        <select id="pv_contact">${contacts.map((x) =>
+          `<option value="${x.id}">${esc(x.first_name)} ${esc(x.last_name||"")} — ${esc(x.email)}</option>`
+        ).join("") || '<option value="">no contact has an email</option>'}</select></div>
+      <div><label for="pv_step">Step</label>
+        <select id="pv_step" style="width:auto">${steps.map((s) =>
+          `<option value="${s.step_number}">Step ${s.step_number}</option>`).join("") ||
+          '<option value="1">Step 1</option>'}</select></div>
+    </div>
+    <div id="pv_out" style="margin-top:12px"><div class="empty">Loading…</div></div>
+    <div class="modal-actions"><button class="btn" id="pv_close">Close</button></div>`);
+  $("#pv_close").addEventListener("click", closeModal);
+  const render = async () => {
+    const out = $("#pv_out");
+    const cid = $("#pv_contact").value;
+    const step = $("#pv_step").value || 1;
+    if (!cid) {
+      out.innerHTML = '<div class="notice warn"><div>Add a contact with an email to preview the offer.</div></div>';
+      return;
+    }
+    out.innerHTML = '<div class="empty">Rendering…</div>';
+    try {
+      const p = await api(`/api/campaigns/${c.id}/preview?contact_id=${encodeURIComponent(cid)}&step=${encodeURIComponent(step)}`);
+      const warn = [];
+      if (p.missing_tokens.length) warn.push(`Missing (fell back to neutral text): ${p.missing_tokens.map(esc).join(", ")}`);
+      if (p.unknown_tokens.length) warn.push(`Unknown token(s): ${p.unknown_tokens.map(esc).join(", ")}`);
+      out.innerHTML = `
+        <div class="card" style="margin:0">
+          <div class="rc-sub" style="margin-bottom:8px">
+            <strong>To:</strong> ${esc(p.to_name||"")} &lt;${esc(p.to_email||"—")}&gt;<br>
+            <strong>From:</strong> ${esc(p.from_name||"—")} &lt;${esc(p.from_email||"—")}&gt;
+          </div>
+          <div class="rc-subject" style="font-weight:600;margin-bottom:6px">${esc(p.subject)||"(no subject)"}</div>
+          <div class="rc-sub" style="white-space:pre-wrap">${esc(p.body)||"(empty)"}</div>
+        </div>
+        ${warn.length
+          ? `<div class="notice warn" style="margin-top:10px"><div>${warn.join("<br>")}</div></div>`
+          : '<div class="notice ok" style="margin-top:10px"><div>All tokens resolved.</div></div>'}
+        <div class="field-hint">Read-only render — no draft was created. This is exactly what
+        "Generate drafts" would produce for this contact and step.</div>`;
+    } catch (e) {
+      out.innerHTML = `<div class="notice bad"><div>${esc(e.message)}</div></div>`;
+    }
+  };
+  $("#pv_contact").addEventListener("change", render);
+  $("#pv_step").addEventListener("change", render);
+  render();
+}
 
 async function campaignForm(existing = null) {
   openModal(existing ? "Campaign settings" : "New campaign", `
@@ -719,12 +830,14 @@ async function campaignForm(existing = null) {
     };
     if (!body.name) return toast("Name is required", "bad");
     try {
-      if (existing) await api(`/api/campaigns/${existing.id}`, {method: "PUT", body});
+      let r;
+      if (existing) r = await api(`/api/campaigns/${existing.id}`, {method: "PUT", body});
       else {
-        const r = await api("/api/campaigns", {body});
+        r = await api("/api/campaigns", {body});
         location.hash = `#/campaign/${r.id}`;
       }
       closeModal(); toast(existing ? "Saved" : "Campaign created — add sequence steps next", "ok");
+      if (r && r.sender_warning) toast(r.sender_warning, "warn");
       if (existing) navigate();
     } catch (e) { toast(e.message, "bad"); }
   });

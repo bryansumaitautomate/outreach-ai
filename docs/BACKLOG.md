@@ -62,37 +62,45 @@ stubbed in the product — everything unbuilt is labeled as unbuilt.
        auto-suppression on unsubscribe headers.
 6. [ ] **Signal ingestion** — scheduled local fetch from user-configured
        sources, scored into existing signal tags.
-7. [ ] **Offer previews** — per-campaign preview of the rendered offer a
-       contact would receive (original brief item; not started).
+7. [x] **Offer previews** — DONE. A "Preview offer" button on the campaign
+       page renders the exact step a chosen contact would receive
+       (`GET /api/campaigns/{id}/preview`, read-only — no draft is created,
+       nothing is logged), with a recipient + step picker and token-health
+       flags. Covered by `PreviewTest` and `PreviewAndAttributionApiTest`.
 8. [ ] **Integrations** — calendar sync for meetings; CRM export.
 
 ## Gaps found during testing (small, real)
 
-- [ ] **Audit attribution** — events don't record WHICH member
-      approved/edited/skipped; with membership login in place, actions
-      should be attributed to the acting member.
-- [ ] **Campaign sender sanity check** — warn when a campaign's
-      `from_email` uses a domain not saved (or role-mismatched) on the
-      sending-domain page.
-- [ ] **Multi-step generation from the UI** — the generate dialog only
-      builds step-1 drafts; the API supports any step number.
-- [ ] **Meeting creation UI** — meetings can be seeded and created via
-      API, but there's no form in the interface.
+- [x] **Audit attribution** — DONE. `events` now has an `actor` column
+      (migration `m6`, nullable, no back-attribution of legacy rows). The
+      server sets the acting member per request (`models.set_actor`, a
+      thread-local read by `log_event`), so approve/skip/edit/generate and
+      every other logged action are attributed to the signed-in member;
+      the dashboard activity feed shows who did it. Covered by
+      `AttributionTest`, the `m6` migration test, and the end-to-end
+      `PreviewAndAttributionApiTest`.
+- [x] **Campaign sender sanity check** — DONE. `models.sender_domain_warning`
+      warns (advisory, never blocks) when a campaign's `from_email` uses a
+      domain not saved — or saved only for the wrong role — on the
+      sending-domain page. Surfaced on save (toast) and on the campaign
+      page (notice). Covered by `SenderDomainWarningTest`.
+- [x] **Multi-step generation from the UI** — DONE. The generate dialog
+      now has a step picker (was hard-wired to step 1); the API already
+      accepted any step number.
+- [x] **Meeting creation UI** — DONE. An "+ Add meeting" form on the
+      dashboard (title, contact, datetime, notes) posts to the existing
+      `/api/meetings`.
+- [x] **Harden the test harness against a slow-import teardown race**
+      (found 2026-12-20 on Python 3.14) — DONE, via the batching fix the
+      note itself recommended. `csv_io.import_companies/import_contacts`
+      now wrap the row loop in `db.atomic()`, so an N-row import costs one
+      COMMIT instead of N. The 6,000-row test dropped from ~17.5s to
+      ~0.76s, well under the client timeout, so the teardown-race crash
+      can no longer occur; the whole suite runs with no excluded tests.
 - [ ] **List pagination** — companies/contacts/messages cap at 500/1000
       rows with no pager; fine for now, not for real prospect volumes.
-- [ ] **Harden the test harness against a slow-import teardown race**
-      (found 2026-12-20 on Python 3.14). `test_import_limits_enforced`
-      posts a 6,000-row CSV; on a slow-fsync host the per-row-commit
-      import (~17s here) exceeds the test HTTP client's 10s timeout, the
-      request errors, and `tearDown` then closes the sqlite connection
-      the still-running handler thread shares (a class attribute) —
-      crashing the process in the sqlite C extension and taking the rest
-      of the suite with it. The import logic itself is correct (verified
-      in isolation: 5,000 created + row-limit warning). Fix options:
-      batch the import in one transaction (also a real perf win), raise
-      the client timeout, or give each handler its own connection so
-      teardown can't free one mid-use. Not required for the timezone
-      work above and left for a dedicated pass.
+      (Still open — the only remaining local gap; a UI+API pager, lower
+      value than the items above.)
 
 ## Nice to have
 

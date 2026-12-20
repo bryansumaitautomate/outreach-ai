@@ -335,6 +335,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 }
 .toast.ok { border-left-color: var(--ok); }
 .toast.bad { border-left-color: var(--bad); }
+.toast.warn { border-left-color: var(--warn); }
 @keyframes toast-in { from { transform: translateY(6px); opacity: 0; } }
 
 /* ---- review cards ---- */

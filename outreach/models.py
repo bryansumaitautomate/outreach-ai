@@ -7,6 +7,7 @@ csv_io.py, seed.py) compose these.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,14 +20,35 @@ def _now_iso() -> str:
 
 
 # --------------------------------------------------------------------------
+# Acting member (per-request). The server sets this to the signed-in
+# member's email at the start of each request and clears it at the end;
+# log_event() reads it so events are attributed without threading an actor
+# argument through every call. Thread-local because the server handles each
+# request on its own thread over a shared connection.
+# --------------------------------------------------------------------------
+_actor_tls = threading.local()
+
+
+def set_actor(email: str | None) -> None:
+    _actor_tls.email = (email or None)
+
+
+def current_actor() -> str | None:
+    return getattr(_actor_tls, "email", None)
+
+
+# --------------------------------------------------------------------------
 # Events / activity
 # --------------------------------------------------------------------------
 
 def log_event(conn: sqlite3.Connection, type_: str, summary: str = "",
-              entity: str | None = None, meta: dict | None = None) -> int:
+              entity: str | None = None, meta: dict | None = None,
+              actor: str | None = None) -> int:
+    # Attribute to the explicit actor if given, else the per-request member.
+    actor = actor or current_actor()
     cur = conn.execute(
-        "INSERT INTO events (type, entity, summary, meta) VALUES (?,?,?,?)",
-        (type_, entity, summary, dbmod.dump_json(meta or {})),
+        "INSERT INTO events (type, entity, summary, meta, actor) VALUES (?,?,?,?,?)",
+        (type_, entity, summary, dbmod.dump_json(meta or {}), actor),
     )
     dbmod.safe_commit(conn)
     return int(cur.lastrowid)
@@ -386,6 +408,76 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
               f"{created} draft(s) for {campaign['name']}",
               entity=f"campaign:{campaign_id}", meta={"created": created})
     return {"created": created, "skipped": skipped}
+
+
+def preview_message(conn, campaign_id: int, contact_id: int | None = None,
+                    step_number: int = 1) -> dict:
+    """Render the step-N offer a contact would receive, WITHOUT persisting a
+    draft or logging anything. Read-only: used by the campaign preview.
+
+    If contact_id is None, the first contact that has an email is used, so a
+    preview is possible before anyone is chosen. Token health (missing /
+    unknown placeholders) is returned alongside the rendered text.
+    """
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        raise KeyError(campaign_id)
+    step = next((s for s in campaign["steps"] if s["step_number"] == step_number), None)
+    if not step:
+        raise ValueError(f"campaign has no step {step_number}")
+    if contact_id is None:
+        row = conn.execute(
+            "SELECT id FROM contacts WHERE email IS NOT NULL AND email<>'' "
+            "ORDER BY id LIMIT 1").fetchone()
+        if row is None:
+            raise ValueError("no contact with an email to preview")
+        contact_id = int(row["id"])
+    ct = get_contact(conn, contact_id)
+    if ct is None:
+        raise ValueError("contact not found")
+    company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
+    ctx = personalize.build_context(ct, company, campaign.get("from_name") or "")
+    rendered = personalize.render_message(step["subject"], step["body"], ctx)
+    to_name = f"{ct.get('first_name', '') or ''} {ct.get('last_name', '') or ''}".strip()
+    return {
+        "campaign_id": campaign_id,
+        "contact_id": contact_id,
+        "step_number": step_number,
+        "wait_days": step.get("wait_days", 0),
+        "to_name": to_name,
+        "to_email": ct.get("email"),
+        "from_name": campaign.get("from_name"),
+        "from_email": campaign.get("from_email"),
+        "subject": rendered["subject"],
+        "body": rendered["body"],
+        "missing_tokens": rendered["missing_tokens"],
+        "unknown_tokens": rendered["unknown_tokens"],
+        "needs_review": rendered["needs_review"],
+    }
+
+
+def sender_domain_warning(conn, from_email: str | None) -> str | None:
+    """Warn when a campaign's from_email uses a domain that isn't saved on
+    the sending-domain page (or is saved only for the wrong role). Advisory
+    only — never blocks; the sending-domain list is operator-asserted and
+    this build verifies no DNS. Returns None when there's nothing to warn
+    about (no address, or the domain is saved for sending/email)."""
+    email = (from_email or "").strip().lower()
+    if "@" not in email:
+        return None
+    domain = email.rsplit("@", 1)[1].strip()
+    if not domain:
+        return None
+    rows = conn.execute(
+        "SELECT role FROM sending_domains WHERE domain=?", (domain,)).fetchall()
+    if not rows:
+        return (f"'{domain}' isn't on your sending-domain list — add it on the "
+                f"Sending domain page so SPF/DKIM/DMARC guidance applies.")
+    roles = {r["role"] for r in rows}
+    if "sending" not in roles:
+        return (f"'{domain}' is saved only as an {'/'.join(sorted(roles))} "
+                f"domain, not a sending domain.")
+    return None
 
 
 def list_messages(conn, status: str = "", campaign_id: int | None = None,

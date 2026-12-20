@@ -37,19 +37,24 @@ python3 run.py            # serves http://127.0.0.1:8765 (loopback only)
 python3 -m unittest discover -s tests
 ```
 
-149 tests, all local and synthetic: personalization tokens, email syntax
+160 tests, all local and synthetic: personalization tokens, email syntax
 checks, quiet-hours/daily-limit/suppression safeguards, timezone + DST
 schedule resolution (spring-forward gap and fall-back fold policy, plus
-in-zone quiet hours), CSV import limits
-and duplicate handling, CSV formula-injection sanitization, seed atomicity
+in-zone quiet hours), offer previews (read-only render, token health),
+CSV import limits
+and duplicate handling (single-transaction imports), CSV formula-injection
+sanitization, seed atomicity
 (failure injection, concurrency, failed-lock retry, nesting rejection),
 schema migrations without data loss (and without fabricating approval
 evidence), the evidence-bound approval state model (revision/recipient
 binding, stale-review refusal, legacy fail-closed rows, recipient-change
 holds, conditional skip/bounce/reply transitions, race-resistant
 simulation marking), membership auth (scrypt hashing, session lifecycle,
-login lockout, 401 gating), sending-domain validation and record
-templates, and end-to-end server security (path traversal, Host/Origin,
+login lockout, 401 gating), member management (list/add/remove/unlock,
+self and last-member guards), per-member audit attribution,
+sending-domain validation, record
+templates and campaign sender sanity checks, and end-to-end server
+security (path traversal, Host/Origin,
 body limits, stored-XSS-as-data). Fixture databases are created in
 exclusive `mkdtemp` directories inside the workspace and removed on
 teardown; nothing outside is touched.

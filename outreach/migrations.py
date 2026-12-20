@@ -118,6 +118,19 @@ def _m5_campaigns_timezone(conn: sqlite3.Connection) -> None:
             "DEFAULT 'UTC'")
 
 
+def _m6_events_actor(conn: sqlite3.Connection) -> None:
+    """Attribute activity to the member who caused it. Additive.
+
+    Adds events.actor (the acting member's email, NULL for pre-membership
+    rows and for system actions with no signed-in member). Existing events
+    keep actor NULL — the app never back-attributes an action it did not
+    witness. See models.set_actor / current_actor for how the acting
+    member is threaded per request.
+    """
+    if "actor" not in _table_columns(conn, "events"):
+        conn.execute("ALTER TABLE events ADD COLUMN actor TEXT")
+
+
 # Ordered list: (version, name, callable). Append-only.
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
@@ -125,6 +138,7 @@ MIGRATIONS = [
     (3, "messages.revision_and_recipient", _m3_messages_revision_and_recipient),
     (4, "operator_tables", _m4_operator_tables),
     (5, "campaigns.timezone", _m5_campaigns_timezone),
+    (6, "events.actor", _m6_events_actor),
 ]
 
 

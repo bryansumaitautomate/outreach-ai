@@ -1341,6 +1341,24 @@ class MigrationsTest(unittest.TestCase):
         self.assertEqual(self._message("old sched")["scheduled_at"],
                          "2026-01-01T09:00:00")
 
+    def test_m6_adds_events_actor_nullable_without_backfill(self):
+        from outreach.db import init_schema
+        # Seed a pre-m6 event row (no actor column yet, under OLD_SCHEMA).
+        self.conn.execute(
+            "INSERT INTO events (type, summary, meta) VALUES "
+            "('legacy_event','before membership','{}')")
+        self.conn.commit()
+        init_schema(self.conn)  # runs migrate() including m6
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(events)")}
+        self.assertIn("actor", cols)
+        # Legacy rows are NOT back-attributed to anyone.
+        self.assertIsNone(self.conn.execute(
+            "SELECT actor FROM events WHERE type='legacy_event'").fetchone()[0])
+        # Re-running is a no-op (column already present).
+        init_schema(self.conn)
+        self.assertIn("actor", {row[1] for row in
+                                self.conn.execute("PRAGMA table_info(events)")})
+
 
 class TimezonePolicyTest(unittest.TestCase):
     """Explicit scheduling zone + defined DST gap/fold policy.
@@ -1484,6 +1502,106 @@ class TimezoneSchedulingTest(unittest.TestCase):
     def test_default_zone_is_utc(self):
         camp, mid = self._one_approved()  # no timezone override
         self.assertEqual(models.get_campaign(self.conn, camp)["timezone"], "UTC")
+
+
+class PreviewTest(unittest.TestCase):
+    """Offer preview renders the step a contact would receive WITHOUT
+    persisting a draft or logging anything (read-only)."""
+
+    def setUp(self):
+        self.conn = make_conn()
+        self.cid = models.upsert_company(self.conn, {"name": "Acme", "domain": "acme.example"})
+        self.ct = models.upsert_contact(self.conn, {
+            "company_id": self.cid, "first_name": "Dana", "last_name": "Lee",
+            "email": "dana@acme.example", "title": "VP"})
+        self.camp = models.create_campaign(self.conn, {"name": "Q1", "from_name": "Sam"})
+        models.set_steps(self.conn, self.camp, [
+            {"subject": "Hi {{first_name}}", "body": "You lead {{company}} as {{title}}."},
+            {"subject": "Following up {{first_name}}", "body": "re: {{company}}"}])
+
+    def test_preview_renders_without_persisting(self):
+        before_msgs = self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        before_events = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        p = models.preview_message(self.conn, self.camp, self.ct, step_number=1)
+        self.assertEqual(p["subject"], "Hi Dana")
+        self.assertEqual(p["body"], "You lead Acme as VP.")
+        self.assertEqual(p["to_email"], "dana@acme.example")
+        self.assertFalse(p["needs_review"])
+        # Nothing was written.
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
+                         before_msgs)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+                         before_events)
+
+    def test_preview_defaults_to_first_contact_with_email(self):
+        p = models.preview_message(self.conn, self.camp, None, step_number=2)
+        self.assertEqual(p["contact_id"], self.ct)
+        self.assertEqual(p["subject"], "Following up Dana")
+
+    def test_preview_rejects_bad_step_and_contact(self):
+        with self.assertRaises(ValueError):
+            models.preview_message(self.conn, self.camp, self.ct, step_number=9)
+        with self.assertRaises(ValueError):
+            models.preview_message(self.conn, self.camp, 99999, step_number=1)
+        with self.assertRaises(KeyError):
+            models.preview_message(self.conn, 99999, self.ct, step_number=1)
+
+    def test_preview_flags_missing_tokens(self):
+        no_title = models.upsert_contact(self.conn, {
+            "company_id": self.cid, "first_name": "Kai", "email": "kai@acme.example"})
+        p = models.preview_message(self.conn, self.camp, no_title, step_number=1)
+        self.assertIn("title", p["missing_tokens"])
+        self.assertTrue(p["needs_review"])
+
+
+class SenderDomainWarningTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = make_conn()
+
+    def test_unknown_saved_and_role_mismatch(self):
+        # No saved domains -> warn.
+        self.assertIsNotNone(
+            models.sender_domain_warning(self.conn, "sam@acme.example"))
+        # No usable address -> no warning.
+        self.assertIsNone(models.sender_domain_warning(self.conn, None))
+        self.assertIsNone(models.sender_domain_warning(self.conn, "not-an-email"))
+        # Saved as a sending domain -> no warning.
+        self.conn.execute(
+            "INSERT INTO sending_domains (domain, role) VALUES ('acme.example','sending')")
+        self.conn.commit()
+        self.assertIsNone(
+            models.sender_domain_warning(self.conn, "sam@ACME.example"))
+        # Saved only as an email (non-sending) role -> warn.
+        self.conn.execute(
+            "INSERT INTO sending_domains (domain, role) VALUES ('mail.example','email')")
+        self.conn.commit()
+        self.assertIsNotNone(
+            models.sender_domain_warning(self.conn, "sam@mail.example"))
+
+
+class AttributionTest(unittest.TestCase):
+    """Events are attributed to the per-request acting member via set_actor."""
+
+    def setUp(self):
+        self.conn = make_conn()
+        self.addCleanup(models.set_actor, None)
+
+    def test_actor_recorded_and_cleared(self):
+        models.set_actor("alice@example.com")
+        models.log_event(self.conn, "thing_done", "did a thing")
+        row = self.conn.execute(
+            "SELECT actor FROM events WHERE type='thing_done'").fetchone()
+        self.assertEqual(row["actor"], "alice@example.com")
+        # Cleared -> subsequent events have no actor.
+        models.set_actor(None)
+        models.log_event(self.conn, "system_thing", "no member")
+        self.assertIsNone(self.conn.execute(
+            "SELECT actor FROM events WHERE type='system_thing'").fetchone()["actor"])
+        # Explicit actor argument overrides the thread-local.
+        models.log_event(self.conn, "explicit", "x", actor="bob@example.com")
+        self.assertEqual(self.conn.execute(
+            "SELECT actor FROM events WHERE type='explicit'").fetchone()["actor"],
+            "bob@example.com")
 
 
 if __name__ == "__main__":

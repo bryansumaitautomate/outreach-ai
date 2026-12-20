@@ -124,16 +124,22 @@ def import_companies(conn, text: str) -> dict:
     rows, warnings = _read_rows(text)
     created = updated = 0
     skipped: list[dict] = []
-    for row in rows:
-        line = row.pop("_line")
-        if not row.get("name"):
-            skipped.append({"line": line, "reason": "missing name"})
-            continue
-        if _company_exists(conn, row["name"], row.get("domain")):
-            updated += 1
-        else:
-            created += 1
-        models.upsert_company(conn, row)
+    # One transaction for the whole import: per-row safe_commit() is deferred
+    # inside atomic(), so N rows cost one COMMIT, not N. This is both a large
+    # speed-up and the fix for the slow-import teardown race (a per-row-commit
+    # import could outlast the test client's timeout). Unexpected errors roll
+    # the whole import back — expected bad rows are collected in `skipped`.
+    with dbmod.atomic(conn):
+        for row in rows:
+            line = row.pop("_line")
+            if not row.get("name"):
+                skipped.append({"line": line, "reason": "missing name"})
+                continue
+            if _company_exists(conn, row["name"], row.get("domain")):
+                updated += 1
+            else:
+                created += 1
+            models.upsert_company(conn, row)
     return {"created": created, "updated": updated, "skipped": skipped,
             "warnings": warnings}
 
@@ -142,56 +148,58 @@ def import_contacts(conn, text: str) -> dict:
     rows, warnings = _read_rows(text)
     created = updated = 0
     skipped: list[dict] = []
-    for row in rows:
-        line = row.pop("_line")
-        # Round-trip columns our exporter emits: drop before processing.
-        row.pop("email_status", None)
-        row.pop("company_industry", None)
-        if not row.get("first_name") and not row.get("email"):
-            skipped.append({"line": line, "reason": "missing first_name and email"})
-            continue
-        company_id = None
-        cname = row.pop("company_name", None)
-        cdomain = row.pop("company_domain", None)
-        if cname or cdomain:
-            company_id = _find_or_create_company(conn, cname, cdomain)
-        email = verify.normalize(row.get("email"))
-        if email:
-            if len(email) > MAX_EMAIL_LEN:
-                skipped.append({"line": line, "reason": "email too long"})
+    # One transaction for the whole import — see import_companies() for why.
+    with dbmod.atomic(conn):
+        for row in rows:
+            line = row.pop("_line")
+            # Round-trip columns our exporter emits: drop before processing.
+            row.pop("email_status", None)
+            row.pop("company_industry", None)
+            if not row.get("first_name") and not row.get("email"):
+                skipped.append({"line": line, "reason": "missing first_name and email"})
                 continue
-            verdict = verify.classify(email)
-            if verdict.status == "invalid":
-                skipped.append({"line": line, "reason": f"invalid email '{email}'"})
-                continue
-            if _contact_exists(conn, email):
-                updated += 1
+            company_id = None
+            cname = row.pop("company_name", None)
+            cdomain = row.pop("company_domain", None)
+            if cname or cdomain:
+                company_id = _find_or_create_company(conn, cname, cdomain)
+            email = verify.normalize(row.get("email"))
+            if email:
+                if len(email) > MAX_EMAIL_LEN:
+                    skipped.append({"line": line, "reason": "email too long"})
+                    continue
+                verdict = verify.classify(email)
+                if verdict.status == "invalid":
+                    skipped.append({"line": line, "reason": f"invalid email '{email}'"})
+                    continue
+                if _contact_exists(conn, email):
+                    updated += 1
+                else:
+                    created += 1
+                row["email"] = email
+                models.upsert_contact(conn, {**row, "company_id": company_id})
             else:
-                created += 1
-            row["email"] = email
-            models.upsert_contact(conn, {**row, "company_id": company_id})
-        else:
-            # No email: email is the normal identity key, so dedup on
-            # (first_name, last_name, company) instead — re-importing the
-            # same email-less row UPDATES it rather than duplicating it.
-            dup = conn.execute(
-                "SELECT id FROM contacts WHERE first_name=? "
-                "AND IFNULL(last_name,'')=IFNULL(?,'') "
-                "AND IFNULL(company_id,-1)=IFNULL(?,-1)",
-                (row.get("first_name"), row.get("last_name"), company_id),
-            ).fetchone()
-            if dup:
-                updated += 1
-                conn.execute(
-                    "UPDATE contacts SET title=?, phone=?, linkedin=?, "
-                    "location=?, company_id=? WHERE id=?",
-                    (row.get("title"), row.get("phone"), row.get("linkedin"),
-                     row.get("location"), company_id, dup["id"]))
-                dbmod.safe_commit(conn)
-            else:
-                created += 1
-                models.upsert_contact(conn, {**row, "email": None,
-                                             "company_id": company_id})
+                # No email: email is the normal identity key, so dedup on
+                # (first_name, last_name, company) instead — re-importing the
+                # same email-less row UPDATES it rather than duplicating it.
+                dup = conn.execute(
+                    "SELECT id FROM contacts WHERE first_name=? "
+                    "AND IFNULL(last_name,'')=IFNULL(?,'') "
+                    "AND IFNULL(company_id,-1)=IFNULL(?,-1)",
+                    (row.get("first_name"), row.get("last_name"), company_id),
+                ).fetchone()
+                if dup:
+                    updated += 1
+                    conn.execute(
+                        "UPDATE contacts SET title=?, phone=?, linkedin=?, "
+                        "location=?, company_id=? WHERE id=?",
+                        (row.get("title"), row.get("phone"), row.get("linkedin"),
+                         row.get("location"), company_id, dup["id"]))
+                    dbmod.safe_commit(conn)
+                else:
+                    created += 1
+                    models.upsert_contact(conn, {**row, "email": None,
+                                                 "company_id": company_id})
     return {"created": created, "updated": updated, "skipped": skipped,
             "warnings": warnings}
 

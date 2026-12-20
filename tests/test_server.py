@@ -701,6 +701,36 @@ class AuthAndDomainTest(ServerTestBase):
         self.assertEqual(status, 401)
 
 
+class PreviewAndAttributionApiTest(ServerTestBase):
+    """The read-only preview endpoint renders an offer, and member actions
+    are attributed to the signed-in member in the events feed."""
+
+    def test_preview_endpoint_and_event_attribution(self):
+        self.post("/api/reseed")
+        status, camps, _, _ = self.get("/api/campaigns")
+        self.assertEqual(status, 200)
+        camp_id = camps["campaigns"][0]["id"]
+
+        # Preview is read-only and returns the rendered offer.
+        status, prev, _, _ = self.get(f"/api/campaigns/{camp_id}/preview")
+        self.assertEqual(status, 200)
+        for key in ("subject", "body", "to_email", "missing_tokens"):
+            self.assertIn(key, prev)
+
+        # Generate drafts, then skip one; the skip event is attributed.
+        self.post(f"/api/campaigns/{camp_id}/generate", {})
+        status, msgs, _, _ = self.get(f"/api/messages?campaign_id={camp_id}")
+        self.assertEqual(status, 200)
+        mid = msgs["messages"][0]["id"]
+        status, _, _, _ = self.post(f"/api/messages/{mid}/reject", {})
+        self.assertEqual(status, 200)
+
+        status, ev, _, _ = self.get("/api/events")
+        skipped = [e for e in ev["events"] if e["type"] == "message_skipped"]
+        self.assertTrue(skipped)
+        self.assertEqual(skipped[0]["actor"], "member@example.com")
+
+
 class MembersApiTest(ServerTestBase):
     """Member-management endpoints: list, add (no session switch), delete
     with self/last-member guards, and the membership gate."""
