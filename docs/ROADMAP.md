@@ -31,6 +31,14 @@ explicitly.
   sections; per-draft edit / (re-)approve / schedule / skip, all
   revision-bound. Distinct labels for evidence holds, recipient-change
   holds, future schedules, and suppression.
+- **Timezone-aware scheduling** — each campaign stores an explicit IANA
+  zone (default `UTC`). A schedule time is resolved against that zone to
+  an absolute UTC instant under a defined DST policy (spring-forward gaps
+  shift forward past the transition; ambiguous fall-back times take the
+  later instant), and quiet hours are judged in the campaign's zone.
+  Dispatch compares absolute instants (DST-safe). Legacy naive schedules
+  predate the stored zone and are held fail-closed — never guessed a
+  zone. Still simulation-only: see "Planned order" for real dispatch.
 - **Safeguards** — suppression list (email or domain) enforced at
   generation AND dispatch; per-campaign quiet hours; daily limits;
   bounce handling bound to the dispatched recipient, atomic with the
@@ -63,7 +71,7 @@ explicitly.
 | Real email sending | "Simulation mode — nothing is sent" chip in the top bar; simulate-send returns "SIMULATION ONLY" |
 | Email deliverability checks (DNS/MX/SMTP) | Every email status chip carries an asterisk + tooltip: syntax-only, deliverability not verified |
 | Scheduled jobs / background sending | No scheduler runs; dispatch is an explicit button |
-| Timezone-aware scheduling | Schedule chips labeled "(local)"; documented as simulation-only, no DST resolution |
+| Background sending from a schedule | No scheduler process runs; schedules are honored only during an explicit, labeled simulate-send pass |
 | Signal ingestion (job posts, funding, hiring feeds) | Signals are hand-entered tags on companies |
 | Contact enrichment / discovery | Not present; contacts are entered or imported |
 | Reply detection (IMAP) | Replies are a manual action on sent messages |
@@ -73,10 +81,11 @@ explicitly.
 
 ## Planned order
 
-1. **Timezone + DST policy for scheduling.** Replace naive local
-    wall-clock scheduling with an explicit stored zone and a defined
-    gap/fold policy. Required before real dispatch; until then the
-    scheduler stays simulation-only by design.
+1. **Timezone + DST policy for scheduling.** ✅ Done — see "Timezone-aware
+    scheduling" under "Working now". Campaigns store an explicit zone;
+    schedules resolve to absolute UTC instants with a defined gap/fold
+    policy; quiet hours are evaluated in-zone. The scheduler stays
+    simulation-only until real dispatch (#3) lands.
 2. **Deliverability checks (opt-in, networked).** DNS/MX lookups behind
     an explicit user consent gate, results cached locally — including
     verifying the SPF/DKIM/DMARC records the sending-domain page

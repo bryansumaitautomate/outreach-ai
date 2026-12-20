@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS campaigns (
     daily_limit       INTEGER NOT NULL DEFAULT 50,
     quiet_start       TEXT NOT NULL DEFAULT '20:00',
     quiet_end         TEXT NOT NULL DEFAULT '08:00',
+    -- IANA zone name (e.g. 'America/New_York'). Quiet hours are evaluated
+    -- in this zone and schedules are resolved from it to an absolute UTC
+    -- instant (with a defined DST gap/fold policy; see timezones.py).
+    timezone          TEXT NOT NULL DEFAULT 'UTC',
     approval_required INTEGER NOT NULL DEFAULT 1,
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );

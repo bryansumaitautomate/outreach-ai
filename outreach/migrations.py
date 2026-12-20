@@ -102,12 +102,29 @@ def _m4_operator_tables(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _m5_campaigns_timezone(conn: sqlite3.Connection) -> None:
+    """Explicit scheduling zone per campaign. Additive and non-destructive.
+
+    Adds campaigns.timezone with DEFAULT 'UTC'. Existing campaigns become
+    explicitly UTC — a concrete, DST-free zone rather than the old
+    implicit "naive local wall-clock" convention. No scheduled_at value is
+    rewritten: the app never guesses a zone for a time written under the
+    old convention, so any legacy naive schedule is held fail-closed by
+    the scheduler until a human re-schedules it. See timezones.py.
+    """
+    if "timezone" not in _table_columns(conn, "campaigns"):
+        conn.execute(
+            "ALTER TABLE campaigns ADD COLUMN timezone TEXT NOT NULL "
+            "DEFAULT 'UTC'")
+
+
 # Ordered list: (version, name, callable). Append-only.
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
     (3, "messages.revision_and_recipient", _m3_messages_revision_and_recipient),
     (4, "operator_tables", _m4_operator_tables),
+    (5, "campaigns.timezone", _m5_campaigns_timezone),
 ]
 
 

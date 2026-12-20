@@ -12,9 +12,14 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from zoneinfo import ZoneInfo
+
 from outreach import csv_io, models, personalize, scheduler, seed, verify
+from outreach import timezones
 from outreach import db as dbmod
 from outreach import migrations as migrations_mod
+
+UTC = timezone.utc
 
 HOSTILE = '<script>alert("xss")</script>'
 FORMULA = "=cmd|'/c calc'!A0"
@@ -1278,6 +1283,163 @@ class MigrationsTest(unittest.TestCase):
         cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
         self.assertTrue({"token_notes", "approved_at", "approved_recipient",
                          "revision"} <= cols)
+
+    def test_m5_adds_campaign_timezone_default_utc_without_rewriting(self):
+        from outreach.db import init_schema
+        init_schema(self.conn)  # runs migrate() including m5
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(campaigns)")}
+        self.assertIn("timezone", cols)
+        # Existing campaign becomes explicitly UTC.
+        self.assertEqual(self.conn.execute(
+            "SELECT timezone FROM campaigns WHERE name='Old Campaign'"
+        ).fetchone()[0], "UTC")
+        # Legacy naive scheduled_at is NOT rewritten by the migration.
+        self.assertEqual(self._message("old sched")["scheduled_at"],
+                         "2026-01-01T09:00:00")
+
+
+class TimezonePolicyTest(unittest.TestCase):
+    """Explicit scheduling zone + defined DST gap/fold policy.
+
+    US DST transitions in 2026 (America/New_York):
+      * spring-forward: 2026-03-08, 02:00 -> 03:00 (02:00..02:59 is a GAP)
+      * fall-back:      2026-11-01, 02:00 -> 01:00 (01:00..01:59 is a FOLD)
+    """
+    NY = "America/New_York"
+
+    def test_valid_and_invalid_zones(self):
+        self.assertTrue(timezones.is_valid_zone("UTC"))
+        self.assertTrue(timezones.is_valid_zone(self.NY))
+        self.assertTrue(timezones.is_valid_zone("Europe/London"))
+        for bad in (None, "", "Not/AZone", "PST", 123):
+            self.assertFalse(timezones.is_valid_zone(bad))
+
+    def test_resolve_ordinary_local_time(self):
+        # UTC: wall clock == instant.
+        self.assertEqual(
+            timezones.resolve_local_to_utc(datetime(2026, 3, 8, 2, 30), "UTC"),
+            datetime(2026, 3, 8, 2, 30, tzinfo=UTC))
+        # Summer EDT (-4): 09:00 local -> 13:00 UTC.
+        self.assertEqual(
+            timezones.resolve_local_to_utc(datetime(2026, 6, 1, 9, 0), self.NY),
+            datetime(2026, 6, 1, 13, 0, tzinfo=UTC))
+
+    def test_gap_shifts_forward(self):
+        # 02:30 does not exist; policy pushes it past the gap to 03:30 EDT,
+        # i.e. 07:30 UTC.
+        self.assertEqual(
+            timezones.resolve_local_to_utc(datetime(2026, 3, 8, 2, 30), self.NY),
+            datetime(2026, 3, 8, 7, 30, tzinfo=UTC))
+
+    def test_fold_takes_later_instant(self):
+        # 01:30 happens twice; policy picks the SECOND (EST, -5) -> 06:30 UTC,
+        # not the first (EDT, -4) -> 05:30 UTC.
+        self.assertEqual(
+            timezones.resolve_local_to_utc(datetime(2026, 11, 1, 1, 30), self.NY),
+            datetime(2026, 11, 1, 6, 30, tzinfo=UTC))
+
+    def test_normalize_naive_and_aware_and_bad(self):
+        # Naive -> read in the zone and resolved.
+        self.assertEqual(timezones.normalize_to_utc("2026-06-01T09:00:00", self.NY),
+                         "2026-06-01T13:00:00+00:00")
+        # Aware -> offset respected, converted to UTC; zone not second-guessed.
+        self.assertEqual(timezones.normalize_to_utc("2026-06-01T09:00:00-04:00",
+                                                    self.NY),
+                         "2026-06-01T13:00:00+00:00")
+        with self.assertRaises(ValueError):
+            timezones.normalize_to_utc("not-a-date", self.NY)
+
+    def test_quiet_hours_judged_in_zone(self):
+        # 11:00Z == 07:00 EDT -> inside a 20:00..08:00 window when judged in
+        # the campaign zone; judged in bare UTC (no tz) it is daytime, not
+        # quiet. Same instant, opposite verdict.
+        inst = datetime(2026, 6, 1, 11, 0, tzinfo=UTC)
+        self.assertTrue(scheduler.is_within_quiet_hours(
+            inst, "20:00", "08:00", self.NY))
+        self.assertFalse(scheduler.is_within_quiet_hours(
+            inst, "20:00", "08:00"))
+
+    def test_quiet_hours_tz_ignored_for_naive_dt(self):
+        # A naive dt keeps the original zone-free behavior even if tz given.
+        self.assertFalse(scheduler.is_within_quiet_hours(
+            datetime(2026, 6, 1, 12, 0), "20:00", "08:00", self.NY))
+
+
+class TimezoneSchedulingTest(unittest.TestCase):
+    """End-to-end at the model layer: a campaign's stored zone drives both
+    schedule resolution and quiet-hours evaluation."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _one_approved(self, **overrides):
+        cid = models.upsert_company(self.conn, {"name": "Z", "domain": "z.example"})
+        key = models.upsert_contact(self.conn, {
+            "company_id": cid, "first_name": "Z", "email": "z@z.example"})
+        email = models.get_contact(self.conn, key)["email"]
+        defaults = {"name": "C", "quiet_start": "00:00", "quiet_end": "00:00"}
+        camp = models.create_campaign(self.conn, {**defaults, **overrides})
+        models.set_steps(self.conn, camp, [{"subject": "Hi", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        mid = models.list_messages(self.conn, campaign_id=camp)[0]["id"]
+        models.approve_message(self.conn, mid, 1, email)
+        return camp, mid
+
+    def test_schedule_stores_absolute_instant_from_zone(self):
+        camp, mid = self._one_approved(timezone="America/New_York")
+        # A naive local time is resolved to an aware UTC instant using the
+        # campaign's zone (09:00 EST on 2026-01-02 -> 14:00 UTC).
+        models.schedule_message(self.conn, mid, "2026-01-02T09:00:00", 1)
+        stored = models.get_message(self.conn, mid)["scheduled_at"]
+        self.assertEqual(stored, "2026-01-02T14:00:00+00:00")
+
+    def test_scheduled_due_sends_with_aware_now(self):
+        camp, mid = self._one_approved(timezone="America/New_York")
+        models.schedule_message(self.conn, mid, "2026-01-02T09:00:00", 1)
+        # now AFTER the scheduled instant -> due -> sent (aware vs aware).
+        now = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
+        r = models.run_send_simulation(self.conn, camp, now=now)
+        self.assertEqual(r["sent"], 1)
+
+    def test_scheduled_future_held_with_aware_now(self):
+        camp, mid = self._one_approved(timezone="America/New_York")
+        models.schedule_message(self.conn, mid, "2026-01-02T09:00:00", 1)
+        now = datetime(2026, 1, 2, 13, 0, tzinfo=UTC)  # before 14:00Z
+        r = models.run_send_simulation(self.conn, camp, now=now)
+        self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["held"].get("scheduled_future"), 1)
+
+    def test_quiet_hours_use_campaign_zone(self):
+        # Approved (not scheduled) message; quiet window 20:00..08:00 NY.
+        camp, mid = self._one_approved(timezone="America/New_York",
+                                       quiet_start="20:00", quiet_end="08:00")
+        # 11:00Z == 07:00 EDT -> quiet -> held.
+        r = models.run_send_simulation(
+            self.conn, camp, now=datetime(2026, 6, 1, 11, 0, tzinfo=UTC))
+        self.assertEqual(r["sent"], 0)
+        self.assertIn("quiet_hours", r["held"])
+        # 13:00Z == 09:00 EDT -> outside quiet -> sent.
+        r2 = models.run_send_simulation(
+            self.conn, camp, now=datetime(2026, 6, 1, 13, 0, tzinfo=UTC))
+        self.assertEqual(r2["sent"], 1)
+
+    def test_malformed_schedule_rejected_before_state_change(self):
+        camp, mid = self._one_approved()
+        with self.assertRaises(ValueError):
+            models.schedule_message(self.conn, mid, "not-a-date", 1)
+        # The draft stayed approved; nothing was half-written.
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+
+    def test_create_and_update_reject_unknown_zone(self):
+        with self.assertRaises(ValueError):
+            models.create_campaign(self.conn, {"name": "Bad", "timezone": "Mars/Base"})
+        camp, _ = self._one_approved()
+        with self.assertRaises(ValueError):
+            models.update_campaign(self.conn, camp, {"timezone": "Nope/Zone"})
+
+    def test_default_zone_is_utc(self):
+        camp, mid = self._one_approved()  # no timezone override
+        self.assertEqual(models.get_campaign(self.conn, camp)["timezone"], "UTC")
 
 
 if __name__ == "__main__":

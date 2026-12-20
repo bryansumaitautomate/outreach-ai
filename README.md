@@ -32,8 +32,10 @@ python3 run.py            # serves http://127.0.0.1:8765 (loopback only)
 python3 -m unittest discover -s tests
 ```
 
-129 tests, all local and synthetic: personalization tokens, email syntax
-checks, quiet-hours/daily-limit/suppression safeguards, CSV import limits
+145 tests, all local and synthetic: personalization tokens, email syntax
+checks, quiet-hours/daily-limit/suppression safeguards, timezone + DST
+schedule resolution (spring-forward gap and fall-back fold policy, plus
+in-zone quiet hours), CSV import limits
 and duplicate handling, CSV formula-injection sanitization, seed atomicity
 (failure injection, concurrency, failed-lock retry, nesting rejection),
 schema migrations without data loss (and without fabricating approval
@@ -64,7 +66,8 @@ teardown; nothing outside is touched.
   refresh prompt; legacy/evidence-less rows are held fail-closed until
   re-approved.
 - **Safeguards** — suppression list (email or domain) enforced at
-  generation and dispatch; quiet hours; per-campaign daily limits;
+  generation and dispatch; quiet hours (judged in the campaign's stored
+  IANA timezone); per-campaign daily limits;
   bounce handling bound to the dispatched recipient, atomic with its
   suppression and same-recipient sibling skips; a recipient change after
   approval holds dispatch. Enforced on every dispatch pass.
@@ -89,9 +92,14 @@ teardown; nothing outside is touched.
 - **No email is sent.** "Simulate send" runs the safety pipeline locally
   and marks eligible approved messages as `sent*`. Nothing leaves the
   machine; "sent" counts are not comparable to real campaign results.
-- **Scheduling is naive local wall-clock time and simulation-only.** It
-  does not resolve DST gaps/folds or timezone changes; real dispatch
-  would need an explicit zone and DST policy (see roadmap).
+- **Scheduling is zone-aware but still simulation-only.** Each campaign
+  stores an explicit IANA timezone; a schedule time is resolved against
+  it to an absolute UTC instant with a defined DST policy (spring-forward
+  gaps shift forward past the transition, ambiguous fall-back times take
+  the later instant) and quiet hours are judged in that zone. But no
+  scheduler process runs: schedules are honored only during an explicit,
+  labeled simulate-send pass. Real (opt-in, approval-gated) dispatch is
+  still unbuilt — see roadmap.
 - **Email checks are syntax-only** (format, role-account, disposable-domain
   heuristics). **Deliverability is not verified** — no DNS/MX/SMTP probing
   exists in this build. `valid*` means "syntactically valid".

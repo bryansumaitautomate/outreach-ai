@@ -262,11 +262,15 @@ def get_campaign(conn, campaign_id: int) -> dict | None:
 
 
 def create_campaign(conn, data: dict) -> int:
-    from . import config
+    from . import config, timezones
     d = config.DEFAULTS
+    tz = data.get("timezone", d["timezone"]) or d["timezone"]
+    if not timezones.is_valid_zone(tz):
+        raise ValueError(f"unknown timezone '{tz}'")
     cur = conn.execute(
         "INSERT INTO campaigns (name,status,from_name,from_email,daily_limit,"
-        "quiet_start,quiet_end,approval_required) VALUES (?,?,?,?,?,?,?,?)",
+        "quiet_start,quiet_end,timezone,approval_required) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
         (
             data.get("name", "Untitled campaign"),
             data.get("status", "draft"),
@@ -274,6 +278,7 @@ def create_campaign(conn, data: dict) -> int:
             int(data.get("daily_limit", d["daily_limit"])),
             data.get("quiet_start", d["quiet_start"]),
             data.get("quiet_end", d["quiet_end"]),
+            tz,
             1 if data.get("approval_required", d["approval_required"]) else 0,
         ),
     )
@@ -284,14 +289,18 @@ def create_campaign(conn, data: dict) -> int:
 
 
 def update_campaign(conn, campaign_id: int, data: dict) -> None:
+    from . import timezones
     allowed = ["name", "status", "from_name", "from_email", "daily_limit",
-               "quiet_start", "quiet_end", "approval_required"]
+               "quiet_start", "quiet_end", "timezone", "approval_required"]
     sets, args = [], []
     for k in allowed:
         if k in data:
             v = data[k]
             if k == "approval_required":
                 v = 1 if v else 0
+            elif k == "timezone":
+                if not timezones.is_valid_zone(v):
+                    raise ValueError(f"unknown timezone '{v}'")
             sets.append(f"{k}=?")
             args.append(v)
     if not sets:
@@ -545,7 +554,24 @@ def schedule_message(conn, message_id: int, when_iso: str,
     unapproved draft, invent evidence, or land on content changed since
     approval — a concurrent edit/dispatch makes the UPDATE match nothing
     and the scheduling is refused.
+
+    `when_iso` is resolved against the campaign's stored zone and stored
+    as an absolute UTC instant (aware ISO-8601). A naive value is read as
+    local wall-clock time in that zone, applying the DST gap/fold policy
+    in timezones.py; a value that already carries an offset is respected
+    and converted to UTC. This replaces the old naive wall-clock store, so
+    dispatch compares absolute instants (DST-safe). A malformed value is
+    rejected before any state changes.
     """
+    from . import timezones
+    row = conn.execute(
+        "SELECT c.timezone AS tz FROM messages m JOIN campaigns c "
+        "ON c.id = m.campaign_id WHERE m.id=?", (message_id,)).fetchone()
+    zone = (row["tz"] if row else None) or timezones.DEFAULT_ZONE
+    try:
+        when_iso = timezones.normalize_to_utc(when_iso, zone)
+    except (ValueError, TypeError):
+        raise ValueError("scheduled time must be an ISO datetime")
     cur = conn.execute(
         "UPDATE messages SET status='scheduled', scheduled_at=?, updated_at=? "
         "WHERE id=? AND status='approved' AND approved_at IS NOT NULL "
@@ -660,7 +686,8 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> 
 
     Returns which messages were 'sent' and which were held and why.
     """
-    now = now or datetime.now()
+    from . import timezones
+    now = now or datetime.now(timezone.utc)
     with dbmod.atomic(conn):
         # Campaign configuration (limits, quiet hours) is read INSIDE the
         # transaction: the write lock is held for the whole pass, so a
@@ -670,7 +697,16 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> 
         campaign = get_campaign(conn, campaign_id)
         if not campaign:
             raise KeyError(campaign_id)
-        today = now.date().isoformat()
+        # Daily-limit day boundaries are the campaign zone's calendar days
+        # when `now` is aware; a naive injected `now` keeps the old
+        # zone-free reading. sent_at rows are stamped under the same clock.
+        zone = campaign["timezone"] if "timezone" in campaign.keys() else None
+        if now.tzinfo is not None:
+            today = timezones.to_zone(now, zone).date().isoformat()
+            quiet_tz = zone
+        else:
+            today = now.date().isoformat()
+            quiet_tz = None
         already = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE campaign_id=? AND status='sent' "
             "AND substr(IFNULL(sent_at,''),1,10)=?",
@@ -694,6 +730,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> 
             quiet_start=campaign["quiet_start"], quiet_end=campaign["quiet_end"],
             daily_limit=campaign["daily_limit"], already_sent_today=already,
             suppressed_emails=sup_emails, suppressed_domains=sup_domains,
+            tz=quiet_tz,
         )
         by_id = {m["id"]: m for m in msgs}
         sent, held = 0, {}

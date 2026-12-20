@@ -562,7 +562,7 @@ views.campaigns = async (el) => {
   const rows = data.campaigns.map((c) => `
     <tr>
       <td><a class="rowlink" href="#/campaign/${c.id}"><span class="cell-main">${esc(c.name)}</span></a>
-        <div class="cell-sub">${c.step_count} step(s) · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)}</div></td>
+        <div class="cell-sub">${c.step_count} step(s) · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)} ${esc(c.timezone||"UTC")}</div></td>
       <td>${CAMPAIGN_CHIP[c.status]||esc(c.status)}</td>
       <td class="num">${c.message_count}</td>
       <td class="num">
@@ -649,7 +649,7 @@ views.campaign = async (el, id) => {
     <div class="page-head">
       <div class="grow"><h1>${esc(c.name)}</h1>
         <p class="page-sub">${CAMPAIGN_CHIP[c.status]} · from ${esc(c.from_name||"—")} &lt;${esc(c.from_email||"—")}&gt;
-        · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)}
+        · limit ${c.daily_limit}/day · quiet ${esc(c.quiet_start)}–${esc(c.quiet_end)} (${esc(c.timezone||"UTC")})
         · ${c.approval_required ? "approval required" : "approval NOT required"}</p></div>
       <button class="btn" id="editCampaign">Edit settings</button>
       ${c.status !== "active" ? '<button class="btn primary" id="activate">Set active</button>' : '<button class="btn" id="pause">Pause</button>'}
@@ -689,7 +689,12 @@ async function campaignForm(existing = null) {
       <div><label>Quiet from</label><input type="text" id="k_qs" placeholder="20:00" value="${esc(existing?.quiet_start||"")}"></div>
       <div><label>Quiet until</label><input type="text" id="k_qe" placeholder="08:00" value="${esc(existing?.quiet_end||"")}"></div>
     </div>
-    <div class="field-hint">Quiet hours block simulated sends inside the window (wraps midnight).</div>
+    <div style="margin-top:12px"><label>Timezone (IANA)</label>
+      <input type="text" id="k_tz" placeholder="UTC" value="${esc(existing?.timezone||"UTC")}"></div>
+    <div class="field-hint">Quiet hours are judged in this zone, and a schedule time you enter
+      is read as local wall-clock here before being resolved to an absolute instant
+      (DST gaps shift forward; ambiguous "fall-back" times take the later instant).
+      Use an IANA name such as <code>America/New_York</code> or <code>Europe/London</code>.</div>
     <label style="display:flex;gap:8px;align-items:center;margin-top:14px">
       <input type="checkbox" id="k_approval" style="width:auto" ${(!existing || existing.approval_required) ? "checked" : ""} disabled>
       Require approval before dispatch (always on in this build)
@@ -707,6 +712,7 @@ async function campaignForm(existing = null) {
       daily_limit: Number($("#k_limit").value || 50),
       quiet_start: $("#k_qs").value.trim() || undefined,
       quiet_end: $("#k_qe").value.trim() || undefined,
+      timezone: $("#k_tz").value.trim() || undefined,
     };
     if (!body.name) return toast("Name is required", "bad");
     try {
@@ -825,7 +831,7 @@ function reviewCard(m, section, evidenceHeldFlag, changed) {
     ? `<button class="btn sm primary" data-act="approve">${legacy ? "Re-approve" : "Approve"}</button>
        <button class="btn sm" data-act="edit">Edit</button>
        <button class="btn sm danger" data-act="reject">Skip</button>`
-    : `<button class="btn sm" data-act="schedule" title="Schedules 30 minutes ahead (local wall-clock). Simulation-only — no email is sent.">Schedule (local)</button>
+    : `<button class="btn sm" data-act="schedule" title="Schedules an absolute instant 30 minutes from now. Shown below in your browser's local time. Simulation-only — no email is sent.">Schedule +30m</button>
        <button class="btn sm" data-act="edit">Edit</button>`;
   return `
   <div class="review-card" data-mid="${m.id}" data-rev="${m.revision}" data-recipient="${esc(m.email||"")}" data-notes="${esc(notes)}">
@@ -837,7 +843,7 @@ function reviewCard(m, section, evidenceHeldFlag, changed) {
           ${evidenceHeldFlag ? '<span class="chip warn" title="Held: approval evidence is missing, blank or whitespace (legacy row) — re-approve to make it eligible.">evidence held</span>' : ""}
           ${changed ? '<span class="chip warn" title="The contact\'s email changed after approval — dispatch is held until re-approval for the current address.">recipient changed</span>' : ""}
           ${m.status === "scheduled" && m.scheduled_at && !changed
-            ? `<span class="chip purple" title="Future schedule — a normal hold; local wall-clock time, simulation-only">${esc(fmtWhen(m.scheduled_at))} (local)</span>` : ""}
+            ? `<span class="chip purple" title="Future schedule — a normal hold. Stored as an absolute instant and shown here in your browser's local time; simulation-only.">${esc(fmtWhen(m.scheduled_at))}</span>` : ""}
         </div>
       </div>
       ${MSG_CHIP[m.status] || ""}

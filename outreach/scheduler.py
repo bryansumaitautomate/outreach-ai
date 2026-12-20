@@ -7,7 +7,8 @@ synthetic data. Every function here is pure and unit-tested.
 Safeguards implemented:
   * Approval-by-default: only messages in status 'approved' are eligible.
   * Suppression: a match on the contact's email OR its domain blocks the send.
-  * Quiet hours: no sends inside the campaign's quiet window (wall clock).
+  * Quiet hours: no sends inside the campaign's quiet window (wall clock
+    in the campaign's stored zone; see timezones.py).
   * Daily limit: at most `daily_limit` sends per campaign per calendar day.
   * Bounce safeguard: a bounced address is added to suppression and its
     pending messages are stopped (handled in models.record_bounce).
@@ -23,12 +24,22 @@ def _parse_hhmm(value: str) -> time:
     return time(int(hh), int(mm or 0))
 
 
-def is_within_quiet_hours(dt: datetime, quiet_start: str, quiet_end: str) -> bool:
+def is_within_quiet_hours(dt: datetime, quiet_start: str, quiet_end: str,
+                          tz: str | None = None) -> bool:
     """Return True if `dt`'s wall-clock time is inside the quiet window.
 
     The window wraps midnight when start > end (e.g. 20:00..08:00 means
     "quiet all evening and overnight until 8am").
+
+    Quiet hours are wall-clock in the campaign's zone. When `tz` is given
+    and `dt` is aware, `dt` is first converted to that zone so the window
+    is judged in local terms (DST-correct, because the conversion handles
+    the offset in force at that instant). With `tz` omitted the check uses
+    `dt` as-is — the original, zone-free behavior.
     """
+    if tz and dt.tzinfo is not None:
+        from . import timezones
+        dt = timezones.to_zone(dt, tz)
     start = _parse_hhmm(quiet_start)
     end = _parse_hhmm(quiet_end)
     now = dt.time()
@@ -111,7 +122,8 @@ def _has_evidence(value) -> bool:
 
 
 def evaluate(messages, *, now, quiet_start, quiet_end, daily_limit,
-             already_sent_today, suppressed_emails, suppressed_domains):
+             already_sent_today, suppressed_emails, suppressed_domains,
+             tz=None):
     """Decide which approved messages may be 'sent' right now.
 
     `messages` is an iterable of dicts with keys: id, status, email,
@@ -130,16 +142,24 @@ def evaluate(messages, *, now, quiet_start, quiet_end, daily_limit,
     * anything else, or any evidence-less row (legacy, null, blank or
       whitespace evidence included) -> held ('not_approved').
 
+    `tz` (an IANA zone name) is the campaign's scheduling zone. It is used
+    only to judge quiet hours in local terms when `now` is aware; dispatch
+    eligibility by schedule time compares absolute instants. Schedules are
+    resolved to aware UTC at write time (models.schedule_message via
+    timezones.py), so two aware instants are compared here — DST-safe.
+    Legacy naive `scheduled_at` values predate the stored zone; they are
+    held fail-closed (schedule_invalid), never guessed a zone.
+
     NOTE: this module simulates dispatch locally. It is NOT a real send
-    scheduler: wall-clock times carry no explicit zone or DST policy. See
-    docs/ROADMAP.md for the policy required before real dispatch.
+    scheduler. See docs/ROADMAP.md for the remaining work before real
+    dispatch.
 
     Returns a list of SendDecision in input order. Honors remaining daily
     capacity (daily_limit - already_sent_today).
     """
     decisions: list[SendDecision] = []
     remaining = max(0, daily_limit - already_sent_today)
-    quiet = is_within_quiet_hours(now, quiet_start, quiet_end)
+    quiet = is_within_quiet_hours(now, quiet_start, quiet_end, tz)
 
     for m in messages:
         mid = m["id"]

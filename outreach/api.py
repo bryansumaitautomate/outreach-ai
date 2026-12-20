@@ -10,9 +10,9 @@ loopback-only) but a correctness/UX guard.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-from . import config, csv_io, db as dbmod, models
+from . import config, csv_io, db as dbmod, models, timezones
 
 
 class ApiError(Exception):
@@ -245,6 +245,9 @@ def campaign_create(conn, params, body):
     from_email = opt_str(body, "from_email")
     if from_email and "@" not in from_email:
         raise ApiError(400, "'from_email' must contain '@'")
+    tz = opt_str(body, "timezone") or config.DEFAULTS["timezone"]
+    if not timezones.is_valid_zone(tz):
+        raise ApiError(400, f"'timezone' is not a known IANA zone: {tz}")
     cid = models.create_campaign(conn, {
         "name": name,
         "from_name": opt_str(body, "from_name"),
@@ -252,6 +255,7 @@ def campaign_create(conn, params, body):
         "daily_limit": opt_int(body, "daily_limit", lo=1, hi=2000) or config.DEFAULTS["daily_limit"],
         "quiet_start": opt_str(body, "quiet_start") or config.DEFAULTS["quiet_start"],
         "quiet_end": opt_str(body, "quiet_end") or config.DEFAULTS["quiet_end"],
+        "timezone": tz,
     })
     if isinstance(body.get("steps"), list):
         _validate_steps(body["steps"])
@@ -286,6 +290,11 @@ def campaign_update(conn, params, body, campaign_id: int):
     for k in ["from_name", "from_email", "quiet_start", "quiet_end"]:
         if k in body:
             data[k] = opt_str(body, k)
+    if "timezone" in body:
+        tz = opt_str(body, "timezone") or config.DEFAULTS["timezone"]
+        if not timezones.is_valid_zone(tz):
+            raise ApiError(400, f"'timezone' is not a known IANA zone: {tz}")
+        data["timezone"] = tz
     if "daily_limit" in body:
         data["daily_limit"] = opt_int(body, "daily_limit", lo=1, hi=2000)
     if "approval_required" in body:
@@ -404,7 +413,15 @@ def _message_action(conn, message_id: int, action: str, body: dict):
             # stale-revision scheduling; an unapproved draft stays visible
             # and actionable in the review queue.
             rev = _expected_revision(body)
-            when = (datetime.now() + timedelta(minutes=30)).isoformat(timespec="seconds")
+            # An explicit 'scheduled_at' is read as local wall-clock in the
+            # campaign's zone (resolved to an absolute instant by the data
+            # layer, with the DST gap/fold policy). With none supplied the
+            # default is an absolute 30 minutes from now (UTC), independent
+            # of any zone.
+            when = opt_str(body, "scheduled_at")
+            if not when:
+                when = (datetime.now(timezone.utc)
+                        + timedelta(minutes=30)).isoformat(timespec="seconds")
             models.schedule_message(conn, message_id, when, rev)
         else:
             raise ApiError(404, "unknown action")

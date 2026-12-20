@@ -6,17 +6,26 @@ stubbed in the product — everything unbuilt is labeled as unbuilt.
 
 ## Immediate
 
-- [ ] **Finish the GitHub push** — commit `b61af6b` (+ this file) is ready
-      on `main`; blocked on one interactive login (`gh auth login` or a
-      direct `git push` in your terminal).
+- [x] **Finish the GitHub push** — done; commit `b61af6b` and the backlog
+      are pushed to `main` on the GitHub remote.
 - [ ] **Choose a license** — no LICENSE file yet; all rights reserved by
       default (see PROVENANCE.md). Decide before any distribution.
+      (Owner decision — not something the build can pick on its own.)
 
 ## Pending (roadmap order)
 
-1. [ ] **Timezone + DST policy for scheduling** — replace naive local
-       wall-clock scheduling with an explicit stored zone and defined
-       gap/fold handling. Prerequisite for real dispatch.
+1. [x] **Timezone + DST policy for scheduling** — DONE. Campaigns now
+       carry an explicit IANA `timezone` (default `UTC`). A schedule time
+       is resolved against that zone to an absolute UTC instant with a
+       defined DST policy (gaps shift forward past the transition;
+       ambiguous fall-back times take the later instant — `timezones.py`),
+       and quiet hours are judged in the campaign zone. Dispatch compares
+       absolute instants (DST-safe); legacy naive `scheduled_at` values
+       are held fail-closed (never guessed a zone). Migration `m5` adds
+       the column (additive, default `UTC`, no data rewrite).
+       Still a labeled simulation — this unblocks real dispatch (#3) but
+       does not itself send mail. Verified by `TimezonePolicyTest` +
+       `TimezoneSchedulingTest` and the m5 migration test.
 2. [ ] **Deliverability checks (opt-in, networked)** — DNS/MX lookups
        behind an explicit consent gate, cached locally. Includes
        verifying the SPF/DKIM/DMARC records the sending-domain page
@@ -49,6 +58,19 @@ stubbed in the product — everything unbuilt is labeled as unbuilt.
       API, but there's no form in the interface.
 - [ ] **List pagination** — companies/contacts/messages cap at 500/1000
       rows with no pager; fine for now, not for real prospect volumes.
+- [ ] **Harden the test harness against a slow-import teardown race**
+      (found 2026-12-20 on Python 3.14). `test_import_limits_enforced`
+      posts a 6,000-row CSV; on a slow-fsync host the per-row-commit
+      import (~17s here) exceeds the test HTTP client's 10s timeout, the
+      request errors, and `tearDown` then closes the sqlite connection
+      the still-running handler thread shares (a class attribute) —
+      crashing the process in the sqlite C extension and taking the rest
+      of the suite with it. The import logic itself is correct (verified
+      in isolation: 5,000 created + row-limit warning). Fix options:
+      batch the import in one transaction (also a real perf win), raise
+      the client timeout, or give each handler its own connection so
+      teardown can't free one mid-use. Not required for the timezone
+      work above and left for a dedicated pass.
 
 ## Nice to have
 

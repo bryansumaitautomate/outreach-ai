@@ -28,8 +28,9 @@ PORT = int(os.environ.get("OUTREACH_PORT", "8765"))
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {
     "daily_limit": 50,
-    "quiet_start": "20:00",  # local wall-clock; no sends at/after this hour
-    "quiet_end": "08:00",    # ...and before this hour
+    "quiet_start": "20:00",  # wall-clock in the campaign's zone; no sends at/after
+    "quiet_end": "08:00",    # ...and before this hour (same zone)
+    "timezone": "UTC",       # IANA zone for quiet hours + schedule resolution
     "approval_required": True,  # approval-by-default
 }
 
