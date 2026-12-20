@@ -44,7 +44,11 @@ try:
 except Exception as exc:  # pragma: no cover - demo seeding is best-effort
     print(f"[vercel] demo seed skipped: {exc!r}")
 
-# Vercel invokes the class named `handler`. Bind the shared connection and
-# the bundled web root onto a subclass, exactly as serve() does locally.
-handler = type("VercelHandler", (Handler,),
-               {"conn": _conn, "web_root": config.WEB_DIR})
+# Vercel invokes the class literally named `handler` (its entrypoint
+# detection looks for a top-level `app`/`application`/`handler`, so this must
+# be a plain class statement, not a dynamically built type). It subclasses
+# the shared request handler and binds the connection + bundled web root as
+# class attributes, exactly as serve() does locally.
+class handler(Handler):  # noqa: N801 - name required by Vercel's runtime
+    conn = _conn
+    web_root = config.WEB_DIR
