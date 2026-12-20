@@ -1149,6 +1149,50 @@ class AuthTest(unittest.TestCase):
             auth.login(self.conn, "ghost@example.com", "whatever-pass-xx")
         self.assertEqual(str(cm.exception), "invalid email or password")
 
+    def test_member_list_delete_guards_and_cascade(self):
+        from outreach import auth
+        a = auth.register(self.conn, "a@example.com", "long-enough-pass-1", "Aye")
+        b = auth.register(self.conn, "b@example.com", "long-enough-pass-2")
+        members = auth.list_users(self.conn)
+        self.assertEqual({m["email"] for m in members},
+                         {"a@example.com", "b@example.com"})
+        self.assertFalse(any(m["locked"] for m in members))
+        self.assertNotIn("password_hash", members[0])  # never leaked
+
+        with self.assertRaises(auth.AuthError):           # self-delete refused
+            auth.delete_user(self.conn, a, acting_user_id=a)
+        with self.assertRaises(auth.AuthError):           # unknown id refused
+            auth.delete_user(self.conn, 9999, acting_user_id=a)
+
+        # Deleting b cascades b's sessions away.
+        tok_b = auth.create_session(self.conn, b)
+        self.assertIsNotNone(auth.validate_session(self.conn, tok_b))
+        auth.delete_user(self.conn, b, acting_user_id=a)
+        self.assertEqual(auth.count_users(self.conn), 1)
+        self.assertIsNone(auth.validate_session(self.conn, tok_b))
+
+        with self.assertRaises(auth.AuthError):           # last member refused
+            auth.delete_user(self.conn, a, acting_user_id=None)
+
+    def test_unlock_clears_lockout(self):
+        from outreach import auth
+        uid = auth.register(self.conn, "lk@example.com", "long-enough-pass-1")
+        for _ in range(5):                                # trip the lock
+            try:
+                auth.login(self.conn, "lk@example.com", "wrong-password-xx")
+            except auth.AuthError:
+                pass
+        self.assertTrue(any(m["locked"] for m in auth.list_users(self.conn)))
+        auth.unlock_user(self.conn, uid)
+        row = self.conn.execute(
+            "SELECT locked_until, failed_attempts FROM users WHERE id=?",
+            (uid,)).fetchone()
+        self.assertIsNone(row["locked_until"])
+        self.assertEqual(row["failed_attempts"], 0)
+        self.assertFalse(any(m["locked"] for m in auth.list_users(self.conn)))
+        with self.assertRaises(auth.AuthError):
+            auth.unlock_user(self.conn, 9999)
+
 
 class MigrationsTest(unittest.TestCase):
     """A database created by a pre-migration build must upgrade in place

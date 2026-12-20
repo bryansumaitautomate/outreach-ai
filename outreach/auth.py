@@ -79,6 +79,51 @@ def has_users(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0
 
 
+def count_users(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+
+def list_users(conn: sqlite3.Connection) -> list[dict]:
+    """Members for the management UI. Never returns password hashes; adds a
+    computed `locked` flag (a lock in the future, per the login throttle)."""
+    now = _now().replace(microsecond=0).isoformat()
+    rows = conn.execute(
+        "SELECT id, email, display_name, created_at, failed_attempts, "
+        "locked_until FROM users ORDER BY created_at, id").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["locked"] = bool(d["locked_until"]) and d["locked_until"] > now
+        out.append(d)
+    return out
+
+
+def delete_user(conn: sqlite3.Connection, user_id: int,
+                acting_user_id: int | None = None) -> None:
+    """Remove a member. Guards against two self-lockout mistakes: you cannot
+    delete your own account, and the last remaining member cannot be
+    removed. The member's sessions cascade away (FK ON DELETE CASCADE)."""
+    user_id = int(user_id)
+    if acting_user_id is not None and user_id == int(acting_user_id):
+        raise AuthError("you cannot remove your own account")
+    if conn.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone() is None:
+        raise AuthError("member not found")
+    if count_users(conn) <= 1:
+        raise AuthError("cannot remove the last remaining member")
+    conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+    dbmod.safe_commit(conn)
+
+
+def unlock_user(conn: sqlite3.Connection, user_id: int) -> None:
+    """Clear a login lockout: reset the failure counter and lock window."""
+    cur = conn.execute(
+        "UPDATE users SET failed_attempts=0, locked_until=NULL WHERE id=?",
+        (int(user_id),))
+    if cur.rowcount == 0:
+        raise AuthError("member not found")
+    dbmod.safe_commit(conn)
+
+
 def register(conn: sqlite3.Connection, email: str, password: str,
              display_name: str = "") -> int:
     """Create a member. Open ONLY for the very first account; afterwards a

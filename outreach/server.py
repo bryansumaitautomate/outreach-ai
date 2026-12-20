@@ -371,6 +371,48 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(status, payload)
             return
+        # Member management (session already validated by the gate above).
+        if path == "/api/members" and self.command == "GET":
+            from . import auth
+            self._json(200, {"members": auth.list_users(self.conn)})
+            return
+        if path == "/api/members" and self.command == "POST":
+            # Add a member WITHOUT changing the caller's session (unlike
+            # /api/auth/register, which signs the browser in as the new
+            # user — correct for self-signup, wrong for an admin add).
+            from . import auth
+            try:
+                uid = auth.register(self.conn, body.get("email") or "",
+                                    body.get("password") or "",
+                                    body.get("display_name") or "")
+            except auth.AuthError as e:
+                self._json(400, {"error": str(e)})
+                return
+            self._json(200, {"id": uid})
+            return
+        m = re.match(r"^/api/members/(?P<id>\d+)$", path)
+        if m and self.command == "DELETE":
+            from . import auth
+            me = auth.validate_session(self.conn, self._session_token())
+            try:
+                auth.delete_user(self.conn, int(m["id"]),
+                                 acting_user_id=me["id"] if me else None)
+            except auth.AuthError as e:
+                self._json(400, {"error": str(e)})
+                return
+            self._json(200, {"ok": True})
+            return
+        m = re.match(r"^/api/members/(?P<id>\d+)/unlock$", path)
+        if m and self.command == "POST":
+            from . import auth
+            try:
+                auth.unlock_user(self.conn, int(m["id"]))
+            except auth.AuthError as e:
+                self._json(404, {"error": str(e)})
+                return
+            self._json(200, {"ok": True})
+            return
+
         m = re.match(r"^/api/reseed$", path)
         if m and self.command == "POST":
             # Non-destructive by design: seeds ONLY when every user-data

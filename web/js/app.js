@@ -98,6 +98,9 @@ const NAV_ALIAS = {company: "companies", contact: "contacts", campaign: "campaig
 function navigate() {
   const hash = location.hash || "#/dashboard";
   const [_, name, arg] = hash.split("/");
+  // Login is a standalone screen: hide the app chrome (sidebar + top-bar
+  // actions) whenever we're on it or not yet signed in.
+  document.body.classList.toggle("auth-only", name === "login" || !ME);
   // Membership gate: everything except the login view needs a signed-in
   // member. The data endpoints enforce this too (401 -> api() bounces here).
   if (!ME && name !== "login") {
@@ -1181,6 +1184,98 @@ views.login = async (el) => {
   };
   document.getElementById("lg_form").addEventListener("submit", submit);
 };
+
+/* ---------------- members (management) ---------------- */
+
+views.members = async (el) => {
+  const data = await api("/api/members");
+  const members = data.members || [];
+  const total = members.length;
+  const rows = members.map((u) => {
+    const isSelf = ME && ME.email === u.email;
+    const status = u.locked
+      ? '<span class="chip warn">locked</span>'
+      : '<span class="chip ok">active</span>';
+    const actions = [
+      u.locked ? `<button class="btn sm" data-unlock="${u.id}">Unlock</button>` : "",
+      (isSelf || total <= 1) ? ""
+        : `<button class="btn sm danger" data-remove="${u.id}" data-email="${esc(u.email)}">Remove</button>`,
+    ].filter(Boolean).join(" ") || '<span class="cell-sub">—</span>';
+    return `<tr>
+      <td><span class="cell-main">${esc(u.display_name || "—")}</span>${
+        isSelf ? ' <span class="chip dim">you</span>' : ""}
+        <div class="cell-sub">${esc(u.email)}</div></td>
+      <td>${status}</td>
+      <td>${esc(fmtWhen(u.created_at))}</td>
+      <td class="num">${actions}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="4" class="empty">No members yet.</td></tr>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>Members</h1>
+        <p class="page-sub">Accounts that can sign in to this workspace. Passwords are
+        scrypt-hashed; sessions are HttpOnly cookies. Every data endpoint requires a member.</p></div>
+      <button class="btn primary" id="mb_add">Add member</button>
+    </div>
+    <div class="card" style="padding:0">
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th>Member</th><th>Status</th><th>Added</th><th class="num">Actions</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+    </div>
+    <p class="field-hint" style="margin-top:10px">You can't remove your own account or the last
+    remaining member — that would lock everyone out. A <strong>locked</strong> member hit the login
+    throttle (5 failed attempts → 15-minute lock); <strong>Unlock</strong> clears it immediately.</p>`;
+
+  document.getElementById("mb_add").addEventListener("click", () => addMemberForm(el));
+  el.querySelectorAll("[data-unlock]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      try {
+        await api(`/api/members/${b.dataset.unlock}/unlock`, {body: {}});
+        toast("Member unlocked", "ok"); views.members(el);
+      } catch (e) { toast(e.message, "bad"); }
+    }));
+  el.querySelectorAll("[data-remove]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm(`Remove ${b.dataset.email}? Their sessions end immediately.`)) return;
+      try {
+        await api(`/api/members/${b.dataset.remove}`, {method: "DELETE"});
+        toast("Member removed", "ok"); views.members(el);
+      } catch (e) { toast(e.message, "bad"); }
+    }));
+};
+
+function addMemberForm(el) {
+  openModal("Add member", `
+    <label for="mb_email">Email</label>
+    <input type="email" id="mb_email" maxlength="254">
+    <label for="mb_name">Display name <span class="label-opt">optional</span></label>
+    <input type="text" id="mb_name" maxlength="120">
+    <label for="mb_pass">Password</label>
+    <input type="password" id="mb_pass" autocomplete="new-password">
+    <div class="field-hint">At least 10 characters.</div>
+    <label for="mb_confirm">Confirm password</label>
+    <input type="password" id="mb_confirm" autocomplete="new-password">
+    <div class="modal-actions">
+      <button class="btn" id="mb_cancel">Cancel</button>
+      <button class="btn primary" id="mb_save">Add member</button>
+    </div>`);
+  document.getElementById("mb_cancel").addEventListener("click", closeModal);
+  document.getElementById("mb_save").addEventListener("click", async () => {
+    const email = document.getElementById("mb_email").value.trim();
+    const password = document.getElementById("mb_pass").value;
+    const display_name = document.getElementById("mb_name").value.trim();
+    if (!email) return toast("Enter an email", "bad");
+    if (password.length < 10) return toast("Password must be at least 10 characters", "bad");
+    if (password !== document.getElementById("mb_confirm").value) {
+      return toast("Passwords do not match", "bad");
+    }
+    try {
+      await api("/api/members", {body: {email, password, display_name}});
+      closeModal(); toast("Member added", "ok"); views.members(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
 
 /* ---------------- sending domain ---------------- */
 

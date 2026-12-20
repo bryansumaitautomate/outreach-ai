@@ -51,8 +51,13 @@ stubbed in the product — everything unbuilt is labeled as unbuilt.
 3. [ ] **Real dispatch (opt-in, approval-gated, dry-run default)** — SMTP
        provider integration behind the existing evidence-bound approval
        gate and safeguards. Approval-before-dispatch stays invariant.
-4. [ ] **Member-management UI** — list/remove members, unlock locked
-       accounts (API surface already exists; UI does not).
+4. [x] **Member-management UI** — DONE. A Members page lists accounts with
+       status, adds members (via `POST /api/members`, which does NOT switch
+       the caller's session, unlike `/api/auth/register`), removes members
+       (guards: no self-delete, no deleting the last member; sessions
+       cascade), and unlocks login-throttled accounts. The login screen is
+       now a standalone view (app chrome hidden when signed out). Covered by
+       `AuthTest` (list/delete/unlock guards) and `MembersApiTest`.
 5. [ ] **Reply detection** — local IMAP polling to flip sent → replied;
        auto-suppression on unsubscribe headers.
 6. [ ] **Signal ingestion** — scheduled local fetch from user-configured

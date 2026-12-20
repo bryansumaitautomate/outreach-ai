@@ -701,6 +701,42 @@ class AuthAndDomainTest(ServerTestBase):
         self.assertEqual(status, 401)
 
 
+class MembersApiTest(ServerTestBase):
+    """Member-management endpoints: list, add (no session switch), delete
+    with self/last-member guards, and the membership gate."""
+
+    def test_list_add_delete_and_gate(self):
+        status, body, _, _ = self.get("/api/members")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["members"]), 1)
+        me = body["members"][0]
+        self.assertEqual(me["email"], "member@example.com")
+
+        # Adding a member must NOT re-cookie the caller as the new user.
+        status, _, headers, _ = self.post("/api/members", body={
+            "email": "second@example.com", "password": "another-pass-123",
+            "display_name": "Second"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("Set-Cookie", headers)
+        status, body, _, _ = self.get("/api/members")
+        self.assertEqual(len(body["members"]), 2)
+        second = [m for m in body["members"] if m["email"] == "second@example.com"][0]
+
+        # Self-delete refused; deleting another member works.
+        status, _, _, _ = self.request("DELETE", f"/api/members/{me['id']}")
+        self.assertEqual(status, 400)
+        status, _, _, _ = self.request("DELETE", f"/api/members/{second['id']}")
+        self.assertEqual(status, 200)
+        status, body, _, _ = self.get("/api/members")
+        self.assertEqual(len(body["members"]), 1)
+
+        # Gate: without a session cookie the endpoint is 401.
+        saved, self.cookie = self.cookie, None
+        status, _, _, _ = self.get("/api/members")
+        self.assertEqual(status, 401)
+        self.cookie = saved
+
+
 class PublicModeTest(ServerTestBase):
     """Hosted mode (OUTREACH_PUBLIC): the loopback-only Host restriction is
     relaxed and the CSRF guard becomes a strict same-origin check. Default

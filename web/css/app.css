@@ -126,6 +126,15 @@ body {
   max-width: 1200px;
 }
 
+/* Standalone auth screen: no sidebar, no top-bar actions — just the brand
+   and a centered card, so the login doesn't look embedded in the app. */
+body.auth-only .sidenav,
+body.auth-only .nav-toggle,
+body.auth-only .sim-chip,
+body.auth-only .user-chip,
+body.auth-only #logoutBtn { display: none; }
+body.auth-only .main { max-width: none; }
+
 /* ---- generic bits ---- */
 h1 { font-size: 20px; margin: 0 0 4px; }
 h2 { font-size: 15px; margin: 0; }
