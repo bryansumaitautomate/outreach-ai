@@ -12,6 +12,23 @@ stubbed in the product — everything unbuilt is labeled as unbuilt.
       default (see PROVENANCE.md). Decide before any distribution.
       (Owner decision — not something the build can pick on its own.)
 
+## Hosting / deployment (client ask — new)
+
+- [x] **Vercel-ready scaffold** — `vercel.json` + `api/index.py` (serverless
+      entry wrapping the existing request handler), `requirements.txt`
+      (zero deps), and a hosted mode (`OUTREACH_PUBLIC=1`) that relaxes the
+      loopback-only Host check to a strict same-origin CSRF guard and marks
+      the session cookie `Secure`. Local default behavior is unchanged. See
+      `docs/DEPLOY.md`. Covered by `PublicModeTest`.
+- [ ] **Durable storage for hosted deploys (blocker for real hosting)** —
+      Vercel's filesystem is ephemeral (`/tmp` only, per-instance), so the
+      SQLite store resets on cold starts: fine for a single-reviewer demo,
+      NOT durable. Port the data layer (SQLite → hosted Postgres, e.g.
+      Supabase) so accounts/data/sessions persist. Big: touches `db.py`,
+      `models.py`, `auth.py`, `migrations.py`. Needs the hosted DB
+      credentials to build + verify. (A persistent-process host —
+      Render/Railway/Fly — avoids this entirely; see DEPLOY.md.)
+
 ## Pending (roadmap order)
 
 1. [x] **Timezone + DST policy for scheduling** — DONE. Campaigns now
@@ -85,8 +102,7 @@ stubbed in the product — everything unbuilt is labeled as unbuilt.
 - [ ] Light theme toggle (dark-only today)
 - [ ] Accessibility pass: focus order, aria labels on charts/tables,
       reduced-motion
-- [ ] GitHub Actions CI running the 130-test suite on push (once the
-      repo is pushed)
+- [ ] GitHub Actions CI running the test suite on push (repo is pushed)
 - [ ] Trends on the dashboard (reply rate over time, not just totals)
 - [ ] Duplicate-company merge helper (same domain, variant names)
 - [ ] Keyboard shortcuts for the review queue (a=approve, s=skip, e=edit)

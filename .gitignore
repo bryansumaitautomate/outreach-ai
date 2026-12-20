@@ -26,5 +26,8 @@ __pycache__/
 .outreach-test-*/
 .outreach-retest-*/
 
+# Vercel local artifacts
+.vercel/
+
 # OS cruft
 .DS_Store

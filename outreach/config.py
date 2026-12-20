@@ -19,10 +19,20 @@ SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 # Default database file. Overridable via env for tests / alternate instances.
 DB_PATH = Path(os.environ.get("OUTREACH_DB", DATA_DIR / "outreach.db"))
 
-# Development server binds to loopback only. Not configurable to a public
-# interface by design — this is a local-first tool.
-HOST = "127.0.0.1"
+# Development server binds to loopback only by default — this is a
+# local-first tool. A hosted deployment (e.g. Vercel behind its HTTPS
+# proxy) sets OUTREACH_PUBLIC=1 to relax the loopback Host restriction and
+# switch the CSRF guard to a strict same-origin check (see server.py).
+HOST = os.environ.get("OUTREACH_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OUTREACH_PORT", "8765"))
+
+# Hosted mode. Off by default: the local tool stays loopback-only.
+PUBLIC = os.environ.get("OUTREACH_PUBLIC", "").strip() not in ("", "0", "false", "no")
+# Optional explicit Host allowlist for hosted mode (comma-separated, e.g.
+# "myapp.vercel.app"). Empty + PUBLIC means "trust the platform proxy's
+# Host". Ignored in local (loopback-only) mode.
+ALLOWED_HOSTS = {h.strip().lower() for h in
+                 os.environ.get("OUTREACH_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.

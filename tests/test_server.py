@@ -701,5 +701,50 @@ class AuthAndDomainTest(ServerTestBase):
         self.assertEqual(status, 401)
 
 
+class PublicModeTest(ServerTestBase):
+    """Hosted mode (OUTREACH_PUBLIC): the loopback-only Host restriction is
+    relaxed and the CSRF guard becomes a strict same-origin check. Default
+    (loopback) behavior is covered by the hardening tests above; here we flip
+    config.PUBLIC on the live handler and verify the hosted-mode branches."""
+    AUTO_AUTH = False
+
+    def setUp(self):
+        super().setUp()
+        self._prev_public = config.PUBLIC
+        config.PUBLIC = True
+
+    def tearDown(self):
+        config.PUBLIC = self._prev_public
+        super().tearDown()
+
+    def test_arbitrary_host_accepted(self):
+        # Loopback-only mode would 400 this; hosted mode trusts the proxy Host.
+        status, raw, _, _ = self.get("/", host="demo.vercel.app", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b"Outreach", raw)
+
+    def test_same_origin_post_allowed_and_cookie_is_secure(self):
+        status, body, headers, _ = self.post(
+            "/api/auth/register",
+            body={"email": "a@b.co", "password": "abcdefghij", "display_name": "A"},
+            host="demo.vercel.app", headers={"Origin": "https://demo.vercel.app"})
+        self.assertEqual(status, 200, body)
+        self.assertIn("Secure", headers.get("Set-Cookie", ""))
+
+    def test_cross_origin_post_refused(self):
+        status, body, _, _ = self.post(
+            "/api/auth/register", body={"email": "x@y.co", "password": "abcdefghij"},
+            host="demo.vercel.app", headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 403, body)
+
+    def test_no_origin_cli_post_allowed(self):
+        # A CLI/no-Origin request is still permitted (Host validation applies).
+        status, body, _, _ = self.request(
+            "POST", "/api/auth/register",
+            body={"email": "cli@y.co", "password": "abcdefghij"},
+            host="demo.vercel.app")
+        self.assertEqual(status, 200, body)
+
+
 if __name__ == "__main__":
     unittest.main()

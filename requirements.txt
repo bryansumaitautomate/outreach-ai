@@ -1,0 +1,4 @@
+# Outreach has no third-party Python dependencies — it runs on the standard
+# library only (http.server, sqlite3, hashlib, zoneinfo, ...). This file is
+# intentionally empty of packages; it exists so Vercel's Python runtime
+# recognizes api/index.py as a Python serverless function.

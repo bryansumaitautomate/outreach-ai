@@ -1,0 +1,50 @@
+"""Vercel serverless entry point.
+
+Vercel's Python runtime imports this module and serves requests through the
+``handler`` class (a ``BaseHTTPRequestHandler`` subclass). We reuse the
+exact same request handler the local server uses, so routing, the JSON API,
+static serving, the membership gate and the safeguards are identical — only
+the deployment wrapper differs.
+
+Two things are arranged before the app is imported:
+
+* ``OUTREACH_PUBLIC=1`` — hosted mode: the loopback-only Host restriction is
+  relaxed and the CSRF guard becomes a strict same-origin check, and the
+  session cookie gains ``Secure`` (Vercel terminates TLS). See server.py.
+* ``OUTREACH_DB=/tmp/outreach.db`` — Vercel's filesystem is read-only except
+  ``/tmp``, which is also EPHEMERAL (per-instance, cleared on cold start and
+  not shared between concurrent instances). That is fine for a single
+  reviewer clicking through a demo, but it is NOT durable storage: accounts
+  and data can reset between cold starts. For real persistence, point the
+  data layer at a hosted database — see DEPLOY.md. Nothing here pretends the
+  ephemeral store is durable.
+
+A connection is opened once per warm instance (and the synthetic demo data
+seeded if the database is empty), then reused across warm invocations so a
+reviewer's session survives within that instance.
+"""
+import os
+import sys
+
+# Make the repo root importable (this file lives in api/, the package in
+# outreach/ at the repo root).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ.setdefault("OUTREACH_PUBLIC", "1")
+os.environ.setdefault("OUTREACH_DB", "/tmp/outreach.db")
+
+from outreach import config, db  # noqa: E402
+from outreach import seed as seedmod  # noqa: E402
+from outreach.server import Handler  # noqa: E402
+
+# One connection per warm instance; schema + migrations run on connect.
+_conn = db.connect()
+try:
+    seedmod.seed_if_empty(_conn)
+except Exception as exc:  # pragma: no cover - demo seeding is best-effort
+    print(f"[vercel] demo seed skipped: {exc!r}")
+
+# Vercel invokes the class named `handler`. Bind the shared connection and
+# the bundled web root onto a subclass, exactly as serve() does locally.
+handler = type("VercelHandler", (Handler,),
+               {"conn": _conn, "web_root": config.WEB_DIR})

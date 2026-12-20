@@ -25,6 +25,11 @@ python3 run.py            # serves http://127.0.0.1:8765 (loopback only)
 - **Membership login:** all data endpoints require a signed-in member. On
   a fresh database the UI offers to create the first account; further
   members are added via the API while signed in (`POST /api/auth/register`).
+- **Hosting:** loopback-only is the default. A hosted mode
+  (`OUTREACH_PUBLIC=1`) relaxes the Host check and switches the CSRF guard
+  to strict same-origin; the repo is Vercel-ready (`vercel.json`,
+  `api/index.py`). Note that Vercel storage is ephemeral — durable hosting
+  needs a hosted database. See [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Test
 
@@ -32,7 +37,7 @@ python3 run.py            # serves http://127.0.0.1:8765 (loopback only)
 python3 -m unittest discover -s tests
 ```
 
-145 tests, all local and synthetic: personalization tokens, email syntax
+149 tests, all local and synthetic: personalization tokens, email syntax
 checks, quiet-hours/daily-limit/suppression safeguards, timezone + DST
 schedule resolution (spring-forward gap and fall-back fold policy, plus
 in-zone quiet hours), CSV import limits

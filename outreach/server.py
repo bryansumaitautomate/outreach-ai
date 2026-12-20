@@ -119,27 +119,46 @@ class Handler(BaseHTTPRequestHandler):
         return {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
     def _host_allowed(self) -> bool:
-        """Every request must carry a loopback Host at the bound port.
-        Rejects untrusted/arbitrary Host values (DNS-rebinding style) and
-        Host-less HTTP/1.1 requests."""
+        """Every request must carry an acceptable Host header; Host-less
+        HTTP/1.1 requests are rejected.
+
+        Local (default): only loopback names at the bound port, which blocks
+        DNS-rebinding-style Host values. Hosted (OUTREACH_PUBLIC=1): the app
+        sits behind the platform's HTTPS proxy, which sets the real domain
+        as Host. If OUTREACH_ALLOWED_HOSTS is set it is enforced exactly;
+        otherwise any non-empty Host is accepted (trusting the proxy)."""
         host = self.headers.get("Host")
         if not host:
             return False
-        return host.strip().lower() in self._loopback_hosts()
+        host = host.strip().lower()
+        if config.PUBLIC:
+            return host in config.ALLOWED_HOSTS if config.ALLOWED_HOSTS else True
+        return host in self._loopback_hosts()
 
     def _origin_allowed(self) -> bool:
-        """State-changing requests must present no Origin (curl/CLI) or an
-        Origin matching exactly this loopback server. The request's own Host
-        header is never used to widen the allowlist."""
+        """State-changing requests must present no Origin (curl/CLI) or a
+        same-origin one; a cross-site browser post is refused (CSRF guard).
+
+        Local (default): the Origin must match this loopback server exactly.
+        Hosted (OUTREACH_PUBLIC=1): the Origin's host must equal the request
+        Host — same-origin on whatever domain the deploy runs under, without
+        hardcoding it. The request Host is validated separately above."""
         if self.command in ("GET", "HEAD", "OPTIONS"):
             return True
         origin = self.headers.get("Origin")
         if origin is None:
             return True  # Host validation still applies separately
+        origin = origin.strip().lower()
+        if config.PUBLIC:
+            host = (self.headers.get("Host") or "").strip().lower()
+            try:
+                return bool(host) and urllib.parse.urlparse(origin).netloc == host
+            except ValueError:
+                return False
         port = self.server.server_address[1]
         allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}",
                    f"http://[::1]:{port}"}
-        return origin.strip().lower() in allowed
+        return origin in allowed
 
     def _parse_content_length(self) -> int:
         """Parse Content-Length safely. Returns 0 when absent, -1 when the
@@ -208,13 +227,20 @@ class Handler(BaseHTTPRequestHandler):
                    {"Set-Cookie": set_cookie} if set_cookie else None)
 
     @staticmethod
-    def _session_cookie_value(token: str) -> str:
-        return (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; "
-                f"Max-Age={_SESSION_MAX_AGE}")
+    def _cookie_flags() -> str:
+        # HTTPS-only cookie in hosted mode (the platform terminates TLS);
+        # omitted locally so the loopback http:// server still sets it.
+        return "; Secure" if config.PUBLIC else ""
 
-    @staticmethod
-    def _clear_cookie_value() -> str:
-        return f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    @classmethod
+    def _session_cookie_value(cls, token: str) -> str:
+        return (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
+                f"{cls._cookie_flags()}; Max-Age={_SESSION_MAX_AGE}")
+
+    @classmethod
+    def _clear_cookie_value(cls) -> str:
+        return (f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict"
+                f"{cls._cookie_flags()}; Max-Age=0")
 
     # ---- auth endpoints (need cookie access, handled here) -----------------
 
