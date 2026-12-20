@@ -1128,34 +1128,46 @@ views.login = async (el) => {
   let hasUsers = true;
   try { hasUsers = (await api("/api/auth/status")).has_users; } catch { /* ignore */ }
   const form = hasUsers ? `
-    <label>Email</label><input type="email" id="lg_email" maxlength="254" autocomplete="username">
-    <label>Password</label><input type="password" id="lg_pass" autocomplete="current-password">
-    <div class="modal-actions">
-      <button class="btn primary" id="lg_go">Sign in</button>
-    </div>`
+    <label for="lg_email">Email</label>
+    <input type="email" id="lg_email" maxlength="254" autocomplete="username">
+    <label for="lg_pass">Password</label>
+    <input type="password" id="lg_pass" autocomplete="current-password">`
     : `
-    <div class="notice ok" style="margin-top:0"><div><strong>First run:</strong> create the first
-    member account. Additional members can be added later via the API while signed in.</div></div>
-    <label>Your email</label><input type="email" id="lg_email" maxlength="254" autocomplete="username">
-    <label>Display name (optional)</label><input type="text" id="lg_name" maxlength="120">
-    <label>Password <span class="cell-sub">(min 10 characters)</span></label>
+    <label for="lg_email">Email</label>
+    <input type="email" id="lg_email" maxlength="254" autocomplete="username">
+    <label for="lg_name">Display name <span class="label-opt">optional</span></label>
+    <input type="text" id="lg_name" maxlength="120">
+    <label for="lg_pass">Password</label>
     <input type="password" id="lg_pass" autocomplete="new-password">
-    <div class="modal-actions">
-      <button class="btn primary" id="lg_go">${hasUsers ? "Sign in" : "Create account"}</button>
-    </div>`;
+    <div class="field-hint">At least 10 characters.</div>
+    <label for="lg_confirm">Confirm password</label>
+    <input type="password" id="lg_confirm" autocomplete="new-password">`;
   el.innerHTML = `
     <div class="login-wrap">
-      <div class="card" style="max-width:420px;margin:6vh auto">
-        <div class="card-head"><div class="grow"><h2>${hasUsers ? "Sign in" : "Welcome"}</h2>
-          <p class="card-sub">Outreach — local workspace membership.</p></div></div>
-        ${form}
-        <p class="field-hint" style="margin-top:12px">Passwords are scrypt-hashed; sessions are
-        HttpOnly cookies bound to this loopback server.</p>
+      <div class="card login-card">
+        <h2 class="login-title">${hasUsers ? "Sign in" : "Create your account"}</h2>
+        <p class="login-sub">${hasUsers
+          ? "Sign in to your Outreach workspace."
+          : "Set up the first member account for this workspace."}</p>
+        <form id="lg_form" novalidate>
+          ${form}
+          <button type="submit" class="btn primary login-submit" id="lg_go">${
+            hasUsers ? "Sign in" : "Create account"}</button>
+        </form>
       </div>
     </div>`;
-  document.getElementById("lg_go").addEventListener("click", async () => {
+  const submit = async (ev) => {
+    if (ev) ev.preventDefault();
     const email = document.getElementById("lg_email").value.trim();
     const password = document.getElementById("lg_pass").value;
+    if (!email) return toast("Enter your email", "bad");
+    if (!password) return toast("Enter a password", "bad");
+    if (!hasUsers) {
+      if (password.length < 10) return toast("Password must be at least 10 characters", "bad");
+      if (password !== document.getElementById("lg_confirm").value) {
+        return toast("Passwords do not match", "bad");
+      }
+    }
     try {
       const path = hasUsers ? "/api/auth/login" : "/api/auth/register";
       const body = hasUsers ? {email, password}
@@ -1166,7 +1178,8 @@ views.login = async (el) => {
       toast(`Signed in as ${ME.email}`, "ok");
       location.hash = "#/dashboard";
     } catch (e) { toast(e.message, "bad"); }
-  });
+  };
+  document.getElementById("lg_form").addEventListener("submit", submit);
 };
 
 /* ---------------- sending domain ---------------- */
