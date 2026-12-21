@@ -429,6 +429,152 @@ def campaign_generate(conn, params, body, campaign_id: int):
     return 200, result
 
 
+def _resolve_live_send_fn(conn):
+    """Return (send_fn, via) for a real SMTP send from the acting member's
+    verified mailbox, falling back to the env mailbox only when configured and
+    OUTREACH_SEND_LIVE is on; otherwise raise ApiError(400). Shared by the
+    single-campaign send and the batch approve-and-send."""
+    from . import mailer, mailboxes
+    owner = models.current_actor()
+    sender = mailboxes.default_sender(conn, owner) if owner else None
+    if sender is not None:
+        st = mailboxes.smtp_settings(conn, owner, sender["id"])
+
+        def send_fn(to_email, subject, body_text, from_email=None,
+                    from_name=None, message_id=None):
+            mailer.send(to_email, subject, body_text, from_email=from_email,
+                        from_name=from_name, message_id=message_id, settings=st)
+        return send_fn, sender["from_email"]
+    if not mailer.is_live():
+        raise ApiError(400, "Connect and verify your mailbox under "
+                            "\u201cMy Mailbox\u201d before sending live.")
+    return mailer.send, "the configured mailbox"
+
+
+def campaign_review(conn, params, body, campaign_id: int):
+    """The one review screen's data: auto-draft any missing step-1 drafts for
+    eligible contacts, then return every pending/approved draft with the EXACT
+    sender, recipient, subject, body and the content revision the reviewer must
+    approve against. Drafting is idempotent (skips contacts that already have a
+    draft for the step), so opening the screen never duplicates."""
+    campaign = models.get_campaign(conn, campaign_id)
+    if not campaign:
+        raise ApiError(404, "campaign not found")
+    step = opt_int(body, "step_number", lo=1, hi=10) or 1
+    try:
+        drafted = models.generate_messages(conn, campaign_id, step_number=step)
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    msgs = models.list_messages(conn, campaign_id=campaign_id, limit=100000)
+    reviewable = [m for m in msgs
+                  if m["status"] in ("pending_approval", "approved")
+                  and (m.get("step_number") == step)]
+    items = [{
+        "id": m["id"],
+        "revision": m["revision"],
+        "status": m["status"],
+        "recipient": (m.get("email") or "").strip().lower(),
+        "subject": m["subject"],
+        "body": m["body"],
+        "contact_name": f"{m.get('first_name','')} {m.get('last_name','')}".strip(),
+    } for m in reviewable]
+    return 200, {
+        "campaign_id": campaign_id,
+        "from_name": campaign.get("from_name") or "",
+        "from_email": campaign.get("from_email") or "",
+        "drafted": drafted.get("created", 0),
+        "items": items,
+    }
+
+
+def campaign_approve_send(conn, params, body, campaign_id: int):
+    """One-click batch: approve exactly the reviewed items (each bound to the
+    revision + recipient the reviewer saw) and then dispatch.
+
+    * Any item whose content revision or recipient changed since the review
+      screen loaded is HELD (not approved) and reported under held_review —
+      the rest of the batch still proceeds. This preserves the permanent
+      approval invariant.
+    * live=true actually sends over SMTP (member's verified mailbox or env);
+      live=false is a labeled simulation. In simulation, auto=true approves the
+      current drafts hands-free (no per-item revisions needed) for testing.
+    * Suppression, quiet-hours and daily-limit checks are enforced by the send
+      pass exactly as in the single-campaign send.
+    """
+    from . import mailer
+    campaign = models.get_campaign(conn, campaign_id)
+    if not campaign:
+        raise ApiError(404, "campaign not found")
+    live = bool(body.get("live"))
+    auto = bool(body.get("auto"))
+    items = body.get("items")
+
+    if auto:
+        if live:
+            raise ApiError(400, "auto-approval is simulation-only; a live send "
+                                "requires the reviewed batch")
+        # Build the batch from current pending drafts at their current revision
+        # and recipient — hands-free simulation.
+        msgs = models.list_messages(conn, campaign_id=campaign_id, limit=100000)
+        items = [{"id": m["id"], "expected_revision": m["revision"],
+                  "expected_recipient": (m.get("email") or "").strip().lower()}
+                 for m in msgs if m["status"] == "pending_approval"]
+    if not isinstance(items, list) or not items:
+        raise ApiError(400, "'items' must be a non-empty list of drafts to "
+                            "approve (or set auto=true in simulation)")
+    if len(items) > 5000:
+        raise ApiError(400, "too many items in one batch (max 5000)")
+
+    approved, held_review = [], []
+    for it in items:
+        if not isinstance(it, dict):
+            raise ApiError(400, "each item must be an object")
+        mid = opt_int(it, "id", lo=1, hi=10 ** 12)
+        rev = opt_int(it, "expected_revision", lo=1, hi=10 ** 9)
+        rcpt = opt_str(it, "expected_recipient")
+        if mid is None or rev is None or not rcpt:
+            raise ApiError(400, "each item needs id, expected_revision, "
+                                "expected_recipient")
+        try:
+            models.approve_message(conn, mid, rev, rcpt)
+            approved.append(mid)
+        except models.StaleReviewError as e:
+            held_review.append({"id": mid, "reason": "changed", "detail": str(e)})
+        except ValueError as e:
+            held_review.append({"id": mid, "reason": "ineligible", "detail": str(e)})
+
+    send_fn = None
+    via = None
+    if live:
+        send_fn, via = _resolve_live_send_fn(conn)   # raises 400 if can't
+    try:
+        result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
+    except KeyError:
+        raise ApiError(404, "campaign not found")
+    except mailer.MailerError as e:
+        raise ApiError(502, str(e))
+
+    result["approved"] = approved
+    result["held_review"] = held_review
+    if live:
+        result["note"] = (f"LIVE — {result['sent']} message(s) sent over SMTP "
+                          f"from {via}. {len(held_review)} held (changed since "
+                          f"review).")
+        models.log_event(conn, "send_live",
+                         f"batch campaign {campaign_id}: {result['sent']} live "
+                         f"send(s) via {via}", entity=f"campaign:{campaign_id}",
+                         meta={"simulated": False, "batch": True})
+    else:
+        result["note"] = (f"SIMULATION ONLY — {result['sent']} would-send; no "
+                          f"email left this machine. "
+                          f"{len(held_review)} held (changed since review).")
+        models.log_event(conn, "send_simulated",
+                         f"batch campaign {campaign_id}: {result['sent']} "
+                         f"simulated", entity=f"campaign:{campaign_id}",
+                         meta={"simulated": True, "batch": True})
+    return 200, result
+
+
 def campaign_simulate_send(conn, params, body, campaign_id: int):
     """Explicitly a simulation. Sends nothing; flips approved->sent locally."""
     try:
@@ -454,25 +600,8 @@ def campaign_send(conn, params, body, campaign_id: int):
     daily limit, quiet hours — is enforced by the same dispatch pass; only
     messages that pass all of them are sent.
     """
-    from . import mailer, mailboxes
-    owner = models.current_actor()
-    sender = mailboxes.default_sender(conn, owner) if owner else None
-
-    if sender is not None:
-        st = mailboxes.smtp_settings(conn, owner, sender["id"])
-
-        def send_fn(to_email, subject, body_text, from_email=None,
-                    from_name=None, message_id=None):
-            mailer.send(to_email, subject, body_text, from_email=from_email,
-                        from_name=from_name, message_id=message_id, settings=st)
-        via = sender["from_email"]
-    else:
-        if not mailer.is_live():
-            raise ApiError(400, "Connect and verify your mailbox under "
-                                "\u201cMy Mailbox\u201d before sending live.")
-        send_fn = mailer.send
-        via = "the configured mailbox"
-
+    from . import mailer
+    send_fn, via = _resolve_live_send_fn(conn)
     try:
         result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
     except KeyError:

@@ -783,9 +783,9 @@ views.campaigns = async (el) => {
       <td>${CAMPAIGN_CHIP[c.status]||esc(c.status)}</td>
       <td class="num">${c.message_count}</td>
       <td class="num">
-        <button class="btn sm" data-gen="${c.id}">Generate drafts</button>
+        <button class="btn sm primary" data-review="${c.id}" title="Auto-draft every eligible contact, review them on one screen, then approve & send (or simulate) in one click.">Review &amp; send</button>
+        <button class="btn sm" data-gen="${c.id}" title="Advanced: just create drafts without the review screen.">Generate drafts</button>
         <button class="btn sm" data-sim="${c.id}" title="Dry run — approved messages are marked sent locally. Nothing is emailed, even when live sending is on.">Simulate send</button>
-        <button class="btn sm danger" data-live="${c.id}" title="LIVE send — actually emails approved, eligible messages over SMTP. Disabled unless live sending is configured and enabled on the server.">Send (live)</button>
       </td>
     </tr>`).join("") || '<tr><td colspan="4" class="empty">No campaigns yet. Create one to start drafting.</td></tr>';
 
@@ -808,6 +808,7 @@ views.campaigns = async (el) => {
     </div>`;
 
   $("#addCampaign").addEventListener("click", () => campaignForm(null));
+  $$("[data-review]", el).forEach((b) => b.addEventListener("click", () => reviewAndSend(Number(b.dataset.review))));
   $$("[data-gen]", el).forEach((b) => b.addEventListener("click", () => generateForm(Number(b.dataset.gen))));
   $$("[data-sim]", el).forEach((b) => b.addEventListener("click", async () => {
     try {
@@ -817,20 +818,74 @@ views.campaigns = async (el) => {
       navigate();
     } catch (e) { toast(e.message, "bad"); }
   }));
-  $$("[data-live]", el).forEach((b) => b.addEventListener("click", async () => {
-    if (!(await confirmDialog(
-          "This actually emails every approved, eligible message in this campaign "
-          + "over SMTP. Suppressed, unapproved, quiet-hours and over-limit messages "
-          + "are still held.\n\nContinue?",
-          {title: "Live send", confirmLabel: "Send for real", danger: true}))) return;
-    try {
-      const r = await api(`/api/campaigns/${b.dataset.live}/send`, {body: {}});
-      const held = Object.entries(r.held).map(([k, v]) => `${k}: ${v}`).join(", ") || "none";
-      toast(`LIVE — ${r.sent} sent. Held: ${held}`, "ok");
-      navigate();
-    } catch (e) { toast(e.message, "bad"); }
-  }));
 };
+
+// One-screen review: auto-drafts eligible contacts, shows exact sender /
+// recipient / subject / body per email, then one click approves & sends (or
+// simulates) the selected batch. Anything edited after this screen opened is
+// held server-side (revision+recipient binding); opt-outs, quiet hours and
+// daily limits still apply in the send pass.
+async function reviewAndSend(campaignId) {
+  let data;
+  try { data = await api(`/api/campaigns/${campaignId}/review`, { body: {} }); }
+  catch (e) { return toast(e.message, "bad"); }
+  const items = data.items || [];
+  if (!items.length) {
+    openModal("Review & send", `
+      <p style="line-height:1.5">No eligible drafts. Add contacts with email
+      addresses and give this campaign a step, then try again.</p>
+      <div class="modal-actions"><button class="btn" id="rv_close">Close</button></div>`);
+    return $("#rv_close").addEventListener("click", closeModal);
+  }
+  const sender = `${esc(data.from_name || "(no name)")} &lt;${esc(data.from_email || "(no from address)")}&gt;`;
+  const rows = items.map((it) => `
+    <label style="display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;cursor:pointer">
+      <input type="checkbox" class="rv-ck" data-id="${it.id}" data-rev="${it.revision}"
+             data-rcpt="${esc(it.recipient)}" checked style="width:auto;margin-top:3px">
+      <div style="min-width:0;flex:1">
+        <div class="cell-sub">To <strong>${esc(it.contact_name || "—")}</strong> &lt;${esc(it.recipient)}&gt;${
+          it.status === "approved" ? ' <span class="chip ok">approved</span>' : ""}</div>
+        <div style="font-weight:600;margin:3px 0">${esc(it.subject)}</div>
+        <div style="white-space:pre-wrap;font-size:13px;color:var(--text-dim)">${esc(it.body)}</div>
+      </div>
+    </label>`).join("");
+  openModal("Review & send", `
+    <div class="field-hint">From: ${sender}${data.drafted ? ` · ${data.drafted} new draft(s) auto-created` : ""}</div>
+    <div style="max-height:52vh;overflow:auto;margin:10px 0">${rows}</div>
+    <div class="field-hint">Approval binds to the exact text and recipient shown here.
+      Anything changed after this screen opened is held; opt-outs, quiet hours and
+      daily limits still apply.</div>
+    <div class="modal-actions">
+      <button class="btn" id="rv_cancel">Cancel</button>
+      <button class="btn" id="rv_sim">Approve &amp; simulate selected</button>
+      <button class="btn danger" id="rv_live">Approve &amp; send selected (live)</button>
+    </div>`);
+  $("#rv_cancel").addEventListener("click", closeModal);
+  const selected = () => [...document.querySelectorAll(".rv-ck")]
+    .filter((c) => c.checked)
+    .map((c) => ({ id: Number(c.dataset.id), expected_revision: Number(c.dataset.rev),
+                   expected_recipient: c.dataset.rcpt }));
+  const run = async (live, btn) => {
+    const sel = selected();
+    if (!sel.length) return toast("Select at least one email", "bad");
+    btn.disabled = true; const old = btn.textContent; btn.textContent = "Working…";
+    try {
+      const r = await api(`/api/campaigns/${campaignId}/approve-send`,
+                          { body: { live, items: sel } });
+      closeModal();
+      const held = (r.held_review || []).length;
+      const heldMsg = held ? `, ${held} held (changed since review)` : "";
+      toast(`${live ? "LIVE" : "SIMULATION"} — ${r.sent} ${live ? "sent" : "simulated"}${heldMsg}`,
+            held ? "warn" : "ok");
+      navigate();
+    } catch (e) {
+      toast(e.message, "bad");
+      btn.disabled = false; btn.textContent = old;
+    }
+  };
+  $("#rv_sim").addEventListener("click", (e) => run(false, e.currentTarget));
+  $("#rv_live").addEventListener("click", (e) => run(true, e.currentTarget));
+}
 
 async function generateForm(campaignId) {
   const [contacts, campaign] = await Promise.all([

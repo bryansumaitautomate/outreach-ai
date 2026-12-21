@@ -283,6 +283,78 @@ class UpsertContactEditTest(unittest.TestCase):
         self.assertEqual(self._count(), n)
 
 
+class BatchReviewApproveSendTest(unittest.TestCase):
+    """Automatic drafting + one-click batch approve/send, with the approval
+    gate intact: an item edited after the review screen opened is held while
+    the rest of the reviewed batch proceeds."""
+
+    def setUp(self):
+        from outreach import api
+        self.api = api
+        self.conn = make_conn()
+        models.set_actor("rep@example.com")
+        self.addCleanup(lambda: models.set_actor(None))
+        co = models.upsert_company(self.conn, {"name": "Co", "domain": "co.test"})
+        self.cids = [
+            models.upsert_contact(self.conn, {"company_id": co, "first_name": n,
+                                              "email": f"{n.lower()}@co.test"})
+            for n in ("Ann", "Ben", "Cal")]
+        self.camp = models.create_campaign(self.conn, {"name": "Camp"})
+        models.set_steps(self.conn, self.camp,
+                         [{"step_number": 1, "subject": "Hi {{first_name}}",
+                           "body": "Hello {{first_name}}", "wait_days": 0}])
+
+    def _review(self):
+        _, payload = self.api.campaign_review(self.conn, {}, {}, self.camp)
+        return payload
+
+    def test_review_autodrafts_and_is_idempotent(self):
+        r = self._review()
+        self.assertEqual(r["drafted"], 3)           # auto-drafted all 3
+        self.assertEqual(len(r["items"]), 3)
+        self.assertTrue(all(it["recipient"] for it in r["items"]))
+        self.assertEqual(self._review()["drafted"], 0)  # opening again: no dupes
+        self.assertEqual(len(self._review()["items"]), 3)
+
+    def test_edit_after_review_holds_that_one_rest_proceed(self):
+        items = self._review()["items"]
+        batch = [{"id": it["id"], "expected_revision": it["revision"],
+                  "expected_recipient": it["recipient"]} for it in items]
+        # Simulate the reviewer editing ONE draft after the screen opened.
+        edited = items[0]
+        models.update_message_content(self.conn, edited["id"],
+                                      "Changed", "Changed body",
+                                      edited["revision"])
+        # One-click approve & "send" the originally-reviewed batch (simulation).
+        _, res = self.api.campaign_approve_send(
+            self.conn, {}, {"live": False, "items": batch}, self.camp)
+        self.assertEqual(res["sent"], 2, "the two unchanged drafts send")
+        held_ids = [h["id"] for h in res["held_review"]]
+        self.assertEqual(held_ids, [edited["id"]])
+        self.assertEqual(res["held_review"][0]["reason"], "changed")
+
+    def test_auto_simulation_approves_all_handsfree(self):
+        self._review()   # draft them
+        _, res = self.api.campaign_approve_send(
+            self.conn, {}, {"live": False, "auto": True}, self.camp)
+        self.assertEqual(res["sent"], 3)
+        self.assertEqual(res["held_review"], [])
+
+    def test_auto_live_is_rejected(self):
+        self._review()
+        with self.assertRaises(self.api.ApiError):
+            self.api.campaign_approve_send(
+                self.conn, {}, {"live": True, "auto": True}, self.camp)
+
+    def test_live_without_mailbox_refuses(self):
+        items = self._review()["items"]
+        batch = [{"id": it["id"], "expected_revision": it["revision"],
+                  "expected_recipient": it["recipient"]} for it in items]
+        with self.assertRaises(self.api.ApiError):   # no verified mailbox
+            self.api.campaign_approve_send(
+                self.conn, {}, {"live": True, "items": batch}, self.camp)
+
+
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
     the insert-only save — all with mock pages, no network."""
