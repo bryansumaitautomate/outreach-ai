@@ -194,3 +194,39 @@ CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- Encrypted secret store: credential ciphertext written by outreach/secrets.py
+-- (Fernet, key from OUTREACH_CRED_KEY). Plaintext is never stored here.
+CREATE TABLE IF NOT EXISTS secrets (
+    ref         TEXT PRIMARY KEY,
+    ciphertext  TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Per-member sending identities. Credentials are NOT stored here — only
+-- metadata and a secret_ref into `secrets`. Owner-scoped by member email.
+CREATE TABLE IF NOT EXISTS mailboxes (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_email      TEXT NOT NULL,
+    provider         TEXT NOT NULL DEFAULT 'smtp',
+    label            TEXT,
+    from_email       TEXT NOT NULL,
+    from_name        TEXT,
+    smtp_host        TEXT NOT NULL,
+    smtp_port        INTEGER NOT NULL DEFAULT 587,
+    smtp_security    TEXT NOT NULL DEFAULT 'starttls',
+    smtp_user        TEXT NOT NULL,
+    imap_host        TEXT,
+    imap_port        INTEGER NOT NULL DEFAULT 993,
+    imap_security    TEXT NOT NULL DEFAULT 'ssl',
+    imap_user        TEXT,
+    imap_mailbox     TEXT NOT NULL DEFAULT 'INBOX',
+    secret_ref       TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'active',
+    smtp_verified_at TEXT,
+    imap_verified_at TEXT,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_owner ON mailboxes(owner_email);

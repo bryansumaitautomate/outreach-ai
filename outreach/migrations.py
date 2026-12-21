@@ -149,6 +149,46 @@ def _m7_inbound_events(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _m8_mailboxes_and_secrets(conn: sqlite3.Connection) -> None:
+    """Per-member sending identities (seam S6, Sellbird-style) plus an
+    encrypted secret store. Additive. Credentials NEVER live in `mailboxes`:
+    the row keeps only metadata and a `secret_ref` pointing at a `secrets`
+    row, whose ciphertext is written by outreach/secrets.py. Mailboxes are
+    owner-scoped by member email."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS secrets (
+            ref         TEXT PRIMARY KEY,
+            ciphertext  TEXT NOT NULL,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS mailboxes (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email      TEXT NOT NULL,
+            provider         TEXT NOT NULL DEFAULT 'smtp',
+            label            TEXT,
+            from_email       TEXT NOT NULL,
+            from_name        TEXT,
+            smtp_host        TEXT NOT NULL,
+            smtp_port        INTEGER NOT NULL DEFAULT 587,
+            smtp_security    TEXT NOT NULL DEFAULT 'starttls',
+            smtp_user        TEXT NOT NULL,
+            imap_host        TEXT,
+            imap_port        INTEGER NOT NULL DEFAULT 993,
+            imap_security    TEXT NOT NULL DEFAULT 'ssl',
+            imap_user        TEXT,
+            imap_mailbox     TEXT NOT NULL DEFAULT 'INBOX',
+            secret_ref       TEXT NOT NULL,
+            status           TEXT NOT NULL DEFAULT 'active',
+            smtp_verified_at TEXT,
+            imap_verified_at TEXT,
+            created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_mailboxes_owner ON mailboxes(owner_email);
+    """)
+
+
 # Ordered list: (version, name, callable). Append-only.
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
@@ -158,6 +198,7 @@ MIGRATIONS = [
     (5, "campaigns.timezone", _m5_campaigns_timezone),
     (6, "events.actor", _m6_events_actor),
     (7, "inbound_events", _m7_inbound_events),
+    (8, "mailboxes_and_secrets", _m8_mailboxes_and_secrets),
 ]
 
 

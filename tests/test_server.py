@@ -969,5 +969,83 @@ class AIDraftEndpointTest(ServerTestBase):
              drafter._anthropic_client) = saved
 
 
+class MailboxEndpointTest(ServerTestBase):
+    """My Mailbox endpoints. Transport is mocked (the server runs in-process,
+    so patching outreach.mailer/inbox affects it). Passwords never echoed."""
+
+    def _connect(self, **over):
+        body = {"from_email": "m@acme.test", "from_name": "M",
+                "smtp_host": "smtp.test", "smtp_user": "m@acme.test",
+                "smtp_password": "pw-123",
+                "imap_host": "imap.test", "imap_user": "m@acme.test",
+                "imap_password": "pw-123"}
+        body.update(over)
+        return self.post("/api/mailboxes", body)
+
+    def test_create_and_list_never_echo_secrets(self):
+        status, body, _, _ = self._connect()
+        self.assertEqual(status, 200, body)
+        mb = body["mailbox"]
+        self.assertNotIn("secret_ref", mb)
+        self.assertNotIn("pw-123", json.dumps(body))   # password never returned
+        status, body, _, _ = self.get("/api/mailboxes")
+        self.assertEqual(len(body["mailboxes"]), 1)
+        self.assertEqual(body["mailboxes"][0]["from_email"], "m@acme.test")
+
+    def test_verify_smtp_endpoint_sets_timestamp(self):
+        from outreach import mailer
+        _, body, _, _ = self._connect()
+        mid = body["mailbox"]["id"]
+        orig = mailer.verify_connection
+        mailer.verify_connection = lambda st=None: None
+        try:
+            status, body, _, _ = self.post(f"/api/mailboxes/{mid}/verify-smtp", {})
+        finally:
+            mailer.verify_connection = orig
+        self.assertEqual(status, 200, body)
+        self.assertIsNotNone(body["mailbox"]["smtp_verified_at"])
+
+    def test_send_test_needs_matching_confirm_from(self):
+        from outreach import mailer
+        _, body, _, _ = self._connect()
+        mid = body["mailbox"]["id"]
+        orig = mailer.verify_connection
+        mailer.verify_connection = lambda st=None: None
+        try:
+            self.post(f"/api/mailboxes/{mid}/verify-smtp", {})
+        finally:
+            mailer.verify_connection = orig
+        # Wrong confirmation of the sender -> refused.
+        status, _, _, _ = self.post(f"/api/mailboxes/{mid}/send-test",
+                                    {"to": "x@dest.test", "confirm_from": "wrong@x.test"})
+        self.assertEqual(status, 400)
+        # Correct confirmation + mocked transport -> sent from the mailbox From.
+        sent = {}
+        orig_s = mailer.send
+
+        def fake_send(to, subject, body, from_email=None, from_name=None,
+                      message_id=None, settings=None):
+            sent.update(to=to, from_email=from_email)
+
+        mailer.send = fake_send
+        try:
+            status, body, _, _ = self.post(f"/api/mailboxes/{mid}/send-test",
+                                           {"to": "x@dest.test",
+                                            "confirm_from": "m@acme.test"})
+        finally:
+            mailer.send = orig_s
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sent["from_email"], "m@acme.test")
+        self.assertEqual(sent["to"], "x@dest.test")
+
+    def test_delete_endpoint(self):
+        _, body, _, _ = self._connect()
+        mid = body["mailbox"]["id"]
+        status, _, _, _ = self.request("DELETE", f"/api/mailboxes/{mid}")
+        self.assertEqual(status, 200)
+        _, body, _, _ = self.get("/api/mailboxes")
+        self.assertEqual(len(body["mailboxes"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

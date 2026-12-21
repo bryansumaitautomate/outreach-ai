@@ -407,3 +407,14 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .rdy-cap { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .rdy-cap .chip { margin-left: auto; }
 .rdy-detail { margin-top: 4px; line-height: 1.4; }
+
+/* My Mailbox */
+.form-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 14px; }
+.form-grid > div { min-width: 0; }
+.form-sub { font-size: 13px; color: var(--text-dim); margin: 16px 0 2px; font-weight: 600; }
+.mbx-card { margin-bottom: 12px; }
+.mbx-test { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+label.chk { display: flex; align-items: flex-start; gap: 8px; color: var(--text);
+  font-size: 13px; margin: 10px 0; }
+label.chk input { width: auto; margin-top: 2px; }
+@media (max-width: 760px) { .form-grid { grid-template-columns: 1fr; } }

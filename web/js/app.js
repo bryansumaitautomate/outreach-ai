@@ -1124,6 +1124,161 @@ async function refreshReviewBadge() {
   } catch { /* ignore */ }
 }
 
+/* ---------------- my mailbox (per-member sending identity) ---------------- */
+
+function mailboxCard(mb) {
+  const smtpChip = mb.smtp_verified_at
+    ? `<span class="chip ok" title="Verified ${esc(fmtWhen(mb.smtp_verified_at))}">SMTP ✓</span>`
+    : '<span class="chip warn">SMTP unverified</span>';
+  const imapChip = !mb.imap_host
+    ? '<span class="chip dim">IMAP not set</span>'
+    : (mb.imap_verified_at
+        ? `<span class="chip ok" title="Verified ${esc(fmtWhen(mb.imap_verified_at))}">IMAP ✓</span>`
+        : '<span class="chip warn">IMAP unverified</span>');
+  const testDisabled = mb.smtp_verified_at ? "" : "disabled";
+  return `
+  <div class="card mbx-card" data-mbx="${mb.id}" data-from="${esc(mb.from_email)}">
+    <div class="rc-head">
+      <div class="grow">
+        <span class="cell-main">${esc(mb.from_email)}</span>
+        ${mb.label ? `<span class="cell-sub">· ${esc(mb.label)}</span>` : ""}
+        <div class="rc-sub">SMTP ${esc(mb.smtp_user)} @ ${esc(mb.smtp_host)}:${mb.smtp_port} (${esc(mb.smtp_security)})
+          ${mb.imap_host ? `· IMAP ${esc(mb.imap_user||"")} @ ${esc(mb.imap_host)}:${mb.imap_port}` : ""}</div>
+      </div>
+      ${smtpChip} ${imapChip}
+    </div>
+    <div class="rc-actions">
+      <button class="btn sm" data-act="verify-smtp">Verify SMTP</button>
+      <button class="btn sm" data-act="verify-imap" ${mb.imap_host ? "" : "disabled"}>Verify IMAP</button>
+      <button class="btn sm" data-act="toggle-test" ${testDisabled} title="${testDisabled ? "Verify SMTP first" : "Send one real test email you approve"}">Send test…</button>
+      <button class="btn sm danger" data-act="remove">Remove</button>
+    </div>
+    <div class="mbx-test" hidden>
+      <div class="notice warn"><div><strong>This sends one real email.</strong> Campaign sending stays off — this is a single message you explicitly approve.</div></div>
+      <label>Test recipient (an inbox you control)</label>
+      <input type="email" data-test-to placeholder="you@example.com">
+      <label class="chk"><input type="checkbox" data-test-confirm>
+        I approve sending one email <strong>from ${esc(mb.from_email)}</strong> to this address.</label>
+      <div class="rc-actions">
+        <button class="btn sm primary" data-act="send-test">Send test email</button>
+        <button class="btn sm" data-act="cancel-test">Cancel</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+views.mailbox = async (el) => {
+  const data = await api("/api/mailboxes");
+  const cards = data.mailboxes.map(mailboxCard).join("") ||
+    '<div class="empty"><div>No mailbox connected yet. Connect yours below to send from your own address.</div></div>';
+
+  el.innerHTML = `
+    <div class="page-head">
+      <div class="grow"><h1>My Mailbox</h1>
+        <p class="page-sub">Connect your own sending account. Your credentials are encrypted
+        and tied to your member account — no deployment settings change, and no one else can use your mailbox.</p></div>
+    </div>
+    <div class="notice">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/></svg>
+      <div>Enter an <strong>app password</strong>, not your main account password (Gmail/Workspace: create one under
+      Security → App passwords). It is encrypted at rest; the app never shows it back. Verifying only logs in — it sends nothing.</div>
+    </div>
+
+    <div id="mbxList">${cards}</div>
+
+    <div class="card">
+      <div class="card-head"><div class="grow"><h2>Connect a mailbox</h2>
+        <p class="card-sub">Defaults are prefilled for Google Workspace / Gmail.</p></div></div>
+      <div class="form-grid">
+        <div><label>From email *</label><input type="email" id="mb_from" placeholder="you@yourdomain.com"></div>
+        <div><label>From name</label><input type="text" id="mb_fromname" placeholder="Your Name"></div>
+        <div><label>Label</label><input type="text" id="mb_label" placeholder="optional"></div>
+      </div>
+      <h3 class="form-sub">Sending (SMTP)</h3>
+      <div class="form-grid">
+        <div><label>SMTP host *</label><input type="text" id="mb_smtphost" value="smtp.gmail.com"></div>
+        <div><label>Port</label><input type="number" id="mb_smtpport" value="587"></div>
+        <div><label>Security</label><select id="mb_smtpsec"><option value="starttls">STARTTLS</option><option value="ssl">SSL</option><option value="none">None</option></select></div>
+        <div><label>SMTP username *</label><input type="text" id="mb_smtpuser" placeholder="you@yourdomain.com"></div>
+        <div><label>App password *</label><input type="password" id="mb_smtppass" autocomplete="new-password"></div>
+      </div>
+      <h3 class="form-sub">Replies &amp; bounces (IMAP)</h3>
+      <div class="form-grid">
+        <div><label>IMAP host</label><input type="text" id="mb_imaphost" value="imap.gmail.com"></div>
+        <div><label>Port</label><input type="number" id="mb_imapport" value="993"></div>
+        <div><label>Security</label><select id="mb_imapsec"><option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">None</option></select></div>
+        <div><label>IMAP username</label><input type="text" id="mb_imapuser" placeholder="defaults to SMTP username"></div>
+        <div><label>IMAP password</label><input type="password" id="mb_imappass" autocomplete="new-password" placeholder="defaults to app password"></div>
+      </div>
+      <div class="rc-actions"><button class="btn primary" id="mb_connect">Connect mailbox</button></div>
+    </div>`;
+
+  // Connect
+  $("#mb_connect").addEventListener("click", async () => {
+    const body = {
+      from_email: $("#mb_from").value, from_name: $("#mb_fromname").value,
+      label: $("#mb_label").value,
+      smtp_host: $("#mb_smtphost").value, smtp_port: Number($("#mb_smtpport").value) || 587,
+      smtp_security: $("#mb_smtpsec").value, smtp_user: $("#mb_smtpuser").value,
+      smtp_password: $("#mb_smtppass").value,
+      imap_host: $("#mb_imaphost").value, imap_port: Number($("#mb_imapport").value) || 993,
+      imap_security: $("#mb_imapsec").value, imap_user: $("#mb_imapuser").value,
+      imap_password: $("#mb_imappass").value,
+    };
+    try {
+      await api("/api/mailboxes", {body});
+      toast("Mailbox connected — now verify SMTP and IMAP", "ok");
+      views.mailbox(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+
+  // Per-card actions
+  $$(".mbx-card", el).forEach((card) => {
+    const id = card.dataset.mbx;
+    const testPanel = card.querySelector(".mbx-test");
+    card.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", async () => {
+      const act = b.dataset.act;
+      try {
+        if (act === "toggle-test") { testPanel.hidden = false; return; }
+        if (act === "cancel-test") { testPanel.hidden = true; return; }
+        if (act === "verify-smtp" || act === "verify-imap") {
+          const which = act === "verify-smtp" ? "smtp" : "imap";
+          const old = b.textContent; b.disabled = true; b.textContent = "Checking…";
+          try {
+            await api(`/api/mailboxes/${id}/verify-${which}`, {body: {}});
+            toast(`${which.toUpperCase()} verified`, "ok");
+            views.mailbox(el);
+          } finally { b.disabled = false; b.textContent = old; }
+          return;
+        }
+        if (act === "remove") {
+          if (!confirm("Remove this mailbox? Its stored credentials are deleted.")) return;
+          await api(`/api/mailboxes/${id}`, {method: "DELETE"});
+          toast("Mailbox removed", "ok");
+          views.mailbox(el);
+          return;
+        }
+        if (act === "send-test") {
+          const to = card.querySelector("[data-test-to]").value.trim();
+          const ok = card.querySelector("[data-test-confirm]").checked;
+          if (!to) return toast("Enter a test recipient", "bad");
+          if (!ok) return toast("Tick the approval box to authorize the send", "bad");
+          b.disabled = true;
+          try {
+            const r = await api(`/api/mailboxes/${id}/send-test`, {body:
+              {to, confirm_from: card.dataset.from,
+               subject: "Outreach test message",
+               body: "This is a test message confirming your mailbox sends correctly."}});
+            toast(`Sent from ${r.from} to ${r.to} — check that inbox`, "ok");
+            testPanel.hidden = true;
+          } finally { b.disabled = false; }
+          return;
+        }
+      } catch (e) { toast(e.message, "bad"); }
+    }));
+  });
+};
+
 /* ---------------- suppressions ---------------- */
 
 views.suppressions = async (el) => {

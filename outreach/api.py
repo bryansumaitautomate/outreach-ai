@@ -644,3 +644,107 @@ def export_csv(conn, params, kind: str):
     return 200, {"filename": f"{kind}.csv", "csv": text,
                  "note": "Export cells are sanitized against spreadsheet "
                          "formula injection (leading =+-@ escaped with ')."}
+
+
+# ---- My Mailbox: per-member sending identities ----------------------------
+
+def _owner(conn) -> str:
+    """The acting member's email (set by the session gate). Mailboxes are
+    scoped to this so no member sees another's."""
+    who = models.current_actor()
+    if not who:
+        raise ApiError(401, "authentication required")
+    return who
+
+
+def mailboxes_list(conn, params, body):
+    from . import mailboxes
+    return 200, {"mailboxes": mailboxes.list_for(conn, _owner(conn))}
+
+
+def mailbox_create(conn, params, body):
+    from . import mailboxes, secrets
+    if not secrets.available():
+        raise ApiError(503, "credential encryption is unavailable on the "
+                            "server (the 'cryptography' package is not "
+                            "installed) — mailbox connect is disabled")
+    try:
+        mb = mailboxes.create(conn, _owner(conn), body)
+    except mailboxes.MailboxError as e:
+        raise ApiError(400, str(e))
+    except secrets.SecretStoreError as e:
+        raise ApiError(500, str(e))
+    return 200, {"mailbox": mb}
+
+
+def mailbox_get(conn, params, body, mailbox_id: int):
+    from . import mailboxes
+    mb = mailboxes.get(conn, _owner(conn), mailbox_id)
+    if mb is None:
+        raise ApiError(404, "mailbox not found")
+    return 200, {"mailbox": mb}
+
+
+def mailbox_update(conn, params, body, mailbox_id: int):
+    from . import mailboxes
+    try:
+        mb = mailboxes.update_credentials(conn, _owner(conn), mailbox_id, body)
+    except mailboxes.MailboxError as e:
+        raise ApiError(400, str(e))
+    return 200, {"mailbox": mb}
+
+
+def mailbox_delete(conn, params, body, mailbox_id: int):
+    from . import mailboxes
+    if not mailboxes.delete(conn, _owner(conn), mailbox_id):
+        raise ApiError(404, "mailbox not found")
+    return 200, {"ok": True}
+
+
+def mailbox_verify_smtp(conn, params, body, mailbox_id: int):
+    from . import mailboxes, mailer
+    try:
+        mb = mailboxes.verify_smtp(conn, _owner(conn), mailbox_id)
+    except mailboxes.MailboxError as e:
+        raise ApiError(400, str(e))
+    except mailer.MailerError as e:
+        raise ApiError(502, str(e))
+    return 200, {"mailbox": mb, "check": "smtp", "status": "ok"}
+
+
+def mailbox_verify_imap(conn, params, body, mailbox_id: int):
+    from . import mailboxes, inbox
+    try:
+        mb = mailboxes.verify_imap(conn, _owner(conn), mailbox_id)
+    except mailboxes.MailboxError as e:
+        raise ApiError(400, str(e))
+    except inbox.InboxError as e:
+        raise ApiError(502, str(e))
+    return 200, {"mailbox": mb, "check": "imap", "status": "ok"}
+
+
+def mailbox_send_test(conn, params, body, mailbox_id: int):
+    """Send one real test email after an EXPLICIT confirmation of the exact
+    sender and recipient. `confirm_from` must equal the mailbox's From address
+    and `to` is the recipient the member controls. Campaign/live sending is
+    untouched — this is a single deliberate authorized send."""
+    from . import mailboxes, mailer
+    owner = _owner(conn)
+    mb = mailboxes.get(conn, owner, mailbox_id)
+    if mb is None:
+        raise ApiError(404, "mailbox not found")
+    to_email = req_str(body, "to", max_key="email")
+    confirm_from = (body.get("confirm_from") or "").strip()
+    if confirm_from.lower() != (mb["from_email"] or "").strip().lower():
+        raise ApiError(400, "confirm_from must match this mailbox's From "
+                            "address exactly to authorize the send")
+    subject = (body.get("subject") or "").strip()
+    text = body.get("body")
+    try:
+        result = mailboxes.send_test(conn, owner, mailbox_id, to_email,
+                                     subject, text if isinstance(text, str) else "")
+    except mailboxes.MailboxError as e:
+        raise ApiError(400, str(e))
+    except mailer.MailerError as e:
+        raise ApiError(502, str(e))
+    return 200, result

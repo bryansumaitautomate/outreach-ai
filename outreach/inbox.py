@@ -20,6 +20,7 @@ Nothing here sends email, and it does not touch the live-sending switch.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from email import message_from_bytes
 from email.policy import default as _default_policy
 from email.utils import parseaddr
@@ -28,8 +29,37 @@ from . import config, models, msgid
 from . import db as dbmod
 
 
+class InboxError(RuntimeError):
+    """A mailbox could not be read or verified. Message is safe to show."""
+
+
+@dataclass(frozen=True)
+class ImapSettings:
+    """One IMAP reading identity (env main mailbox or a per-member mailbox)."""
+    host: str
+    port: int = 993
+    security: str = "ssl"       # ssl | starttls | none
+    user: str = ""
+    password: str = ""
+    mailbox: str = "INBOX"
+
+    @classmethod
+    def from_config(cls) -> "ImapSettings":
+        return cls(host=config.IMAP_HOST, port=config.IMAP_PORT,
+                   security=config.IMAP_SECURITY, user=config.IMAP_USER,
+                   password=config.IMAP_PASSWORD, mailbox=config.IMAP_MAILBOX)
+
+    def configured(self) -> bool:
+        return bool(self.host and self.user)
+
+
+def _resolve(settings: "ImapSettings | None") -> "ImapSettings":
+    return settings if settings is not None else ImapSettings.from_config()
+
+
 def is_configured() -> bool:
-    """True when enough IMAP settings exist to attempt a mailbox read."""
+    """True when enough env IMAP settings exist to read the main mailbox.
+    Per-member mailboxes carry their own settings."""
     return bool(config.IMAP_HOST and config.IMAP_USER)
 
 
@@ -191,12 +221,13 @@ def process_raw(conn, raw) -> dict:
             "recipient": recipient, "detail": detail}
 
 
-def run_once(conn, messages=None) -> dict:
+def run_once(conn, messages=None, settings: "ImapSettings | None" = None) -> dict:
     """Process a batch of inbound emails. `messages` is an iterable of raw
     bytes; when omitted, messages are pulled over IMAP (requires config).
-    Returns a summary with per-message results."""
+    `settings` selects the mailbox (env main mailbox by default, or a member
+    mailbox). Returns a summary with per-message results."""
     if messages is None:
-        messages = _imap_pull()
+        messages = _imap_pull(settings)
     results = []
     for raw in messages:
         try:
@@ -222,21 +253,54 @@ def run_once(conn, messages=None) -> dict:
 # IMAP I/O (thin, side-effecting; not exercised by unit tests)
 # --------------------------------------------------------------------------
 
-def _imap_pull(limit: int = 200):
-    """Fetch UNSEEN messages from the configured mailbox as raw bytes. Marks
-    them seen as it reads (so the next run skips them)."""
+def _imap_connect(st: "ImapSettings"):
+    """Open an IMAP connection honoring the identity's transport security."""
     import imaplib
-    if not is_configured():
-        raise RuntimeError("IMAP is not configured")
-    if config.IMAP_SECURITY == "ssl":
-        M = imaplib.IMAP4_SSL(config.IMAP_HOST, config.IMAP_PORT)
-    else:
-        M = imaplib.IMAP4(config.IMAP_HOST, config.IMAP_PORT)
-        if config.IMAP_SECURITY != "none":
-            M.starttls()
+    if st.security == "ssl":
+        return imaplib.IMAP4_SSL(st.host, st.port)
+    M = imaplib.IMAP4(st.host, st.port)
+    if st.security != "none":
+        M.starttls()
+    return M
+
+
+def verify_imap(settings: "ImapSettings | None" = None) -> None:
+    """Authorized IMAP readiness probe: connect, log in and open the mailbox
+    READ-ONLY — touching nothing. Raises InboxError on any failure. Call it
+    only when the user has explicitly authorized a connection check."""
+    import imaplib
+    st = _resolve(settings)
+    if not st.configured():
+        raise InboxError("IMAP is not configured")
+    M = None
     try:
-        M.login(config.IMAP_USER, config.IMAP_PASSWORD)
-        M.select(config.IMAP_MAILBOX)
+        M = _imap_connect(st)
+        M.login(st.user, st.password)
+        typ, _ = M.select(st.mailbox, readonly=True)
+        if typ != "OK":
+            raise InboxError(f"could not open mailbox {st.mailbox!r}")
+    except imaplib.IMAP4.error as e:
+        raise InboxError(f"IMAP login failed: {e}") from e
+    except OSError as e:
+        raise InboxError(f"IMAP connection failed: {e}") from e
+    finally:
+        if M is not None:
+            try:
+                M.logout()
+            except Exception:
+                pass
+
+
+def _imap_pull(settings: "ImapSettings | None" = None, limit: int = 200):
+    """Fetch UNSEEN messages from the mailbox as raw bytes. Marks them seen as
+    it reads (so the next run skips them). `settings` selects the identity."""
+    st = _resolve(settings)
+    if not st.configured():
+        raise InboxError("IMAP is not configured")
+    M = _imap_connect(st)
+    try:
+        M.login(st.user, st.password)
+        M.select(st.mailbox)
         typ, data = M.search(None, "UNSEEN")
         ids = (data[0].split() if data and data[0] else [])[:limit]
         out = []

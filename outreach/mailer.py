@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import smtplib
 import ssl
+from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
 
@@ -28,8 +29,40 @@ class MailerError(RuntimeError):
     (the message is NOT marked sent) and records the reason."""
 
 
+@dataclass(frozen=True)
+class SmtpSettings:
+    """One SMTP sending identity. The env-configured "main mailbox" and each
+    per-member connected mailbox are both expressed as this, so the transport
+    code below never needs to know which it is."""
+    host: str
+    port: int = 587
+    security: str = "starttls"      # starttls | ssl | none
+    user: str = ""
+    password: str = ""
+    from_email: str = ""
+    from_name: str = ""
+    timeout: int = 30
+
+    @classmethod
+    def from_config(cls) -> "SmtpSettings":
+        return cls(
+            host=config.SMTP_HOST, port=config.SMTP_PORT,
+            security=config.SMTP_SECURITY, user=config.SMTP_USER,
+            password=config.SMTP_PASSWORD, from_email=config.SMTP_FROM,
+            from_name=config.SMTP_FROM_NAME, timeout=config.SMTP_TIMEOUT)
+
+    def configured(self) -> bool:
+        return bool(self.host and self.from_email)
+
+
+def _resolve(settings: "SmtpSettings | None") -> "SmtpSettings":
+    return settings if settings is not None else SmtpSettings.from_config()
+
+
 def is_configured() -> bool:
-    """True when enough SMTP settings exist to attempt a real send."""
+    """True when enough env SMTP settings exist to attempt a real send with the
+    main (deployment-level) mailbox. Per-member mailboxes carry their own
+    settings and do not depend on this."""
     return bool(config.SMTP_HOST and config.SMTP_FROM)
 
 
@@ -41,12 +74,14 @@ def is_live() -> bool:
 
 def _build(to_email: str, subject: str, body: str,
            from_email: str | None, from_name: str | None,
-           message_id: int | None = None) -> EmailMessage:
+           message_id: int | None = None,
+           settings: "SmtpSettings | None" = None) -> EmailMessage:
+    st = _resolve(settings)
     # Envelope/header From defaults to the authenticated mailbox; a campaign
     # may override the display address, but note many providers reject a From
     # that is not the authenticated identity.
-    sender = (from_email or "").strip() or config.SMTP_FROM
-    display = (from_name or config.SMTP_FROM_NAME or "").strip()
+    sender = (from_email or "").strip() or st.from_email
+    display = (from_name or st.from_name or "").strip()
     to_addr = parseaddr(to_email)[1]
     if "@" not in (to_addr or ""):
         raise MailerError(f"invalid recipient address: {to_email!r}")
@@ -65,71 +100,57 @@ def _build(to_email: str, subject: str, body: str,
 
 def send(to_email: str, subject: str, body: str,
          from_email: str | None = None, from_name: str | None = None,
-         message_id: int | None = None) -> None:
+         message_id: int | None = None,
+         settings: "SmtpSettings | None" = None) -> None:
     """Send one message now. Raises MailerError on any failure.
 
-    The caller is responsible for all policy (approval evidence, recipient
-    binding, suppression, daily limits, quiet hours) — this function only
-    transmits what it is given.
+    `settings` picks the sending identity: omit it for the env main mailbox,
+    or pass a per-member SmtpSettings. The caller is responsible for all policy
+    (approval evidence, recipient binding, suppression, daily limits, quiet
+    hours) — this function only transmits what it is given.
     """
-    if not is_configured():
+    st = _resolve(settings)
+    if not st.configured():
         raise MailerError("SMTP is not configured")
-    msg = _build(to_email, subject, body, from_email, from_name, message_id)
-    host, port = config.SMTP_HOST, config.SMTP_PORT
-    security = config.SMTP_SECURITY
-    timeout = config.SMTP_TIMEOUT
+    msg = _build(to_email, subject, body, from_email, from_name, message_id, st)
     try:
-        if security == "ssl":
-            ctx = ssl.create_default_context()
-            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as s:
-                _auth_send(s, msg)
-        else:
-            with smtplib.SMTP(host, port, timeout=timeout) as s:
-                s.ehlo()
-                if security != "none":
-                    s.starttls(context=ssl.create_default_context())
-                    s.ehlo()
-                _auth_send(s, msg)
+        with _connect(st) as s:
+            if st.user:
+                s.login(st.user, st.password)
+            s.send_message(msg)
     except (smtplib.SMTPException, ssl.SSLError, OSError) as e:
         raise MailerError(f"SMTP send failed: {e}") from e
 
 
-def _auth_send(s: smtplib.SMTP, msg: EmailMessage) -> None:
-    if config.SMTP_USER:
-        s.login(config.SMTP_USER, config.SMTP_PASSWORD)
-    s.send_message(msg)
+def verify_connection(settings: "SmtpSettings | None" = None) -> None:
+    """Authorized SMTP readiness probe: connect, negotiate TLS and log in —
+    WITHOUT sending any message. Raises MailerError on any failure.
 
-
-def verify_connection() -> None:
-    """Authorized live SMTP readiness probe: connect, negotiate TLS and log in
-    — WITHOUT sending any message. Raises MailerError on any failure.
-
-    This is the only live network action in a readiness check, and it still
-    transmits no email: it ends with a NOOP and disconnects. Call it only when
-    the user has explicitly authorized a connection check.
+    It ends with a NOOP and disconnects, transmitting no email. Call it only
+    when the user has explicitly authorized a connection check. `settings`
+    selects the identity (env main mailbox by default, or a member mailbox).
     """
-    if not is_configured():
+    st = _resolve(settings)
+    if not st.configured():
         raise MailerError("SMTP is not configured")
-    host, port = config.SMTP_HOST, config.SMTP_PORT
-    security = config.SMTP_SECURITY
-    timeout = config.SMTP_TIMEOUT
     try:
-        if security == "ssl":
-            ctx = ssl.create_default_context()
-            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as s:
-                _auth_only(s)
-        else:
-            with smtplib.SMTP(host, port, timeout=timeout) as s:
-                s.ehlo()
-                if security != "none":
-                    s.starttls(context=ssl.create_default_context())
-                    s.ehlo()
-                _auth_only(s)
+        with _connect(st) as s:
+            if st.user:
+                s.login(st.user, st.password)
+            s.noop()
     except (smtplib.SMTPException, ssl.SSLError, OSError) as e:
         raise MailerError(f"SMTP connect/login failed: {e}") from e
 
 
-def _auth_only(s: smtplib.SMTP) -> None:
-    if config.SMTP_USER:
-        s.login(config.SMTP_USER, config.SMTP_PASSWORD)
-    s.noop()
+def _connect(st: "SmtpSettings"):
+    """Open an SMTP connection honoring the identity's transport security.
+    Returns a context-manager SMTP object (not yet authenticated)."""
+    if st.security == "ssl":
+        ctx = ssl.create_default_context()
+        return smtplib.SMTP_SSL(st.host, st.port, timeout=st.timeout, context=ctx)
+    s = smtplib.SMTP(st.host, st.port, timeout=st.timeout)
+    s.ehlo()
+    if st.security != "none":
+        s.starttls(context=ssl.create_default_context())
+        s.ehlo()
+    return s

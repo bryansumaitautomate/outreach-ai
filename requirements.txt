@@ -2,7 +2,15 @@
 # sqlite3, hashlib, zoneinfo, ...) — the app runs with zero third-party
 # packages when using SQLite.
 #
-# The one optional dependency below is used ONLY when the Postgres/Supabase
-# backend is selected (OUTREACH_PG_DSN set, e.g. on Vercel for durable
-# storage). It is never imported on a local/SQLite run. See outreach/pg.py.
+# The optional dependencies below are each imported lazily and only when their
+# feature is in use; the core app still runs on the stdlib alone.
+#
+# psycopg: ONLY when the Postgres/Supabase backend is selected (OUTREACH_PG_DSN
+# set, e.g. on Vercel for durable storage). See outreach/pg.py.
 psycopg[binary]
+#
+# cryptography: ONLY for the per-member "My Mailbox" feature — it encrypts each
+# member's SMTP/IMAP credentials at rest (outreach/secrets.py, Fernet). Without
+# it, mailbox connect is disabled (the endpoint returns 503); nothing else is
+# affected.
+cryptography

@@ -1127,6 +1127,165 @@ class DrafterTest(unittest.TestCase):
                                       client=lambda sy, p: "sorry, no json here")
 
 
+class SecretStoreTest(unittest.TestCase):
+    """Encrypted credential store: roundtrip, non-leak, missing/delete."""
+
+    def setUp(self):
+        from outreach import secrets
+        self.conn = make_conn()
+        self.secrets = secrets
+
+    def test_roundtrip_and_ciphertext_is_not_plaintext(self):
+        self.secrets.put(self.conn, "mbx:x", "hunter2-app-password")
+        self.assertEqual(self.secrets.get(self.conn, "mbx:x"), "hunter2-app-password")
+        row = self.conn.execute("SELECT ciphertext FROM secrets WHERE ref=?",
+                                ("mbx:x",)).fetchone()
+        self.assertNotIn("hunter2", row[0])
+
+    def test_missing_and_delete(self):
+        self.assertIsNone(self.secrets.get(self.conn, "nope"))
+        self.secrets.put(self.conn, "mbx:y", "p")
+        self.secrets.delete(self.conn, "mbx:y")
+        self.assertIsNone(self.secrets.get(self.conn, "mbx:y"))
+
+
+class MailboxTest(unittest.TestCase):
+    """Per-member mailbox: owner scoping, secret non-leak, mocked verify/send.
+    Transport (SMTP/IMAP) is mocked — no network."""
+
+    OWNER = "a@acme.test"
+
+    def setUp(self):
+        from outreach import mailboxes, secrets
+        self.conn = make_conn()
+        self.mailboxes = mailboxes
+        self.secrets = secrets
+
+    def _connect(self, owner=OWNER, **over):
+        data = dict(from_email="a@acme.test", from_name="A",
+                    smtp_host="smtp.test", smtp_user="a@acme.test",
+                    smtp_password="app-pw-123",
+                    imap_host="imap.test", imap_user="a@acme.test",
+                    imap_password="app-pw-123")
+        data.update(over)
+        return self.mailboxes.create(self.conn, owner, data)
+
+    def test_connect_scopes_to_owner_and_hides_secrets(self):
+        mb = self._connect()
+        self.assertNotIn("secret_ref", mb)
+        self.assertNotIn("smtp_password", mb)
+        self.assertEqual(len(self.mailboxes.list_for(self.conn, self.OWNER)), 1)
+        self.assertEqual(self.mailboxes.list_for(self.conn, "b@acme.test"), [])
+        self.assertIsNone(self.mailboxes.get(self.conn, "b@acme.test", mb["id"]))
+        row = self.conn.execute("SELECT ciphertext FROM secrets").fetchone()
+        self.assertNotIn("app-pw-123", row[0])
+
+    def test_settings_decrypt_password(self):
+        mb = self._connect()
+        st = self.mailboxes.smtp_settings(self.conn, self.OWNER, mb["id"])
+        self.assertEqual(st.password, "app-pw-123")
+        self.assertEqual(st.from_email, "a@acme.test")
+        ist = self.mailboxes.imap_settings(self.conn, self.OWNER, mb["id"])
+        self.assertEqual(ist.password, "app-pw-123")
+
+    def test_verify_smtp_records_time_and_passes_settings(self):
+        from outreach import mailer
+        mb = self._connect()
+        seen = {}
+        orig = mailer.verify_connection
+        mailer.verify_connection = lambda st=None: seen.__setitem__("st", st)
+        try:
+            self.mailboxes.verify_smtp(self.conn, self.OWNER, mb["id"])
+        finally:
+            mailer.verify_connection = orig
+        self.assertEqual(seen["st"].host, "smtp.test")
+        self.assertEqual(seen["st"].password, "app-pw-123")
+        self.assertIsNotNone(
+            self.mailboxes.get(self.conn, self.OWNER, mb["id"])["smtp_verified_at"])
+
+    def test_verify_smtp_failure_leaves_unverified(self):
+        from outreach import mailer
+        mb = self._connect()
+        orig = mailer.verify_connection
+
+        def boom(st=None):
+            raise mailer.MailerError("login failed")
+
+        mailer.verify_connection = boom
+        try:
+            with self.assertRaises(mailer.MailerError):
+                self.mailboxes.verify_smtp(self.conn, self.OWNER, mb["id"])
+        finally:
+            mailer.verify_connection = orig
+        self.assertIsNone(
+            self.mailboxes.get(self.conn, self.OWNER, mb["id"])["smtp_verified_at"])
+
+    def test_verify_imap_records_time(self):
+        from outreach import inbox
+        mb = self._connect()
+        orig = inbox.verify_imap
+        inbox.verify_imap = lambda st=None: None
+        try:
+            self.mailboxes.verify_imap(self.conn, self.OWNER, mb["id"])
+        finally:
+            inbox.verify_imap = orig
+        self.assertIsNotNone(
+            self.mailboxes.get(self.conn, self.OWNER, mb["id"])["imap_verified_at"])
+
+    def test_send_test_requires_verified_then_uses_from(self):
+        from outreach import mailer
+        mb = self._connect()
+        with self.assertRaises(self.mailboxes.MailboxError):
+            self.mailboxes.send_test(self.conn, self.OWNER, mb["id"],
+                                     "t@dest.test", "s", "b")
+        orig_v = mailer.verify_connection
+        mailer.verify_connection = lambda st=None: None
+        try:
+            self.mailboxes.verify_smtp(self.conn, self.OWNER, mb["id"])
+        finally:
+            mailer.verify_connection = orig_v
+        sent = {}
+        orig_s = mailer.send
+
+        def fake_send(to, subject, body, from_email=None, from_name=None,
+                      message_id=None, settings=None):
+            sent.update(to=to, from_email=from_email, settings=settings)
+
+        mailer.send = fake_send
+        try:
+            r = self.mailboxes.send_test(self.conn, self.OWNER, mb["id"],
+                                         "t@dest.test", "s", "b")
+        finally:
+            mailer.send = orig_s
+        self.assertEqual(sent["to"], "t@dest.test")
+        self.assertEqual(sent["from_email"], "a@acme.test")           # From is the mailbox's
+        self.assertEqual(sent["settings"].from_email, "a@acme.test")  # sent via its identity
+        self.assertEqual(r["from"], "a@acme.test")
+
+    def test_update_clears_verified(self):
+        from outreach import mailer
+        mb = self._connect()
+        orig_v = mailer.verify_connection
+        mailer.verify_connection = lambda st=None: None
+        try:
+            self.mailboxes.verify_smtp(self.conn, self.OWNER, mb["id"])
+        finally:
+            mailer.verify_connection = orig_v
+        self.mailboxes.update_credentials(self.conn, self.OWNER, mb["id"],
+                                          {"smtp_host": "smtp2.test"})
+        after = self.mailboxes.get(self.conn, self.OWNER, mb["id"])
+        self.assertIsNone(after["smtp_verified_at"])   # changed -> must re-verify
+        self.assertEqual(after["smtp_host"], "smtp2.test")
+
+    def test_delete_removes_stored_secret(self):
+        mb = self._connect()
+        ref = self.conn.execute("SELECT secret_ref FROM mailboxes WHERE id=?",
+                                (mb["id"],)).fetchone()[0]
+        self.assertTrue(self.mailboxes.delete(self.conn, self.OWNER, mb["id"]))
+        self.assertIsNone(self.mailboxes.get(self.conn, self.OWNER, mb["id"]))
+        self.assertIsNone(self.secrets.get(self.conn, ref))
+
+
 def _raw_email(headers, body="hello there"):
     h = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     return (h + "\r\n" + body).encode("utf-8")

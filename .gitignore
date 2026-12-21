@@ -17,6 +17,9 @@ __pycache__/
 .env.*
 *credentials*
 *secret*
+# ...but outreach/secrets.py is SOURCE (the encrypted-store module), not a
+# secret file. It stores no credentials itself. Keep it tracked.
+!outreach/secrets.py
 
 # Claude local files other than the preserved line above.
 .claude/*

@@ -78,6 +78,15 @@ PUBLIC_URL = os.environ.get("OUTREACH_PUBLIC_URL", "").strip().rstrip("/")
 SECRET_KEY = (os.environ.get("OUTREACH_SECRET_KEY", "").strip()
               or "outreach-dev-insecure-key")
 
+# Master key for the at-rest encryption of member mailbox credentials
+# (outreach/secrets.py, Fernet). This is the ONLY env secret the per-member
+# mailbox feature needs — each member's own password/token is an encrypted
+# blob in the DB, never an env var. Set OUTREACH_CRED_KEY to a long random
+# string in any real deployment; it falls back to SECRET_KEY for local/dev so
+# the feature works out of the box. Rotating it makes existing stored
+# credentials undecryptable (members must reconnect their mailbox).
+CRED_KEY = (os.environ.get("OUTREACH_CRED_KEY", "").strip() or SECRET_KEY)
+
 # Scheduled-sending worker. It processes due messages for ACTIVE campaigns so
 # follow-ups drip automatically. WORKER_TOKEN gates the HTTP trigger endpoint
 # (POST /api/worker/run) — the endpoint is DISABLED unless this is set, which
