@@ -28,6 +28,13 @@ DB_PATH = Path(os.environ.get("OUTREACH_DB", DATA_DIR / "outreach.db"))
 PG_DSN = os.environ.get("OUTREACH_PG_DSN", "").strip()
 USE_PG = bool(PG_DSN)
 
+# Open self-registration. Off by default: a workspace is invite-only once the
+# first account exists (only signed-in members add members). When
+# OUTREACH_OPEN_SIGNUP is truthy, anyone who can reach the app may create their
+# own account from the login screen. The hosted entry (api/index.py) turns
+# this on for the shared demo; local runs stay invite-only.
+OPEN_SIGNUP = os.environ.get("OUTREACH_OPEN_SIGNUP", "").strip() not in ("", "0", "false", "no")
+
 # Development server binds to loopback only by default — this is a
 # local-first tool. A hosted deployment (e.g. Vercel behind its HTTPS
 # proxy) sets OUTREACH_PUBLIC=1 to relax the loopback Host restriction and

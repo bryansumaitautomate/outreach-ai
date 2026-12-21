@@ -249,7 +249,8 @@ class Handler(BaseHTTPRequestHandler):
         """Handle /api/auth/*. Returns True if the request was consumed."""
         from . import auth
         if path == "/api/auth/status" and self.command == "GET":
-            self._json(200, {"has_users": auth.has_users(self.conn)})
+            self._json(200, {"has_users": auth.has_users(self.conn),
+                             "open_signup": config.OPEN_SIGNUP})
             return True
         if path == "/api/auth/me" and self.command == "GET":
             user = auth.validate_session(self.conn, self._session_token())
@@ -261,9 +262,10 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/api/auth/register" and self.command == "POST":
             try:
-                if auth.has_users(self.conn):
-                    # Only signed-in members may add members; the first
-                    # account is created open (first-run setup).
+                if auth.has_users(self.conn) and not config.OPEN_SIGNUP:
+                    # Invite-only (default): only signed-in members may add
+                    # members; the first account is created open (first-run
+                    # setup). With OPEN_SIGNUP enabled, anyone may self-register.
                     if auth.validate_session(self.conn, self._session_token()) is None:
                         raise auth.AuthError("sign in first — only members can "
                                              "add members")

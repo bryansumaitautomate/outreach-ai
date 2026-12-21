@@ -163,6 +163,9 @@ h2 { font-size: 15px; margin: 0; }
 .login-card label:first-of-type { margin-top: 0; }
 .login-card input { width: 100%; }
 .login-submit { width: 100%; margin-top: 20px; justify-content: center; }
+.login-toggle { margin: 16px 0 0; font-size: 13px; color: var(--text-dim); text-align: center; }
+.login-toggle a { color: var(--accent); font-weight: 600; text-decoration: none; }
+.login-toggle a:hover { text-decoration: underline; }
 .label-opt {
   font-weight: 400; color: var(--text-faint); font-size: 11px;
   text-transform: uppercase; letter-spacing: .4px; margin-left: 6px;

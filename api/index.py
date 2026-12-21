@@ -31,6 +31,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ.setdefault("OUTREACH_PUBLIC", "1")
+# Shared demo: let reviewers create their own account from the login screen.
+# Override by setting OUTREACH_OPEN_SIGNUP=0 in the Vercel project to make the
+# workspace invite-only again.
+os.environ.setdefault("OUTREACH_OPEN_SIGNUP", "1")
 # Ephemeral fallback store. If OUTREACH_PG_DSN is set in the Vercel project's
 # environment, db.connect() uses the Postgres/Supabase backend instead and
 # this SQLite path is ignored — that is the durable configuration.

@@ -1241,53 +1241,37 @@ function syncUserChip() {
 }
 
 views.login = async (el) => {
-  let hasUsers = true;
-  try { hasUsers = (await api("/api/auth/status")).has_users; } catch { /* ignore */ }
-  const form = hasUsers ? `
-    <label for="lg_email">Email</label>
-    <input type="email" id="lg_email" maxlength="254" autocomplete="username">
-    <label for="lg_pass">Password</label>
-    <input type="password" id="lg_pass" autocomplete="current-password">`
-    : `
-    <label for="lg_email">Email</label>
-    <input type="email" id="lg_email" maxlength="254" autocomplete="username">
-    <label for="lg_name">Display name <span class="label-opt">optional</span></label>
-    <input type="text" id="lg_name" maxlength="120">
-    <label for="lg_pass">Password</label>
-    <input type="password" id="lg_pass" autocomplete="new-password">
-    <div class="field-hint">At least 10 characters.</div>
-    <label for="lg_confirm">Confirm password</label>
-    <input type="password" id="lg_confirm" autocomplete="new-password">`;
-  el.innerHTML = `
-    <div class="login-wrap">
-      <div class="card login-card">
-        <h2 class="login-title">${hasUsers ? "Sign in" : "Create your account"}</h2>
-        <p class="login-sub">${hasUsers
-          ? "Sign in to your Outreach workspace."
-          : "Set up the first member account for this workspace."}</p>
-        <form id="lg_form" novalidate>
-          ${form}
-          <button type="submit" class="btn primary login-submit" id="lg_go">${
-            hasUsers ? "Sign in" : "Create account"}</button>
-        </form>
-      </div>
-    </div>`;
+  let hasUsers = true, openSignup = false;
+  try {
+    const st = await api("/api/auth/status");
+    hasUsers = st.has_users;
+    openSignup = !!st.open_signup;
+  } catch { /* ignore */ }
+
+  // "register" when there is no account yet (forced first-run setup), or when
+  // the visitor chooses to create one and open sign-up is enabled; otherwise
+  // "login". The toggle only appears once an account exists AND open sign-up
+  // is on (nothing to switch to during first-run setup).
+  let mode = hasUsers ? "login" : "register";
+
   const submit = async (ev) => {
     if (ev) ev.preventDefault();
+    const isReg = mode === "register";
     const email = document.getElementById("lg_email").value.trim();
     const password = document.getElementById("lg_pass").value;
     if (!email) return toast("Enter your email", "bad");
     if (!password) return toast("Enter a password", "bad");
-    if (!hasUsers) {
+    if (isReg) {
       if (password.length < 10) return toast("Password must be at least 10 characters", "bad");
       if (password !== document.getElementById("lg_confirm").value) {
         return toast("Passwords do not match", "bad");
       }
     }
     try {
-      const path = hasUsers ? "/api/auth/login" : "/api/auth/register";
-      const body = hasUsers ? {email, password}
-        : {email, password, display_name: document.getElementById("lg_name").value.trim()};
+      const path = isReg ? "/api/auth/register" : "/api/auth/login";
+      const body = isReg
+        ? {email, password, display_name: document.getElementById("lg_name").value.trim()}
+        : {email, password};
       const r = await api(path, {body});
       ME = r.user;
       syncUserChip();
@@ -1295,7 +1279,59 @@ views.login = async (el) => {
       location.hash = "#/dashboard";
     } catch (e) { toast(e.message, "bad"); }
   };
-  document.getElementById("lg_form").addEventListener("submit", submit);
+
+  const render = () => {
+    const isReg = mode === "register";
+    const canToggle = hasUsers && openSignup;
+    const form = !isReg ? `
+      <label for="lg_email">Email</label>
+      <input type="email" id="lg_email" maxlength="254" autocomplete="username">
+      <label for="lg_pass">Password</label>
+      <input type="password" id="lg_pass" autocomplete="current-password">`
+      : `
+      <label for="lg_email">Email</label>
+      <input type="email" id="lg_email" maxlength="254" autocomplete="username">
+      <label for="lg_name">Display name <span class="label-opt">optional</span></label>
+      <input type="text" id="lg_name" maxlength="120">
+      <label for="lg_pass">Password</label>
+      <input type="password" id="lg_pass" autocomplete="new-password">
+      <div class="field-hint">At least 10 characters.</div>
+      <label for="lg_confirm">Confirm password</label>
+      <input type="password" id="lg_confirm" autocomplete="new-password">`;
+    const title = isReg ? (hasUsers ? "Create an account" : "Create your account") : "Sign in";
+    const sub = isReg
+      ? (hasUsers ? "Create a new account for this workspace."
+                  : "Set up the first member account for this workspace.")
+      : "Sign in to your Outreach workspace.";
+    const toggle = canToggle ? `
+        <p class="login-toggle">
+          ${isReg ? "Already have an account?" : "Need an account?"}
+          <a href="#" id="lg_toggle">${isReg ? "Sign in" : "Create one"}</a>
+        </p>` : "";
+    el.innerHTML = `
+      <div class="login-wrap">
+        <div class="card login-card">
+          <h2 class="login-title">${title}</h2>
+          <p class="login-sub">${sub}</p>
+          <form id="lg_form" novalidate>
+            ${form}
+            <button type="submit" class="btn primary login-submit" id="lg_go">${
+              isReg ? "Create account" : "Sign in"}</button>
+          </form>
+          ${toggle}
+        </div>
+      </div>`;
+    document.getElementById("lg_form").addEventListener("submit", submit);
+    if (canToggle) {
+      document.getElementById("lg_toggle").addEventListener("click", (ev) => {
+        ev.preventDefault();
+        mode = isReg ? "login" : "register";
+        render();
+      });
+    }
+  };
+
+  render();
 };
 
 /* ---------------- members (management) ---------------- */
