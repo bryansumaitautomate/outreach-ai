@@ -1457,22 +1457,22 @@ views.roadmap = async (el) => {
         <li><strong>Review queue</strong> — approval-by-default, per-draft edit/approve/schedule/skip.</li>
         <li><strong>Safeguards</strong> — suppressions (email/domain), quiet hours, daily limits, bounce auto-suppression — enforced on every dispatch pass.</li>
         <li><strong>Dispatch</strong> — ${LIVE?"live SMTP sending behind the approval gate, plus a labeled dry-run simulation":"clearly labeled simulation; exercises the full pipeline without email"}.</li>
-        <li><strong>Dashboard</strong> — funnel, activity, meetings; local data only.</li>
+        <li><strong>My Mailbox</strong> — each member connects their own SMTP/IMAP (encrypted at rest), verifies both, and campaigns send from it.</li>
+        <li><strong>Reply &amp; bounce detection</strong> — IMAP poll matches replies/bounces by Message-ID; replies pause the sequence, bounces auto-suppress.</li>
+        <li><strong>Dashboard</strong> — funnel, activity, meetings.</li>
       </ul>
       <h2>Next (planned, not implemented)</h2>
       <ul>
-        <li><strong>Signal-based prospecting</strong> — scheduled local signal feeds (job posts, funding), scoring. <em>Requires an approved data source; nothing wired yet.</em></li>
-        <li><strong>Deliverability checks</strong> — DNS/MX probing with explicit consent (network). <em>Design only; no code.</em></li>
-        <li><strong>Address verification</strong> — one-off SMTP handshake behind an allowlist, off by default.</li>
-        <li><strong>Real dispatch</strong> — optional SMTP provider integration, still approval-gated, dry-run default. <em>Not built.</em></li>
-        <li><strong>Reply detection</strong> — local IMAP poll to flag replies. <em>Not built.</em></li>
-        <li><strong>Domain health guidance</strong> — SPF/DKIM/DMARC checklist docs and local config generator. <em>Docs first.</em></li>
+        <li><strong>Address verification (MX)</strong> — real DNS/MX + optional SMTP handshake. <em>Still syntax-only; needs a DNS resolver.</em></li>
+        <li><strong>Scheduled auto-send &amp; auto-poll</strong> — a cron that drips due follow-ups and checks replies without a manual click. <em>Manual trigger exists; scheduler not wired.</em></li>
+        <li><strong>Domain health checks</strong> — live SPF/DKIM/DMARC lookups (currently guidance only). <em>Needs DNS.</em></li>
+        <li><strong>Contact enrichment / signal prospecting</strong> — requires an approved external data source. <em>Nothing wired.</em></li>
         <li><strong>Integrations</strong> — calendar sync, CRM export. <em>Later.</em></li>
       </ul>
       <h2>Non-goals</h2>
       <ul>
         <li>Scraping or purchasing contact data inside the app; compliance remains the operator's responsibility.</li>
-        <li>Automatic sending of any kind — approval stays mandatory by design.</li>
+        <li>Sending without per-message approval — human approval stays mandatory by design.</li>
       </ul>
     </div>`;
 };
