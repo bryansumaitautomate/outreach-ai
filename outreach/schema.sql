@@ -211,6 +211,18 @@ CREATE TABLE IF NOT EXISTS secrets (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Per-member AI drafting key (bring-your-own-key). The plaintext API key lives
+-- only in `secrets` (encrypted); this row keeps a reference, the chosen model,
+-- and a last-4 hint for display. One row per member (owner_email).
+CREATE TABLE IF NOT EXISTS ai_keys (
+    owner_email TEXT PRIMARY KEY,
+    secret_ref  TEXT NOT NULL,
+    model       TEXT,
+    hint        TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Per-member sending identities. Credentials are NOT stored here — only
 -- metadata and a secret_ref into `secrets`. Owner-scoped by member email.
 CREATE TABLE IF NOT EXISTS mailboxes (

@@ -1,11 +1,15 @@
-"""AI email drafting via the Anthropic Messages API — behind a feature flag.
+"""AI email drafting via the Anthropic Messages API — bring-your-own-key.
 
-OFF by default (config.AI_DRAFTING). This module only SUGGESTS a subject and
-body for a draft message; it never saves and never approves. The operator
-reviews the suggestion in the editor and, if they choose to save it, the
-normal edit path (models.update_message_content) bumps the revision and clears
-approval + recipient — so a saved AI draft still requires fresh human approval
-for the new revision and recipient. Live sending is unaffected and stays off.
+Each member stores THEIR OWN Anthropic API key (no deployment env var). The
+plaintext key lives only in the encrypted `secrets` store; the `ai_keys` table
+keeps a reference, the chosen model and a last-4 hint. AI drafting is enabled
+for a member exactly when they have saved a key.
+
+This module only SUGGESTS a subject and body; it never saves and never
+approves. A saved suggestion goes through the normal edit path
+(models.update_message_content), which bumps the revision and clears approval +
+recipient — so an AI draft still requires fresh human approval before it can
+ever be sent. Live sending is unaffected.
 
 Uses the standard library (urllib) rather than the Anthropic SDK, to keep the
 app zero-dependency. The HTTP client is injectable so tests run on a mock with
@@ -17,7 +21,10 @@ import json
 import urllib.error
 import urllib.request
 
-from . import config, models
+from . import config, models, secrets
+from . import db as dbmod
+
+_REF_PREFIX = "ai"
 
 
 class DraftError(RuntimeError):
@@ -25,9 +32,83 @@ class DraftError(RuntimeError):
     message; nothing is saved."""
 
 
-def is_enabled() -> bool:
-    """True only when the feature flag is on AND an API key is configured."""
-    return bool(config.AI_DRAFTING and config.ANTHROPIC_API_KEY)
+# -- Per-member key storage (bring-your-own-key) ---------------------------
+
+def set_key(conn, owner: str, plaintext: str, model: str | None = None) -> None:
+    """Encrypt and store a member's own API key (insert or replace). Never
+    logs or returns the plaintext."""
+    if not owner:
+        raise DraftError("sign in to save an API key")
+    if not secrets.available():
+        raise DraftError("credential encryption is not configured on the "
+                         "server (OUTREACH_CRED_KEY) — AI keys can't be stored")
+    plaintext = (plaintext or "").strip()
+    if len(plaintext) < 12:
+        raise DraftError("that does not look like an API key")
+    row = conn.execute("SELECT secret_ref FROM ai_keys WHERE owner_email=?",
+                       (owner,)).fetchone()
+    ref = (row["secret_ref"] if row else None) or secrets.new_ref(_REF_PREFIX)
+    secrets.put(conn, ref, plaintext)
+    now = models._now_iso()
+    conn.execute(
+        "INSERT INTO ai_keys (owner_email,secret_ref,model,hint,created_at,"
+        "updated_at) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(owner_email) DO UPDATE SET secret_ref=excluded.secret_ref,"
+        " model=excluded.model, hint=excluded.hint, "
+        "updated_at=excluded.updated_at "
+        # Explicit RETURNING so the Postgres shim does not append its default
+        # `RETURNING id` (ai_keys has no id column; its key is owner_email).
+        "RETURNING owner_email",
+        (owner, ref, (model or None), plaintext[-4:], now, now))
+    dbmod.safe_commit(conn)
+
+
+def clear_key(conn, owner: str) -> None:
+    """Remove a member's stored key (and its ciphertext)."""
+    if not owner:
+        return
+    row = conn.execute("SELECT secret_ref FROM ai_keys WHERE owner_email=?",
+                       (owner,)).fetchone()
+    if row:
+        secrets.delete(conn, row["secret_ref"])
+    conn.execute("DELETE FROM ai_keys WHERE owner_email=?", (owner,))
+    dbmod.safe_commit(conn)
+
+
+def key_status(conn, owner: str | None) -> dict:
+    """Display-safe status for a member's key: whether one is configured, the
+    model, a last-4 hint — never the plaintext."""
+    row = (conn.execute("SELECT model,hint,updated_at FROM ai_keys "
+                        "WHERE owner_email=?", (owner,)).fetchone()
+           if owner else None)
+    if not row:
+        return {"configured": False, "available": secrets.available(),
+                "default_model": config.AI_MODEL}
+    return {"configured": True, "available": secrets.available(),
+            "model": row["model"] or config.AI_MODEL, "hint": row["hint"],
+            "updated_at": row["updated_at"], "default_model": config.AI_MODEL}
+
+
+def _key_and_model(conn, owner: str | None):
+    """(plaintext_key, model) for the member, or (None, default_model)."""
+    row = (conn.execute("SELECT secret_ref,model FROM ai_keys "
+                        "WHERE owner_email=?", (owner,)).fetchone()
+           if owner else None)
+    if not row:
+        return None, config.AI_MODEL
+    return secrets.get(conn, row["secret_ref"]), (row["model"] or config.AI_MODEL)
+
+
+def is_enabled(conn=None) -> bool:
+    """True when the acting member has saved their own key and encryption is
+    usable. Needs a connection; returns False without one (e.g. public meta)."""
+    if conn is None or not secrets.available():
+        return False
+    owner = models.current_actor()
+    if not owner:
+        return False
+    return conn.execute("SELECT 1 FROM ai_keys WHERE owner_email=?",
+                        (owner,)).fetchone() is not None
 
 
 _SYSTEM = (
@@ -54,11 +135,18 @@ def _prompt(contact: dict, company: dict, campaign: dict, step: int) -> str:
     return "Write the outreach email.\n" + "\n".join(lines)
 
 
-def _anthropic_client(system: str, prompt: str) -> str:
-    """Default client: POST to the Anthropic Messages API via stdlib urllib.
-    Returns the assistant's text. Raises DraftError on any failure."""
+def _make_client(api_key: str, model: str | None):
+    """Build a live client bound to this member's key + model."""
+    def client(system: str, prompt: str) -> str:
+        return _anthropic_call(system, prompt, api_key, model or config.AI_MODEL)
+    return client
+
+
+def _anthropic_call(system: str, prompt: str, api_key: str, model: str) -> str:
+    """POST to the Anthropic Messages API via stdlib urllib, using the given
+    key + model. Returns the assistant's text. Raises DraftError on failure."""
     payload = json.dumps({
-        "model": config.AI_MODEL,
+        "model": model,
         "max_tokens": config.AI_MAX_TOKENS,
         "system": system,
         "messages": [{"role": "user", "content": prompt}],
@@ -67,7 +155,7 @@ def _anthropic_client(system: str, prompt: str) -> str:
         "https://api.anthropic.com/v1/messages", data=payload, method="POST",
         headers={
             "content-type": "application/json",
-            "x-api-key": config.ANTHROPIC_API_KEY,
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         })
     try:
@@ -109,15 +197,18 @@ def _parse(text: str) -> tuple[str, str]:
 
 
 def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,
+                 api_key: str | None = None, model: str | None = None,
                  client=None) -> dict:
     """Return an AI-written {"subject","body"} from raw context (no saved
     message needed). Used both by the per-message suggestion and by bulk
     auto-drafting. Does NOT save or approve. Raises DraftError on any failure.
-    `client` is a callable (system, prompt) -> text, injected by tests."""
-    if not is_enabled():
-        raise DraftError("AI drafting is disabled — set OUTREACH_AI_DRAFTING=1 "
-                         "and OUTREACH_ANTHROPIC_API_KEY to enable it.")
-    client = client or _anthropic_client
+    When `client` is injected (tests) it is used as-is; otherwise a live client
+    is built from `api_key` + `model`."""
+    if client is None:
+        if not api_key:
+            raise DraftError("no API key configured — add yours under "
+                             "My Mailbox \u2192 AI drafting")
+        client = _make_client(api_key, model)
     text = client(_SYSTEM, _prompt(contact or {}, company or {},
                                    campaign or {}, step or 1))
     subject, body = _parse(text)
@@ -126,8 +217,8 @@ def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,
 
 
 def draft_for_message(conn, message_id: int, client=None) -> dict:
-    """Return a suggested {"subject","body"} for a saved draft message. Does
-    NOT save or approve. Thin wrapper over draft_fields that loads context."""
+    """Return a suggested {"subject","body"} for a saved draft message, using
+    the acting member's own key. Does NOT save or approve."""
     m = models.get_message(conn, message_id)
     if m is None:
         raise DraftError("message not found")
@@ -136,5 +227,8 @@ def draft_for_message(conn, message_id: int, client=None) -> dict:
     if contact.get("company_id"):
         company = models.get_company(conn, contact["company_id"]) or {}
     campaign = models.get_campaign(conn, m["campaign_id"]) or {}
-    return draft_fields(contact, company, campaign,
-                        m.get("step_number") or 1, client=client)
+    api_key = model = None
+    if client is None:
+        api_key, model = _key_and_model(conn, models.current_actor())
+    return draft_fields(contact, company, campaign, m.get("step_number") or 1,
+                        api_key=api_key, model=model, client=client)

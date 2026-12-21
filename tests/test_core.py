@@ -370,8 +370,8 @@ class AiBulkDraftTest(unittest.TestCase):
     pending_approval (never approved/sent here)."""
 
     def setUp(self):
-        from outreach import config, drafter
-        self.config, self.drafter = config, drafter
+        from outreach import drafter
+        self.drafter = drafter
         self.conn = make_conn()
         co = models.upsert_company(self.conn, {"name": "Acme", "domain": "acme.test"})
         for n in ("Ann", "Ben"):
@@ -381,13 +381,8 @@ class AiBulkDraftTest(unittest.TestCase):
         models.set_steps(self.conn, self.camp,
                          [{"step_number": 1, "subject": "T {{first_name}}",
                            "body": "B {{first_name}}", "wait_days": 0}])
-        # Enable the feature flag for the duration of the test only.
-        self._saved = (config.AI_DRAFTING, config.ANTHROPIC_API_KEY)
-        config.AI_DRAFTING, config.ANTHROPIC_API_KEY = True, "test-key"
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        self.config.AI_DRAFTING, self.config.ANTHROPIC_API_KEY = self._saved
+        # An injected ai_client drives the AI path without a stored key or the
+        # network — so these tests need no server key configured.
 
     def test_ai_writes_each_draft_pending_approval(self):
         calls = []
@@ -425,6 +420,28 @@ class AiBulkDraftTest(unittest.TestCase):
         res = models.generate_messages(self.conn, self.camp, use_ai=False,
                                        ai_client=client)
         self.assertEqual(res["ai_written"], 0)
+
+    def test_member_key_roundtrip_and_enablement(self):
+        """Per-member key: store → is_enabled true for that member → status
+        reports a hint but never the plaintext → clear → disabled again."""
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        owner = "rep@acme.test"
+        models.set_actor(owner)
+        self.addCleanup(lambda: models.set_actor(None))
+        self.assertFalse(self.drafter.is_enabled(self.conn))
+        self.drafter.set_key(self.conn, owner, "sk-ant-secret-123456", model="m")
+        self.assertTrue(self.drafter.is_enabled(self.conn))
+        st = self.drafter.key_status(self.conn, owner)
+        self.assertTrue(st["configured"])
+        self.assertEqual(st["hint"], "3456")
+        self.assertEqual(st["model"], "m")
+        self.assertNotIn("sk-ant-secret-123456", str(st))   # plaintext never leaks
+        key, model = self.drafter._key_and_model(self.conn, owner)
+        self.assertEqual((key, model), ("sk-ant-secret-123456", "m"))
+        self.drafter.clear_key(self.conn, owner)
+        self.assertFalse(self.drafter.is_enabled(self.conn))
 
 
 class EnrichTest(unittest.TestCase):
@@ -1550,17 +1567,7 @@ class DrafterTest(unittest.TestCase):
     it never saves or approves — and a saved suggestion forces fresh approval."""
 
     def setUp(self):
-        from outreach import config as cfg
         self.conn = make_conn()
-        self.cfg = cfg
-        self._saved = {k: getattr(cfg, k)
-                       for k in ("AI_DRAFTING", "ANTHROPIC_API_KEY")}
-        cfg.AI_DRAFTING = True
-        cfg.ANTHROPIC_API_KEY = "sk-test-not-real"
-
-    def tearDown(self):
-        for k, v in self._saved.items():
-            setattr(self.cfg, k, v)
 
     def _draft_message(self):
         cid = models.upsert_company(self.conn, {"name": "Acme",
@@ -1627,13 +1634,13 @@ class DrafterTest(unittest.TestCase):
         self.assertIsNone(after["approved_recipient"])
         self.assertEqual(after["revision"], m["revision"] + 1)
 
-    def test_disabled_flag_raises(self):
+    def test_no_member_key_raises(self):
+        """With no injected client and no stored key for the member, drafting
+        refuses (nothing to authenticate with)."""
         from outreach import drafter
-        self.cfg.AI_DRAFTING = False
         mid = self._draft_message()
         with self.assertRaises(drafter.DraftError):
-            drafter.draft_for_message(self.conn, mid,
-                                      client=lambda sy, p: '{"subject":"a","body":"b"}')
+            drafter.draft_for_message(self.conn, mid)   # no client, no key
 
     def test_unparseable_output_raises(self):
         from outreach import drafter

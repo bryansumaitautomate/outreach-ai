@@ -66,6 +66,9 @@ ROUTES = [
     ("GET",    r"^/api/messages/(?P<message_id>\d+)$", api.message_get),
     ("PUT",    r"^/api/messages/(?P<message_id>\d+)$", api.message_update),
     ("POST",   r"^/api/messages/(?P<message_id>\d+)/draft$", api.message_draft),
+    ("GET",    r"^/api/ai/key$", api.ai_key_get),
+    ("PUT",    r"^/api/ai/key$", api.ai_key_set),
+    ("DELETE", r"^/api/ai/key$", api.ai_key_delete),
     # My Mailbox: per-member sending identities (owner-scoped in the handlers).
     ("GET",    r"^/api/mailboxes$", api.mailboxes_list),
     ("POST",   r"^/api/mailboxes$", api.mailbox_create),

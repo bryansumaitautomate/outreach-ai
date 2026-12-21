@@ -1031,19 +1031,25 @@ class AIDraftEndpointTest(ServerTestBase):
         _, d, _, _ = self.get("/api/messages?status=pending_approval&campaign_id=1")
         return d["messages"][0]["id"]
 
-    def test_disabled_returns_400(self):
+    def test_no_key_returns_400(self):
+        # No per-member key saved → drafting refuses (400).
         mid = self._a_message_id()
         status, _, _, _ = self.post(f"/api/messages/{mid}/draft", {})
         self.assertEqual(status, 400)
 
     def test_enabled_returns_suggestion_without_saving(self):
-        from outreach import config as cfg, drafter
+        from outreach import drafter, secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
         mid = self._a_message_id()
         before = self.get(f"/api/messages/{mid}")[1]
-        saved = (cfg.AI_DRAFTING, cfg.ANTHROPIC_API_KEY, drafter._anthropic_client)
-        cfg.AI_DRAFTING = True
-        cfg.ANTHROPIC_API_KEY = "sk-test-not-real"
-        drafter._anthropic_client = (
+        # Member saves their own key (encrypted); stub the live client so no
+        # network call happens.
+        status, _, _, _ = self.request(
+            "PUT", "/api/ai/key", {"api_key": "sk-ant-not-real-123456"})
+        self.assertEqual(status, 200)
+        saved = drafter._make_client
+        drafter._make_client = lambda api_key, model: (
             lambda system, prompt: '{"subject":"Hi there","body":"A short body."}')
         try:
             status, body, _, _ = self.post(f"/api/messages/{mid}/draft", {})
@@ -1054,8 +1060,23 @@ class AIDraftEndpointTest(ServerTestBase):
             self.assertEqual(after["revision"], before["revision"])
             self.assertEqual(after["status"], "pending_approval")
         finally:
-            (cfg.AI_DRAFTING, cfg.ANTHROPIC_API_KEY,
-             drafter._anthropic_client) = saved
+            drafter._make_client = saved
+
+    def test_key_status_never_returns_plaintext(self):
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        self.request("PUT", "/api/ai/key",
+                     {"api_key": "sk-ant-not-real-998877", "model": "m"})
+        status, body, _, _ = self.get("/api/ai/key")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["configured"])
+        self.assertEqual(body["hint"], "8877")
+        self.assertNotIn("998877", json.dumps(body))
+        # Remove it again.
+        status, body, _, _ = self.request("DELETE", "/api/ai/key")
+        self.assertEqual(status, 200)
+        self.assertFalse(self.get("/api/ai/key")[1]["configured"])
 
 
 class MailboxEndpointTest(ServerTestBase):

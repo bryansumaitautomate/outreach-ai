@@ -34,7 +34,8 @@ async function api(path, opts = {}) {
 
 /* Signed-in member (null until /api/auth/me succeeds). */
 let ME = null;
-let AI_DRAFTING = false;  // set from /api/meta on boot; gates the AI draft button
+let AI_DRAFTING = false;  // true when THIS member has saved their own API key
+let AI_AVAILABLE = false; // server can store keys (encryption configured)
 let LIVE = false;         // set from /api/meta on boot; when true, drop "simulation" labels
 let MX_VERIFY = false;    // set from /api/meta on boot; true when DNS/MX checks are live
 
@@ -1496,6 +1497,35 @@ views.mailbox = async (el) => {
   const data = await api("/api/mailboxes");
   const cards = data.mailboxes.map(mailboxCard).join("") ||
     '<div class="empty"><div>No mailbox connected yet. Connect yours below to send from your own address.</div></div>';
+  const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
+  const aiModel = esc(ai.model || ai.default_model || "claude-sonnet-5-5");
+  const aiCard = `
+    <div class="card" id="aiCard">
+      <div class="card-head"><div class="grow"><h2>AI drafting (your API key)</h2>
+        <p class="card-sub">Let Claude write your campaign drafts. Your key is encrypted and
+        tied to your member account — it's never shown back, and every draft still goes through
+        your approval before it can send.</p></div></div>
+      ${!ai.available ? `<div class="notice warn"><svg viewBox="0 0 24 24" class="ic"><path d="M12 9v4m0 4h.01"/></svg>
+        <div>Key storage isn't configured on this server yet. Ask the operator to set an
+        encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
+      : ai.configured ? `
+        <p>✅ Configured — key ending <code>…${esc(ai.hint || "")}</code>, model <code>${aiModel}</code>${ai.updated_at ? ` · updated ${esc(ai.updated_at)}` : ""}.</p>
+        <div class="form-grid">
+          <div><label>Replace key</label><input type="password" id="ai_key" autocomplete="new-password" placeholder="sk-ant-… (leave blank to keep)"></div>
+          <div><label>Model</label><input type="text" id="ai_model" value="${aiModel}"></div>
+        </div>
+        <div class="rc-actions"><button class="btn primary" id="ai_save">Save changes</button>
+          <button class="btn danger" id="ai_remove">Remove key</button></div>`
+      : `
+        <div class="form-grid">
+          <div><label>Anthropic API key *</label><input type="password" id="ai_key" autocomplete="new-password" placeholder="sk-ant-…"></div>
+          <div><label>Model</label><input type="text" id="ai_model" value="${aiModel}" placeholder="claude-sonnet-5-5"></div>
+        </div>
+        <p class="form-hint">Get a key from the
+          <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic Console \u2197</a>.
+          You're billed by Anthropic for your own usage.</p>
+        <div class="rc-actions"><button class="btn primary" id="ai_save">Save key</button></div>`}
+    </div>`;
 
   el.innerHTML = `
     <div class="page-head">
@@ -1510,6 +1540,8 @@ views.mailbox = async (el) => {
     </div>
 
     <div id="mbxList">${cards}</div>
+
+    ${aiCard}
 
     <div class="card">
       <div class="card-head"><div class="grow"><h2>Connect a mailbox</h2>
@@ -1555,6 +1587,36 @@ views.mailbox = async (el) => {
     try {
       await api("/api/mailboxes", {body});
       toast("Mailbox connected — now verify SMTP and IMAP", "ok");
+      views.mailbox(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+
+  // AI key: save / remove (bring-your-own-key, encrypted; never shown back)
+  if ($("#ai_save")) $("#ai_save").addEventListener("click", async () => {
+    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
+    const model = ($("#ai_model") && $("#ai_model").value.trim()) || "";
+    if (!key && !ai.configured) return toast("Enter your API key", "bad");
+    if (!key && ai.configured) {
+      // Only changing the model: re-send requires a key, so update model via
+      // a no-key path is not allowed; ask for the key to re-save.
+      return toast("Enter the key again to save changes (it's write-only)", "bad");
+    }
+    try {
+      await api("/api/ai/key", {method: "PUT", body: {api_key: key, model: model || undefined}});
+      await refreshAiStatus();
+      toast("AI key saved — AI drafting is on for your account", "ok");
+      views.mailbox(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
+    if (!(await confirmDialog(
+          "Remove your saved AI key? AI drafting turns off for your account; "
+          + "your campaigns and template drafts are unaffected.",
+          {title: "Remove AI key", confirmLabel: "Remove", danger: true}))) return;
+    try {
+      await api("/api/ai/key", {method: "DELETE"});
+      await refreshAiStatus();
+      toast("AI key removed", "ok");
       views.mailbox(el);
     } catch (e) { toast(e.message, "bad"); }
   });
@@ -1835,8 +1897,10 @@ views.guide = async (el) => {
       You can also tick <strong>“✨ Write each draft with AI”</strong> in the picker to
       have Claude write each one — they still land in the review queue for your
       approval, exactly like template drafts.` : `
-      <em>AI drafting (have Claude write each email) is available when the operator
-      enables it on the server.</em>`}
+      <em>Want Claude to write each email? Add your own Anthropic API key under
+      <a href="#/mailbox">My Mailbox → AI drafting</a> — then a “✨ Write each draft
+      with AI” option appears in the picker. Your key is encrypted and you're billed
+      by Anthropic for your own usage.</em>`}
       You can edit any draft on the review screen before approving.</p>
 
       <h2>Simulate vs. live</h2>
@@ -2350,10 +2414,19 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
   location.hash = "#/login";
 });
 
+// AI drafting is per-member: enabled only when THIS member has saved a key.
+async function refreshAiStatus() {
+  try {
+    const s = await api("/api/ai/key");
+    AI_DRAFTING = !!s.configured;
+    AI_AVAILABLE = AI_AVAILABLE || !!s.available;
+  } catch { AI_DRAFTING = false; }
+}
+
 (async function boot() {
   try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
-  try { const meta = await api("/api/meta"); AI_DRAFTING = !!meta.ai_drafting; LIVE = !!meta.send_live; MX_VERIFY = !!meta.mx_verification; }
-  catch { AI_DRAFTING = false; LIVE = false; MX_VERIFY = false; }
+  try { const meta = await api("/api/meta"); AI_AVAILABLE = !!meta.ai_available; LIVE = !!meta.send_live; MX_VERIFY = !!meta.mx_verification; }
+  catch { AI_AVAILABLE = false; LIVE = false; MX_VERIFY = false; }
   // A member with a verified mailbox can really send, regardless of the env
   // switch — so drop the "simulation" labels for them too.
   if (ME) {
@@ -2361,6 +2434,7 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
       const mbx = (await api("/api/mailboxes")).mailboxes || [];
       if (mbx.some((m) => m.smtp_verified_at)) LIVE = true;
     } catch { /* ignore */ }
+    await refreshAiStatus();
   }
   syncModeChip();
   syncUserChip();

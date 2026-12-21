@@ -69,14 +69,14 @@ def opt_int(body: dict, key: str, lo: int = 0, hi: int = 100000) -> int | None:
 # ---- handlers ---------------------------------------------------------------
 
 def meta(conn, params, body):
-    from . import __version__, personalize, verify, mailer, drafter, dns_checks
+    from . import __version__, personalize, verify, mailer, dns_checks, secrets
     live = mailer.is_live()
     mx = dns_checks.available()
     return 200, {
         "app": "Outreach (local-first workspace)",
         "version": __version__,
         "send_live": live,
-        "ai_drafting": drafter.is_enabled(),
+        "ai_available": secrets.available(),
         "mx_verification": mx,
         "disclaimers": {
             "sending": (
@@ -467,7 +467,7 @@ def campaign_review(conn, params, body, campaign_id: int):
                                 and len(ids) <= 5000):
         raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
     from . import drafter
-    use_ai = bool(body.get("use_ai")) and drafter.is_enabled()
+    use_ai = bool(body.get("use_ai")) and drafter.is_enabled(conn)
     try:
         drafted = models.generate_messages(conn, campaign_id, contact_ids=ids,
                                            step_number=step, use_ai=use_ai)
@@ -493,7 +493,7 @@ def campaign_review(conn, params, body, campaign_id: int):
         "from_name": campaign.get("from_name") or "",
         "from_email": campaign.get("from_email") or "",
         "drafted": drafted.get("created", 0),
-        "ai_enabled": drafter.is_enabled(),
+        "ai_enabled": drafter.is_enabled(conn),
         "ai_written": drafted.get("ai_written", 0),
         "ai_failed": drafted.get("ai_failed", 0),
         "items": items,
@@ -668,10 +668,38 @@ def message_update(conn, params, body, message_id: int):
     return 200, {"ok": True}
 
 
+def ai_key_get(conn, params, body):
+    """Display-safe status of the acting member's AI key — never the plaintext."""
+    from . import drafter
+    return 200, drafter.key_status(conn, models.current_actor())
+
+
+def ai_key_set(conn, params, body):
+    """Store the acting member's own Anthropic API key (encrypted). The key is
+    write-only: it is never returned by any endpoint."""
+    from . import drafter
+    key = opt_str(body, "api_key")
+    if not key:
+        raise ApiError(400, "'api_key' is required")
+    model = opt_str(body, "model")
+    try:
+        drafter.set_key(conn, models.current_actor(), key, model=model or None)
+    except drafter.DraftError as e:
+        raise ApiError(400, str(e))
+    return 200, drafter.key_status(conn, models.current_actor())
+
+
+def ai_key_delete(conn, params, body):
+    """Remove the acting member's stored AI key."""
+    from . import drafter
+    drafter.clear_key(conn, models.current_actor())
+    return 200, {"ok": True, "configured": False}
+
+
 def message_draft(conn, params, body, message_id: int):
-    """Suggest a subject/body for a draft with AI. Returns the suggestion only
-    — it is NOT saved and NOT approved. Saving is the operator's existing edit,
-    which bumps the revision and clears approval (fresh approval required)."""
+    """Suggest a subject/body for a draft with AI, using the acting member's own
+    key. Returns the suggestion only — NOT saved and NOT approved. Saving is the
+    operator's existing edit, which bumps the revision and clears approval."""
     from . import drafter
     if models.get_message(conn, message_id) is None:
         raise ApiError(404, "message not found")
@@ -679,10 +707,11 @@ def message_draft(conn, params, body, message_id: int):
         suggestion = drafter.draft_for_message(conn, message_id)
     except drafter.DraftError as e:
         msg = str(e)
-        # disabled / not-configured is a client problem (400); a model/network
+        # A key/config problem is the client's to fix (400); a model/network
         # failure is upstream (502). Nothing is ever saved on error.
-        raise ApiError(400 if "disabled" in msg or "not found" in msg else 502,
-                       msg)
+        client_problem = any(s in msg for s in
+                             ("API key", "not found", "not configured", "encryption"))
+        raise ApiError(400 if client_problem else 502, msg)
     return 200, {"message_id": message_id, "suggestion": suggestion}
 
 
