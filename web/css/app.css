@@ -412,6 +412,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 14px; }
 .form-grid > div { min-width: 0; }
 .form-sub { font-size: 13px; color: var(--text-dim); margin: 16px 0 2px; font-weight: 600; }
+.form-hint { font-size: 12.5px; color: var(--text-dim); margin: 6px 0 0; line-height: 1.5; }
+.form-hint a { color: var(--accent); font-weight: 600; text-decoration: none; white-space: nowrap; }
+.form-hint a:hover { text-decoration: underline; }
 .mbx-card { margin-bottom: 12px; }
 .mbx-test { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
 label.chk { display: flex; align-items: flex-start; gap: 8px; color: var(--text);

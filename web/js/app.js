@@ -1203,6 +1203,8 @@ views.mailbox = async (el) => {
         <div><label>SMTP username</label><input type="text" id="mb_smtpuser" placeholder="defaults to From email"></div>
         <div><label>App password *</label><input type="password" id="mb_smtppass" autocomplete="new-password"></div>
       </div>
+      <p class="form-hint">Gmail / Workspace needs an <strong>app password</strong>, not your normal password (2-Step Verification must be on).
+        <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">Create an app password \u2197</a></p>
       <h3 class="form-sub">Replies &amp; bounces (IMAP)</h3>
       <div class="form-grid">
         <div><label>IMAP host</label><input type="text" id="mb_imaphost" value="imap.gmail.com"></div>
