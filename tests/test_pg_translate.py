@@ -1,0 +1,71 @@
+"""Tests for the SQLite->PostgreSQL SQL translation layer (outreach.pg).
+
+These run WITHOUT a live Postgres: they exercise pg.translate() directly, the
+pure function every statement passes through on the PG backend. This is the
+layer that let an `IFNULL(...)` (SQLite-only; Postgres uses COALESCE) reach
+Supabase and 500 the "Add company" endpoint, because the whole test suite
+otherwise runs on SQLite where IFNULL is native.
+"""
+import pathlib
+import re
+import unittest
+
+from outreach import pg
+
+
+class TranslateTest(unittest.TestCase):
+    def test_ifnull_becomes_coalesce(self):
+        self.assertEqual(
+            pg.translate("SELECT IFNULL(domain, '') FROM companies"),
+            "SELECT COALESCE(domain, '') FROM companies",
+        )
+
+    def test_ifnull_case_and_spacing_insensitive(self):
+        for src in ("ifnull(x,'')", "IfNull (x,'')", "IFNULL  (x,'')"):
+            self.assertNotIn("null(", pg.translate(src).lower()
+                             .replace("coalesce", ""))
+            self.assertIn("COALESCE(", pg.translate(src))
+
+    def test_nested_and_repeated_ifnull(self):
+        out = pg.translate(
+            "WHERE name=? AND IFNULL(domain,'')=IFNULL(?, '') "
+            "AND lower(IFNULL(ct.email,''))=?")
+        self.assertNotIn("IFNULL", out.upper())
+        self.assertEqual(out.count("COALESCE("), 3)
+        self.assertEqual(out.count("%s"), 3)   # ? -> %s too
+
+    def test_qmark_to_placeholder(self):
+        self.assertEqual(pg.translate("SELECT * FROM t WHERE a=? AND b=?"),
+                         "SELECT * FROM t WHERE a=%s AND b=%s")
+
+    def test_insert_or_ignore(self):
+        out = pg.translate("INSERT OR IGNORE INTO t (a) VALUES (?)")
+        self.assertIn("INSERT INTO t", out)
+        self.assertIn("ON CONFLICT DO NOTHING", out)
+
+    def test_datetime_now_translated(self):
+        out = pg.translate("datetime('now','-13 days')")
+        self.assertNotIn("datetime(", out)      # became to_char(... )
+
+
+class NoSqliteOnlyFuncReachesPostgresTest(unittest.TestCase):
+    """Guard: every SQL function literal in the data layer must survive
+    translation into something Postgres understands. Specifically, no IFNULL
+    may remain after translate(). Scans the real source so a newly-added query
+    using IFNULL fails here instead of in production."""
+
+    def test_no_ifnull_survives_translation_of_models(self):
+        src = (pathlib.Path(__file__).resolve().parent.parent
+               / "outreach" / "models.py").read_text(encoding="utf-8")
+        # Pull out every single/double/triple quoted string literal, which is
+        # where SQL lives, then translate each and assert no IFNULL( remains.
+        literals = re.findall(r'"""(.*?)"""|"([^"]*)"|\'([^\']*)\'', src, re.S)
+        flat = " ".join(part for tup in literals for part in tup)
+        self.assertIn("IFNULL", flat.upper(),
+                      "sanity: models.py should contain IFNULL in SQL")
+        self.assertNotIn("IFNULL(", pg.translate(flat).upper(),
+                         "an IFNULL( would reach Postgres untranslated")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -115,6 +115,8 @@ def translate(sql: str) -> str:
         and bool(re.search(r"INSERT\s+OR\s+IGNORE", sql, re.IGNORECASE))
     # datetime('now' [, modifiers]) and datetime(expr)
     out = _DATETIME_CALL_RE.sub(_sub_datetime, out)
+    # IFNULL(a, b) is SQLite-only; Postgres spells it COALESCE(a, b).
+    out = re.sub(r"\bIFNULL\s*\(", "COALESCE(", out, flags=re.IGNORECASE)
     # placeholders
     out = _qmark_to_pct(out)
     if insert_or_ignore:
