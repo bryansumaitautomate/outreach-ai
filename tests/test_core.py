@@ -791,6 +791,66 @@ class ModelsTest(unittest.TestCase):
         self.assertIn("simulated", m["notice"])
 
 
+class LiveSendTest(unittest.TestCase):
+    """The real-send path: run_send_simulation(send_fn=...) transmits BEFORE
+    marking sent, and holds the message on failure. No SMTP is contacted — a
+    fake send_fn stands in for the mailer, so the same safety gates are
+    exercised without touching the network."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _approved(self):
+        cid = models.upsert_company(self.conn, {"name": "A Co", "domain": "a.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "One",
+                                          "email": "one@a.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": "C", "quiet_start": "00:00", "quiet_end": "00:00",
+            "from_name": "Sender", "from_email": "me@a.example"})
+        models.set_steps(self.conn, camp,
+                         [{"subject": "Hi {{first_name}}", "body": "Body"}])
+        models.generate_messages(self.conn, camp)
+        mid = models.list_messages(self.conn, campaign_id=camp)[0]["id"]
+        models.approve_message(self.conn, mid, 1, "one@a.example")
+        return camp, mid
+
+    def test_live_send_transmits_then_marks_sent(self):
+        camp, mid = self._approved()
+        calls = []
+        def fake_send(to, subject, body, from_email, from_name):
+            calls.append((to, subject, body, from_email, from_name))
+        r = models.run_send_simulation(self.conn, camp, send_fn=fake_send)
+        self.assertEqual(r["sent"], 1)
+        self.assertFalse(r["simulated"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "one@a.example")   # bound recipient
+        self.assertEqual(calls[0][3], "me@a.example")    # campaign from_email
+        self.assertEqual(calls[0][4], "Sender")          # from_name
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+
+    def test_send_failure_holds_message_not_sent(self):
+        camp, mid = self._approved()
+        def boom(*a, **k):
+            raise RuntimeError("smtp down")
+        r = models.run_send_simulation(self.conn, camp, send_fn=boom)
+        self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["held"].get("send_error"), 1)
+        # Never marked sent on failure — stays approved for a later retry.
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+
+    def test_default_pass_is_simulation(self):
+        camp, mid = self._approved()
+        r = models.run_send_simulation(self.conn, camp)  # no send_fn
+        self.assertEqual(r["sent"], 1)
+        self.assertTrue(r["simulated"])
+
+    def test_mailer_off_without_config(self):
+        from outreach import mailer, config
+        if not (config.SMTP_HOST and config.SMTP_FROM):
+            self.assertFalse(mailer.is_configured())
+            self.assertFalse(mailer.is_live())
+
+
 class SimulationConcurrencyTest(unittest.TestCase):
     def test_config_change_blocked_during_pass(self):
         """The simulation holds the write lock: a concurrent configuration

@@ -69,13 +69,20 @@ def opt_int(body: dict, key: str, lo: int = 0, hi: int = 100000) -> int | None:
 # ---- handlers ---------------------------------------------------------------
 
 def meta(conn, params, body):
-    from . import __version__, personalize, verify
+    from . import __version__, personalize, verify, mailer
+    live = mailer.is_live()
     return 200, {
         "app": "Outreach (local-first workspace)",
         "version": __version__,
+        "send_live": live,
         "disclaimers": {
-            "sending": "No email is sent. Dispatch is a clearly labeled local "
-                       "simulation so the workflow can be exercised safely.",
+            "sending": (
+                "LIVE sending is ENABLED — approved messages are actually sent "
+                "over SMTP. Every send still passes approval, recipient binding, "
+                "suppression, daily limits and quiet hours."
+                if live else
+                "No email is sent. Dispatch is a clearly labeled local "
+                "simulation so the workflow can be exercised safely."),
             "verification": "Email checks are syntax-only heuristics. "
                             "Deliverability is NOT verified (no network).",
             "data": "All sample data is synthetic. Metrics reflect local data only.",
@@ -362,6 +369,33 @@ def campaign_simulate_send(conn, params, body, campaign_id: int):
     models.log_event(conn, "send_simulated",
                      f"campaign {campaign_id}: {result['sent']} simulated send(s)",
                      entity=f"campaign:{campaign_id}", meta={"simulated": True})
+    return 200, result
+
+
+def campaign_send(conn, params, body, campaign_id: int):
+    """Live send: actually transmits approved messages over SMTP.
+
+    Refused with a clear error unless live sending is BOTH configured (SMTP
+    host + from address) AND explicitly enabled (OUTREACH_SEND_LIVE). Every
+    other safeguard — approval evidence, recipient binding, suppression,
+    daily limit, quiet hours — is enforced by the same dispatch pass as the
+    simulation; only messages that pass all of them are sent.
+    """
+    from . import mailer
+    if not mailer.is_configured():
+        raise ApiError(400, "live sending is not configured — set OUTREACH_SMTP_HOST "
+                            "and OUTREACH_SMTP_FROM (and credentials) first")
+    if not mailer.is_live():
+        raise ApiError(400, "live sending is configured but OFF — set "
+                            "OUTREACH_SEND_LIVE=1 to enable real sending")
+    try:
+        result = models.run_send_simulation(conn, campaign_id, send_fn=mailer.send)
+    except KeyError:
+        raise ApiError(404, "campaign not found")
+    result["note"] = (f"LIVE — {result['sent']} message(s) were actually sent over SMTP.")
+    models.log_event(conn, "send_live",
+                     f"campaign {campaign_id}: {result['sent']} live send(s)",
+                     entity=f"campaign:{campaign_id}", meta={"simulated": False})
     return 200, result
 
 

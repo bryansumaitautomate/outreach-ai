@@ -764,8 +764,16 @@ def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
     return cur.rowcount == 1
 
 
-def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> dict:
-    """Simulate a send pass honoring all safeguards. Sends nothing externally.
+def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
+                        send_fn=None) -> dict:
+    """Run a dispatch pass honoring all safeguards.
+
+    When ``send_fn`` is None (the default) nothing goes on the wire — this is
+    the labeled simulation. When a ``send_fn(to_email, subject, body,
+    from_email, from_name)`` is supplied (live sending), each message that
+    passes every gate is actually sent BEFORE it is marked 'sent'; if the send
+    raises, the message is held (never marked sent) and counted under
+    'send_error'. All policy below is identical in both modes.
 
     Concurrency: the whole pass runs inside one atomic unit on this
     connection. The candidate snapshot includes approval evidence
@@ -805,10 +813,12 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> 
             (campaign_id, today),
         ).fetchone()[0]
 
-        # Snapshot includes the evidence the scheduler requires.
+        # Snapshot includes the evidence the scheduler requires, plus the
+        # rendered subject/body needed to actually transmit in live mode.
         msgs = conn.execute(
             "SELECT m.id, m.status, m.approved_at, m.approved_recipient, "
-            "       m.revision, m.scheduled_at, ct.email AS email "
+            "       m.revision, m.scheduled_at, m.subject, m.body, "
+            "       ct.email AS email "
             "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
             "WHERE m.campaign_id=? AND m.status IN "
             "('approved','scheduled','pending_approval')",
@@ -837,14 +847,30 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None) -> 
             if m.get("approved_recipient") != (m.get("email") or "").strip().lower():
                 held["recipient_changed"] = held.get("recipient_changed", 0) + 1
                 continue
+            # Live mode: actually transmit BEFORE marking sent. A failure
+            # holds the message (never marked) and is counted, so a send that
+            # didn't happen can never look dispatched. (Network I/O here is
+            # done under the pass's write lock; acceptable at low volume, and
+            # a background worker will later move sending off this path.)
+            if send_fn is not None:
+                try:
+                    send_fn(m["approved_recipient"], m.get("subject") or "",
+                            m.get("body") or "",
+                            campaign.get("from_email"), campaign.get("from_name"))
+                except Exception as e:  # mailer raises MailerError; stay defensive
+                    held["send_error"] = held.get("send_error", 0) + 1
+                    log_event(conn, "message_send_failed",
+                              entity=f"message:{d.message_id}",
+                              meta={"error": str(e)[:300]})
+                    continue
             if _mark_simulated_sent(conn, d.message_id, m["status"],
                                     m["revision"], when_iso):
                 log_event(conn, "message_sent", entity=f"message:{d.message_id}",
-                          meta={"simulated": True})
+                          meta={"simulated": send_fn is None})
                 sent += 1
             else:
                 held["stale_state"] = held.get("stale_state", 0) + 1
-    return {"sent": sent, "held": held, "simulated": True}
+    return {"sent": sent, "held": held, "simulated": send_fn is None}
 
 
 # --------------------------------------------------------------------------

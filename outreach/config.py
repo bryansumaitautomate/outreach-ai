@@ -50,6 +50,23 @@ PUBLIC = os.environ.get("OUTREACH_PUBLIC", "").strip() not in ("", "0", "false",
 ALLOWED_HOSTS = {h.strip().lower() for h in
                  os.environ.get("OUTREACH_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
+# --- Real email sending (SMTP) ------------------------------------------
+# Off by default: dispatch stays a labeled simulation unless live sending is
+# BOTH configured (an SMTP host + a from address) AND explicitly switched on
+# (OUTREACH_SEND_LIVE truthy). This preserves the app's "nothing sends by
+# accident" invariant; approval-by-default still gates every message.
+#   security: starttls (default, port 587) | ssl (port 465) | none
+SMTP_HOST = os.environ.get("OUTREACH_SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("OUTREACH_SMTP_PORT", "587") or "587")
+SMTP_USER = os.environ.get("OUTREACH_SMTP_USER", "").strip()
+SMTP_PASSWORD = os.environ.get("OUTREACH_SMTP_PASSWORD", "")
+SMTP_FROM = os.environ.get("OUTREACH_SMTP_FROM", "").strip()
+SMTP_FROM_NAME = os.environ.get("OUTREACH_SMTP_FROM_NAME", "").strip()
+SMTP_SECURITY = (os.environ.get("OUTREACH_SMTP_SECURITY", "starttls").strip().lower()
+                 or "starttls")
+SMTP_TIMEOUT = int(os.environ.get("OUTREACH_SMTP_TIMEOUT", "30") or "30")
+SEND_LIVE = os.environ.get("OUTREACH_SEND_LIVE", "").strip() not in ("", "0", "false", "no")
+
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {
