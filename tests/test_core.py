@@ -1029,6 +1029,104 @@ class DeliveryEventTest(unittest.TestCase):
         self.assertEqual(worker.run_once(self.conn, live=False)["sent"], 0)
 
 
+class DrafterTest(unittest.TestCase):
+    """AI drafting with a mocked client and synthetic data. It only suggests —
+    it never saves or approves — and a saved suggestion forces fresh approval."""
+
+    def setUp(self):
+        from outreach import config as cfg
+        self.conn = make_conn()
+        self.cfg = cfg
+        self._saved = {k: getattr(cfg, k)
+                       for k in ("AI_DRAFTING", "ANTHROPIC_API_KEY")}
+        cfg.AI_DRAFTING = True
+        cfg.ANTHROPIC_API_KEY = "sk-test-not-real"
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(self.cfg, k, v)
+
+    def _draft_message(self):
+        cid = models.upsert_company(self.conn, {"name": "Acme",
+                                                "domain": "acme.example",
+                                                "industry": "SaaS"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "Dana",
+                                          "title": "VP Eng",
+                                          "email": "dana@acme.example"})
+        camp = models.create_campaign(self.conn, {"name": "Q1 push",
+                                                  "description": "introduce our API"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        return models.list_messages(self.conn, campaign_id=camp)[0]["id"]
+
+    def test_mock_client_suggests_subject_and_body(self):
+        from outreach import drafter
+        mid = self._draft_message()
+        seen = {}
+
+        def client(system, prompt):
+            seen["system"], seen["prompt"] = system, prompt
+            return '{"subject":"Quick question, Dana","body":"Hi Dana, saw Acme..."}'
+
+        s = drafter.draft_for_message(self.conn, mid, client=client)
+        self.assertEqual(s["subject"], "Quick question, Dana")
+        self.assertIn("Hi Dana", s["body"])
+        # Synthetic context reached the prompt.
+        self.assertIn("Dana", seen["prompt"])
+        self.assertIn("Acme", seen["prompt"])
+        self.assertIn("Q1 push", seen["prompt"])      # campaign context
+        self.assertIn("VP Eng", seen["prompt"])        # title context
+
+    def test_tolerates_code_fenced_json(self):
+        from outreach import drafter
+        mid = self._draft_message()
+        s = drafter.draft_for_message(self.conn, mid, client=lambda sy, p:
+            '```json\n{"subject":"Hi","body":"Body here."}\n```')
+        self.assertEqual(s["subject"], "Hi")
+        self.assertEqual(s["body"], "Body here.")
+
+    def test_does_not_save_or_approve(self):
+        from outreach import drafter
+        mid = self._draft_message()
+        before = models.get_message(self.conn, mid)
+        drafter.draft_for_message(self.conn, mid,
+                                  client=lambda sy, p: '{"subject":"X","body":"Y"}')
+        after = models.get_message(self.conn, mid)
+        self.assertEqual(after["subject"], before["subject"])   # unchanged
+        self.assertEqual(after["revision"], before["revision"])  # no bump
+        self.assertEqual(after["status"], "pending_approval")
+
+    def test_saving_suggestion_requires_fresh_approval(self):
+        mid = self._draft_message()
+        m = models.get_message(self.conn, mid)
+        models.approve_message(self.conn, mid, m["revision"], "dana@acme.example")
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+        # The operator saves the AI suggestion through the normal edit path.
+        m = models.get_message(self.conn, mid)
+        models.update_message_content(self.conn, mid, "New subject",
+                                      "New body from AI", m["revision"])
+        after = models.get_message(self.conn, mid)
+        self.assertEqual(after["status"], "pending_approval")  # must re-approve
+        self.assertIsNone(after["approved_at"])
+        self.assertIsNone(after["approved_recipient"])
+        self.assertEqual(after["revision"], m["revision"] + 1)
+
+    def test_disabled_flag_raises(self):
+        from outreach import drafter
+        self.cfg.AI_DRAFTING = False
+        mid = self._draft_message()
+        with self.assertRaises(drafter.DraftError):
+            drafter.draft_for_message(self.conn, mid,
+                                      client=lambda sy, p: '{"subject":"a","body":"b"}')
+
+    def test_unparseable_output_raises(self):
+        from outreach import drafter
+        mid = self._draft_message()
+        with self.assertRaises(drafter.DraftError):
+            drafter.draft_for_message(self.conn, mid,
+                                      client=lambda sy, p: "sorry, no json here")
+
+
 def _raw_email(headers, body="hello there"):
     h = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     return (h + "\r\n" + body).encode("utf-8")

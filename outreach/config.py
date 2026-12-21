@@ -104,6 +104,17 @@ IMAP_PASSWORD = os.environ.get("OUTREACH_IMAP_PASSWORD", "")
 IMAP_MAILBOX = os.environ.get("OUTREACH_IMAP_MAILBOX", "INBOX").strip() or "INBOX"
 IMAP_SECURITY = os.environ.get("OUTREACH_IMAP_SECURITY", "ssl").strip() or "ssl"
 
+# AI drafting (Anthropic). OFF by default: it suggests a subject/body in the
+# editor and NEVER saves or approves. Requires BOTH the flag AND an API key.
+# See outreach/drafter.py.
+AI_DRAFTING = os.environ.get("OUTREACH_AI_DRAFTING", "").strip() not in (
+    "", "0", "false", "no")
+ANTHROPIC_API_KEY = (os.environ.get("OUTREACH_ANTHROPIC_API_KEY", "").strip()
+                     or os.environ.get("ANTHROPIC_API_KEY", "").strip())
+AI_MODEL = os.environ.get("OUTREACH_AI_MODEL", "").strip() or "claude-sonnet-5-5"
+AI_MAX_TOKENS = int(os.environ.get("OUTREACH_AI_MAX_TOKENS", "1024") or "1024")
+AI_TIMEOUT = int(os.environ.get("OUTREACH_AI_TIMEOUT", "30") or "30")
+
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {

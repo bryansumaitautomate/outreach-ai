@@ -931,5 +931,43 @@ class ReadinessEndpointTest(ServerTestBase):
         self.assertEqual(body["checks"]["smtp"]["status"], "needs_setup")
 
 
+class AIDraftEndpointTest(ServerTestBase):
+    """POST /api/messages/{id}/draft suggests via AI. Disabled by default
+    (400); when enabled (mocked client) it returns a suggestion and saves
+    nothing."""
+
+    def _a_message_id(self):
+        self.post("/api/reseed", {})
+        self.post("/api/campaigns/1/generate", {})
+        _, d, _, _ = self.get("/api/messages?status=pending_approval&campaign_id=1")
+        return d["messages"][0]["id"]
+
+    def test_disabled_returns_400(self):
+        mid = self._a_message_id()
+        status, _, _, _ = self.post(f"/api/messages/{mid}/draft", {})
+        self.assertEqual(status, 400)
+
+    def test_enabled_returns_suggestion_without_saving(self):
+        from outreach import config as cfg, drafter
+        mid = self._a_message_id()
+        before = self.get(f"/api/messages/{mid}")[1]
+        saved = (cfg.AI_DRAFTING, cfg.ANTHROPIC_API_KEY, drafter._anthropic_client)
+        cfg.AI_DRAFTING = True
+        cfg.ANTHROPIC_API_KEY = "sk-test-not-real"
+        drafter._anthropic_client = (
+            lambda system, prompt: '{"subject":"Hi there","body":"A short body."}')
+        try:
+            status, body, _, _ = self.post(f"/api/messages/{mid}/draft", {})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["suggestion"]["subject"], "Hi there")
+            after = self.get(f"/api/messages/{mid}")[1]
+            self.assertEqual(after["subject"], before["subject"])     # NOT saved
+            self.assertEqual(after["revision"], before["revision"])
+            self.assertEqual(after["status"], "pending_approval")
+        finally:
+            (cfg.AI_DRAFTING, cfg.ANTHROPIC_API_KEY,
+             drafter._anthropic_client) = saved
+
+
 if __name__ == "__main__":
     unittest.main()

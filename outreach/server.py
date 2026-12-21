@@ -61,6 +61,7 @@ ROUTES = [
     ("GET",    r"^/api/messages$", api.messages_list),
     ("GET",    r"^/api/messages/(?P<message_id>\d+)$", api.message_get),
     ("PUT",    r"^/api/messages/(?P<message_id>\d+)$", api.message_update),
+    ("POST",   r"^/api/messages/(?P<message_id>\d+)/draft$", api.message_draft),
     ("POST",   r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$",
      None),  # handled specially below
     ("GET",    r"^/api/suppressions$", api.suppressions_list),

@@ -69,12 +69,13 @@ def opt_int(body: dict, key: str, lo: int = 0, hi: int = 100000) -> int | None:
 # ---- handlers ---------------------------------------------------------------
 
 def meta(conn, params, body):
-    from . import __version__, personalize, verify, mailer
+    from . import __version__, personalize, verify, mailer, drafter
     live = mailer.is_live()
     return 200, {
         "app": "Outreach (local-first workspace)",
         "version": __version__,
         "send_live": live,
+        "ai_drafting": drafter.is_enabled(),
         "disclaimers": {
             "sending": (
                 "LIVE sending is ENABLED — approved messages are actually sent "
@@ -436,6 +437,24 @@ def message_update(conn, params, body, message_id: int):
     except models.StaleReviewError as e:
         raise ApiError(409, str(e))
     return 200, {"ok": True}
+
+
+def message_draft(conn, params, body, message_id: int):
+    """Suggest a subject/body for a draft with AI. Returns the suggestion only
+    — it is NOT saved and NOT approved. Saving is the operator's existing edit,
+    which bumps the revision and clears approval (fresh approval required)."""
+    from . import drafter
+    if models.get_message(conn, message_id) is None:
+        raise ApiError(404, "message not found")
+    try:
+        suggestion = drafter.draft_for_message(conn, message_id)
+    except drafter.DraftError as e:
+        msg = str(e)
+        # disabled / not-configured is a client problem (400); a model/network
+        # failure is upstream (502). Nothing is ever saved on error.
+        raise ApiError(400 if "disabled" in msg or "not found" in msg else 502,
+                       msg)
+    return 200, {"message_id": message_id, "suggestion": suggestion}
 
 
 def _message_action(conn, message_id: int, action: str, body: dict):

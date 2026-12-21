@@ -34,6 +34,7 @@ async function api(path, opts = {}) {
 
 /* Signed-in member (null until /api/auth/me succeeds). */
 let ME = null;
+let AI_DRAFTING = false;  // set from /api/meta on boot; gates the AI draft button
 
 function toast(msg, kind = "") {
   const el = document.createElement("div");
@@ -1041,6 +1042,7 @@ function reviewCard(m, section, evidenceHeldFlag, changed) {
       <label>Subject</label><input type="text" maxlength="500" data-edit-subject value="${esc(m.subject)}">
       <label>Body</label><textarea data-edit-body rows="7">${esc(m.body)}</textarea>
       <div class="rc-actions">
+        ${AI_DRAFTING ? '<button class="btn sm" data-act="ai-draft" title="Suggest a subject and body with Claude. It fills the editor only — you still Save, which requires fresh approval.">Draft with AI</button>' : ""}
         <button class="btn sm primary" data-act="save-edit">Save changes</button>
         <button class="btn sm" data-act="cancel-edit">Cancel</button>
       </div>
@@ -1071,6 +1073,17 @@ function bindReviewCards(el) {
       try {
         if (act === "edit" || act === "cancel-edit") {
           card.querySelector(".edit-area").classList.toggle("open", act === "edit");
+          return;
+        }
+        if (act === "ai-draft") {
+          const old = b.textContent; b.disabled = true; b.textContent = "Drafting…";
+          try {
+            const r = await api(`/api/messages/${mid}/draft`, {body: {}});
+            card.querySelector("[data-edit-subject]").value = r.suggestion.subject;
+            card.querySelector("[data-edit-body]").value = r.suggestion.body;
+            toast("AI suggestion inserted — review, then Save (re-approval required)", "ok");
+          } catch (e) { toast(e.message, "bad"); }
+          finally { b.disabled = false; b.textContent = old; }
           return;
         }
         if (act === "save-edit") {
@@ -1629,6 +1642,7 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
 
 (async function boot() {
   try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
+  try { AI_DRAFTING = !!(await api("/api/meta")).ai_drafting; } catch { AI_DRAFTING = false; }
   syncUserChip();
   navigate();
   if (ME) refreshReviewBadge();
