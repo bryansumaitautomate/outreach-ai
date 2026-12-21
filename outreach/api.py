@@ -461,14 +461,22 @@ def campaign_review(conn, params, body, campaign_id: int):
     if not campaign:
         raise ApiError(404, "campaign not found")
     step = opt_int(body, "step_number", lo=1, hi=10) or 1
+    ids = body.get("contact_ids")
+    if ids is not None and not (isinstance(ids, list)
+                                and all(isinstance(i, int) for i in ids)
+                                and len(ids) <= 5000):
+        raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
     try:
-        drafted = models.generate_messages(conn, campaign_id, step_number=step)
+        drafted = models.generate_messages(conn, campaign_id,
+                                           contact_ids=ids, step_number=step)
     except ValueError as e:
         raise ApiError(400, str(e))
+    sel = set(ids) if ids is not None else None
     msgs = models.list_messages(conn, campaign_id=campaign_id, limit=100000)
     reviewable = [m for m in msgs
                   if m["status"] in ("pending_approval", "approved")
-                  and (m.get("step_number") == step)]
+                  and (m.get("step_number") == step)
+                  and (sel is None or m.get("contact_id") in sel)]
     items = [{
         "id": m["id"],
         "revision": m["revision"],

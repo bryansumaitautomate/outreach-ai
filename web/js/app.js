@@ -820,15 +820,89 @@ views.campaigns = async (el) => {
   }));
 };
 
-// One-screen review: auto-drafts eligible contacts, shows exact sender /
-// recipient / subject / body per email, then one click approves & sends (or
-// simulates) the selected batch. Anything edited after this screen opened is
-// held server-side (revision+recipient binding); opt-outs, quiet hours and
-// daily limits still apply in the send pass.
+// Step 1: pick which contacts get this campaign (all selected by default).
 async function reviewAndSend(campaignId) {
-  let data;
-  try { data = await api(`/api/campaigns/${campaignId}/review`, { body: {} }); }
+  let contacts;
+  try { contacts = (await api("/api/contacts")).contacts || []; }
   catch (e) { return toast(e.message, "bad"); }
+  const eligible = contacts.filter((c) => (c.email || "").trim());
+  if (!eligible.length) {
+    openModal("Choose contacts", `
+      <p style="line-height:1.5">No contacts with an email address yet. Add some
+      (and give this campaign a step), then try again.</p>
+      <div class="modal-actions"><button class="btn" id="pk_close">Close</button></div>`);
+    return $("#pk_close").addEventListener("click", closeModal);
+  }
+  const row = (c) => `
+    <label class="pk-row" data-hay="${esc(((c.first_name||"")+" "+(c.last_name||"")+" "+(c.email||"")+" "+(c.company_name||"")).toLowerCase())}"
+           style="display:flex;gap:10px;align-items:center;padding:7px 8px;border-bottom:1px solid var(--line);cursor:pointer">
+      <input type="checkbox" class="pk-ck" data-id="${c.id}" checked style="width:auto">
+      <div style="min-width:0">
+        <div class="cell-main">${esc(((c.first_name||"")+" "+(c.last_name||"")).trim()||"—")}</div>
+        <div class="cell-sub" style="font-family:var(--mono);font-size:12px">${esc(c.email)}${c.company_name?` · ${esc(c.company_name)}`:""}</div>
+      </div>
+    </label>`;
+  openModal("Choose contacts", `
+    <div class="field-hint">Pick who gets this campaign — all selected by default.</div>
+    <input type="text" id="pk_search" placeholder="Filter by name, email or company"
+           style="margin:8px 0" oninput="void 0">
+    <div style="margin-bottom:6px">
+      <button class="btn sm" id="pk_all">Select all</button>
+      <button class="btn sm" id="pk_none">Select none</button>
+      <span class="cell-sub" id="pk_count" style="margin-left:8px"></span>
+    </div>
+    <div id="pk_list" style="max-height:48vh;overflow:auto;border:1px solid var(--line);border-radius:8px">
+      ${eligible.map(row).join("")}
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="pk_cancel">Cancel</button>
+      <button class="btn primary" id="pk_next">Continue to review →</button>
+    </div>`);
+  const cks = () => [...document.querySelectorAll(".pk-ck")];
+  const updateCount = () => {
+    const n = cks().filter((c) => c.checked).length;
+    $("#pk_count").textContent = `${n} selected`;
+  };
+  updateCount();
+  document.querySelectorAll(".pk-ck").forEach((c) =>
+    c.addEventListener("change", updateCount));
+  $("#pk_search").addEventListener("input", (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    document.querySelectorAll(".pk-row").forEach((r) => {
+      r.style.display = !q || r.dataset.hay.includes(q) ? "" : "none";
+    });
+  });
+  $("#pk_all").addEventListener("click", () => {
+    document.querySelectorAll(".pk-row").forEach((r) => {
+      if (r.style.display !== "none") r.querySelector(".pk-ck").checked = true;
+    });
+    updateCount();
+  });
+  $("#pk_none").addEventListener("click", () => {
+    document.querySelectorAll(".pk-row").forEach((r) => {
+      if (r.style.display !== "none") r.querySelector(".pk-ck").checked = false;
+    });
+    updateCount();
+  });
+  $("#pk_cancel").addEventListener("click", closeModal);
+  $("#pk_next").addEventListener("click", () => {
+    const ids = cks().filter((c) => c.checked).map((c) => Number(c.dataset.id));
+    if (!ids.length) return toast("Select at least one contact", "bad");
+    openReviewScreen(campaignId, ids);
+  });
+}
+
+// Step 2: auto-draft the chosen contacts, show sender + each email's exact
+// recipient/subject/body, then one click approves & sends (or simulates) the
+// selected batch. Anything edited after this screen opened is held server-side
+// (revision+recipient binding); opt-outs, quiet hours and daily limits still
+// apply in the send pass.
+async function openReviewScreen(campaignId, contactIds) {
+  let data;
+  try {
+    data = await api(`/api/campaigns/${campaignId}/review`,
+                     { body: { contact_ids: contactIds } });
+  } catch (e) { return toast(e.message, "bad"); }
   const items = data.items || [];
   if (!items.length) {
     openModal("Review & send", `

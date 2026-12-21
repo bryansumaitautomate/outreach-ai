@@ -316,6 +316,15 @@ class BatchReviewApproveSendTest(unittest.TestCase):
         self.assertEqual(self._review()["drafted"], 0)  # opening again: no dupes
         self.assertEqual(len(self._review()["items"]), 3)
 
+    def test_review_contact_ids_limits_to_chosen(self):
+        _, payload = self.api.campaign_review(
+            self.conn, {}, {"contact_ids": self.cids[:2]}, self.camp)
+        self.assertEqual(payload["drafted"], 2)
+        self.assertEqual({it["recipient"] for it in payload["items"]},
+                         {"ann@co.test", "ben@co.test"})
+        # The unchosen contact got no draft.
+        self.assertEqual(len(payload["items"]), 2)
+
     def test_edit_after_review_holds_that_one_rest_proceed(self):
         items = self._review()["items"]
         batch = [{"id": it["id"], "expected_revision": it["revision"],
