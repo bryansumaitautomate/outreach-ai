@@ -69,13 +69,35 @@ def _row_factory(cursor: Any):
 # --------------------------------------------------------------------------
 # SQLite -> Postgres statement translation.
 # --------------------------------------------------------------------------
-_DATETIME_NOW = "to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')"
 _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO", re.IGNORECASE)
 _RETURNING_RE = re.compile(r"\breturning\b", re.IGNORECASE)
-# datetime('now') -> UTC text in SQLite's shape; datetime(x) -> x (plain TEXT
-# compare works because timestamps are fixed-width 'YYYY-MM-DD HH:MM:SS').
-_DATETIME_NOW_RE = re.compile(r"datetime\(\s*'now'\s*\)", re.IGNORECASE)
-_DATETIME_EXPR_RE = re.compile(r"datetime\(\s*([^')][^)]*)\)", re.IGNORECASE)
+
+# SQLite datetime() -> Postgres. Two forms appear in our SQL:
+#   datetime('now' [, '-13 days' ...])  -> current UTC (plus/minus intervals),
+#                                          rendered as 'YYYY-MM-DD HH24:MI:SS'
+#   datetime(<column/expr>)             -> that value cast to a timestamp and
+#                                          rendered the same way, so both sides
+#                                          of a comparison share one canonical
+#                                          text shape (handles stored values
+#                                          that use a 'T' separator).
+# No datetime() call in our SQL nests parentheses, so a non-paren body match is
+# sufficient.
+_DATETIME_CALL_RE = re.compile(r"datetime\(\s*([^()]*?)\s*\)", re.IGNORECASE)
+_DATETIME_MOD_RE = re.compile(r"^'\s*([+-]?\d+)\s+([A-Za-z]+)\s*'$")
+_DATETIME_FMT = "'YYYY-MM-DD HH24:MI:SS'"
+
+
+def _sub_datetime(match: "re.Match[str]") -> str:
+    args = [a.strip() for a in match.group(1).split(",")]
+    first = args[0]
+    if first.lower() == "'now'":
+        expr = "(now() AT TIME ZONE 'UTC')"
+        for mod in args[1:]:
+            mm = _DATETIME_MOD_RE.match(mod)
+            if mm:
+                expr = f"({expr} + interval '{mm.group(1)} {mm.group(2)}')"
+        return f"to_char({expr}, {_DATETIME_FMT})"
+    return f"to_char(({first})::timestamp, {_DATETIME_FMT})"
 
 
 def _qmark_to_pct(sql: str) -> str:
@@ -91,9 +113,8 @@ def translate(sql: str) -> str:
     out = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", out, flags=re.IGNORECASE)
     insert_or_ignore = out is not sql and "ON CONFLICT" not in out.upper() \
         and bool(re.search(r"INSERT\s+OR\s+IGNORE", sql, re.IGNORECASE))
-    # datetime('now') and datetime(expr)
-    out = _DATETIME_NOW_RE.sub(_DATETIME_NOW, out)
-    out = _DATETIME_EXPR_RE.sub(r"\1", out)
+    # datetime('now' [, modifiers]) and datetime(expr)
+    out = _DATETIME_CALL_RE.sub(_sub_datetime, out)
     # placeholders
     out = _qmark_to_pct(out)
     if insert_or_ignore:
