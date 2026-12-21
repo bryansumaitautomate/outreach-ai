@@ -31,6 +31,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ.setdefault("OUTREACH_PUBLIC", "1")
+# Ephemeral fallback store. If OUTREACH_PG_DSN is set in the Vercel project's
+# environment, db.connect() uses the Postgres/Supabase backend instead and
+# this SQLite path is ignored — that is the durable configuration.
 os.environ.setdefault("OUTREACH_DB", "/tmp/outreach.db")
 
 from outreach import config, db  # noqa: E402

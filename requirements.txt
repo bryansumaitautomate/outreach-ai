@@ -1,4 +1,8 @@
-# Outreach has no third-party Python dependencies — it runs on the standard
-# library only (http.server, sqlite3, hashlib, zoneinfo, ...). This file is
-# intentionally empty of packages; it exists so Vercel's Python runtime
-# recognizes api/index.py as a Python serverless function.
+# Local/default backend is the Python standard library only (http.server,
+# sqlite3, hashlib, zoneinfo, ...) — the app runs with zero third-party
+# packages when using SQLite.
+#
+# The one optional dependency below is used ONLY when the Postgres/Supabase
+# backend is selected (OUTREACH_PG_DSN set, e.g. on Vercel for durable
+# storage). It is never imported on a local/SQLite run. See outreach/pg.py.
+psycopg[binary]

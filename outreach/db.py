@@ -32,7 +32,16 @@ from . import config
 
 
 def connect(db_path: Path | str | None = None) -> sqlite3.Connection:
-    """Open a connection and ensure the schema exists."""
+    """Open a connection and ensure the schema exists.
+
+    When ``OUTREACH_PG_DSN`` is configured and no explicit ``db_path`` is
+    given, the Postgres/Supabase backend is used instead of SQLite (the
+    returned object presents the same surface the models rely on). An
+    explicit ``db_path`` always selects SQLite — the test suite depends on
+    this to stay on isolated local databases."""
+    if db_path is None and config.USE_PG:
+        from . import pg
+        return pg.connect()  # type: ignore[return-value]
     path = Path(db_path) if db_path is not None else config.DB_PATH
     if str(path) != ":memory:":
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -105,6 +114,15 @@ _atomic_blocks: dict[int, sqlite3.Connection] = {}
 _rollback_only: dict[int, sqlite3.Connection] = {}
 
 
+# Backend error types the atomic() gate treats as "transaction end could not
+# be verified". SQLite always; Postgres errors added when that backend is in
+# use (so a failed COMMIT/ROLLBACK on Supabase also triggers quarantine).
+_DB_ERRORS: tuple[type[BaseException], ...] = (sqlite3.Error,)
+if config.USE_PG:
+    from . import pg as _pg
+    _DB_ERRORS = _DB_ERRORS + _pg.error_types()
+
+
 class RollbackOnlyError(RuntimeError):
     """A quarantined transaction refused a commit (fail-closed)."""
 
@@ -167,7 +185,7 @@ def atomic(conn: sqlite3.Connection) -> Iterator[None]:
         try:
             conn.execute("ROLLBACK")
             _rollback_only.pop(id(conn), None)   # verified end
-        except sqlite3.Error:
+        except _DB_ERRORS:
             # Cannot verify the transaction ended: quarantine so no later
             # commit can land through safe_commit.
             _rollback_only[id(conn)] = conn
@@ -176,7 +194,7 @@ def atomic(conn: sqlite3.Connection) -> Iterator[None]:
         try:
             conn.execute("COMMIT")
             _rollback_only.pop(id(conn), None)   # verified end
-        except sqlite3.Error:
+        except _DB_ERRORS:
             # COMMIT failed: the transaction may still be live. Quarantine
             # FIRST so nothing else can commit, then — as sole owner — try
             # to end it for real.
@@ -184,8 +202,8 @@ def atomic(conn: sqlite3.Connection) -> Iterator[None]:
             try:
                 conn.execute("ROLLBACK")
                 _rollback_only.pop(id(conn), None)   # verified end
-            except sqlite3.Error:
+            except _DB_ERRORS:
                 pass   # quarantine persists until a fresh BEGIN confirms
-            raise   # the original sqlite3.Error, preserved
+            raise   # the original error, preserved
     finally:
         _atomic_blocks.pop(id(conn), None)

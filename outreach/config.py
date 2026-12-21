@@ -15,9 +15,18 @@ ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
 DATA_DIR = ROOT / "data"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+SCHEMA_PG_PATH = Path(__file__).resolve().parent / "schema_pg.sql"
 
 # Default database file. Overridable via env for tests / alternate instances.
 DB_PATH = Path(os.environ.get("OUTREACH_DB", DATA_DIR / "outreach.db"))
+
+# Optional PostgreSQL / Supabase backend. When OUTREACH_PG_DSN is set (a
+# libpq connection string / URI, e.g. the Supabase *connection pooler* URI
+# on port 6543), the app uses Postgres instead of local SQLite — see
+# outreach/pg.py. Unset (every local run and the full test suite) keeps the
+# default SQLite backend, so psycopg is never imported or required locally.
+PG_DSN = os.environ.get("OUTREACH_PG_DSN", "").strip()
+USE_PG = bool(PG_DSN)
 
 # Development server binds to loopback only by default — this is a
 # local-first tool. A hosted deployment (e.g. Vercel behind its HTTPS
