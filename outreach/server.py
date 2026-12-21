@@ -78,7 +78,8 @@ ROUTES = [
 ]
 
 # API paths reachable without a session. Everything else requires login.
-PUBLIC_API = ("/api/auth/", "/api/meta", "/api/unsubscribe", "/api/worker/run")
+PUBLIC_API = ("/api/auth/", "/api/meta", "/api/unsubscribe", "/api/worker/run",
+              "/api/webhooks/")
 
 SESSION_COOKIE = "outreach_session"
 _SESSION_MAX_AGE = 7 * 24 * 3600  # 7 days, matches auth.SESSION_DAYS
@@ -160,6 +161,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "invalid worker token"})
             return
         self._json(200, worker.run_once(self.conn))
+
+    def _handle_delivery_webhook(self) -> None:
+        """Process an inbound provider delivery webhook (bounces/complaints).
+        Disabled (404) until a provider + secret are set; signature-verified
+        before anything is written (see outreach/webhooks.py)."""
+        from . import webhooks
+        raw = self._read_raw_body()  # ApiError (e.g. 413) handled by the caller
+        try:
+            result = webhooks.handle(self.conn, self.headers, raw)
+        except webhooks.WebhookError as e:
+            self._json(e.status, {"error": e.message})
+            return
+        self._json(200, result)
 
     def _loopback_hosts(self) -> set[str]:
         """The only acceptable Host headers: loopback names at the port this
@@ -254,6 +268,27 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(obj, dict):
             raise ApiError(400, "JSON body must be an object")
         return obj
+
+    def _read_raw_body(self) -> bytes:
+        """Read the request body as raw bytes under the same size guards as
+        _read_json_body, without parsing or a Content-Type requirement. Used
+        where the exact bytes matter — e.g. verifying a webhook signature."""
+        length = self._parse_content_length()
+        if length < 0:
+            self.close_connection = True
+            raise ApiError(400, "invalid Content-Length header")
+        if length > DRAIN_CAP:
+            self.close_connection = True
+            raise ApiError(413, f"request body exceeds {MAX_BODY // 1024} KiB")
+        if length > MAX_BODY:
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            raise ApiError(413, f"request body exceeds {MAX_BODY // 1024} KiB")
+        return self.rfile.read(length) if length else b""
 
     # ---- session cookie ----------------------------------------------------
 
@@ -387,6 +422,15 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_api(self, path: str, params: dict) -> None:
         from . import models
         models.set_actor(None)  # clear any stale actor if the thread is reused
+
+        # Inbound delivery webhook (bounces/complaints): handled BEFORE the JSON
+        # body is read, because signature verification needs the exact raw
+        # bytes and the payload's Content-Type is the provider's, not ours.
+        # No session; disabled (404) until a provider + secret are configured.
+        if path == "/api/webhooks/delivery" and self.command == "POST":
+            self._handle_delivery_webhook()
+            return
+
         body = self._read_json_body() if self.command in ("POST", "PUT") else {}
 
         # Membership gate: everything except /api/auth/* and /api/meta

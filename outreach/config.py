@@ -86,6 +86,13 @@ SECRET_KEY = (os.environ.get("OUTREACH_SECRET_KEY", "").strip()
 WORKER_TOKEN = os.environ.get("OUTREACH_WORKER_TOKEN", "").strip()
 WORKER_INTERVAL = int(os.environ.get("OUTREACH_WORKER_INTERVAL", "300") or "300")
 
+# Inbound delivery-event webhook (bounces / spam complaints). The PUBLIC
+# endpoint stays DISABLED until BOTH are set: a provider this build knows how
+# to verify, and its signing secret. Until then no unauthenticated caller can
+# push suppression events — see outreach/webhooks.py.
+WEBHOOK_PROVIDER = os.environ.get("OUTREACH_WEBHOOK_PROVIDER", "").strip()
+WEBHOOK_SECRET = os.environ.get("OUTREACH_WEBHOOK_SECRET", "").strip()
+
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {

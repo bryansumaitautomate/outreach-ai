@@ -744,6 +744,70 @@ def record_bounce(conn, message_id: int) -> None:
         log_event(conn, "message_bounced", entity=f"message:{message_id}")
 
 
+# Provider delivery-event types that permanently suppress an address, mapped
+# to the suppression reason they record. Everything else (soft bounces,
+# deferrals, delivered, opened, ...) is recorded but never suppresses.
+_SUPPRESSING_EVENTS = {
+    "bounce": "bounce", "hard_bounce": "bounce", "hardbounce": "bounce",
+    "permanent": "bounce", "blocked": "bounce",
+    "complaint": "complaint", "complained": "complaint",
+    "spam": "complaint", "spamreport": "complaint", "abuse": "complaint",
+}
+_TRANSIENT_EVENTS = {
+    "soft_bounce", "softbounce", "deferred", "delayed", "transient",
+    "delivered", "open", "opened", "click", "clicked", "unsubscribe",
+}
+
+
+def record_delivery_event(conn, email: str, event_type: str,
+                          note: str = "") -> dict:
+    """Idempotently record one provider delivery event for a recipient address.
+
+    Hard bounces and spam complaints route the address into the suppression
+    list (reason 'bounce' or 'complaint'), so no future send — manual or
+    scheduled — reaches it. Soft/transient events are acknowledged but never
+    suppress. Repeated events are harmless: add_suppression is INSERT OR
+    IGNORE, so a second identical event adds nothing and simply reports
+    already=True. For a hard bounce, matching dispatched ('sent') messages to
+    that exact address are moved to 'bounced' for accurate stats, and any
+    not-yet-sent drafts to it are skipped; the whole unit commits atomically.
+    """
+    norm = verify.normalize(email)
+    if not norm:
+        raise ValueError("a recipient email is required")
+    etype = (event_type or "").strip().lower().replace(" ", "_")
+    reason = _SUPPRESSING_EVENTS.get(etype)
+    if reason is None:
+        # Transient or unrecognized: record the signal, suppress nothing.
+        log_event(conn, "delivery_event", norm,
+                  meta={"event": etype or "unknown", "suppressed": False})
+        return {"email": norm, "event": etype, "suppressed": False,
+                "reason": None, "already": False}
+    with dbmod.atomic(conn):
+        emails, _ = suppression_sets(conn)
+        already = norm in emails
+        add_suppression(conn, email=norm, reason=reason,
+                        note=note or f"provider {etype}")
+        if reason == "bounce":
+            conn.execute(
+                "UPDATE messages SET status='bounced', updated_at=? "
+                "WHERE status='sent' "
+                "AND LOWER(IFNULL(approved_recipient,''))=?",
+                (_now_iso(), norm))
+        # Stop not-yet-dispatched drafts currently targeting that address.
+        conn.execute(
+            "UPDATE messages SET status='skipped', updated_at=? "
+            "WHERE status IN ('pending_approval','approved','scheduled') "
+            "AND EXISTS (SELECT 1 FROM contacts ct WHERE ct.id=messages.contact_id "
+            "            AND LOWER(IFNULL(ct.email,''))=?)",
+            (_now_iso(), norm))
+        log_event(conn, "delivery_event", norm,
+                  meta={"event": etype, "reason": reason, "suppressed": True,
+                        "already_suppressed": already})
+    return {"email": norm, "event": etype, "suppressed": True,
+            "reason": reason, "already": already}
+
+
 def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
                          evaluated_revision: int, when_iso: str) -> bool:
     """Conditionally mark one evaluated message as simulated-sent.

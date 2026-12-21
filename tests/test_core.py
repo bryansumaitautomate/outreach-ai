@@ -851,6 +851,87 @@ class LiveSendTest(unittest.TestCase):
             self.assertFalse(mailer.is_live())
 
 
+class DeliveryEventTest(unittest.TestCase):
+    """Provider delivery events: hard bounces and spam complaints suppress the
+    address; soft/transient events do not; repeats are harmless; and a
+    suppressed recipient is skipped by both the direct and the worker send."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _active_campaign_to(self, email):
+        cid = models.upsert_company(self.conn, {"name": "Co", "domain": "co.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                          "email": email})
+        camp = models.create_campaign(self.conn, {
+            "name": "c", "status": "active",
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        return camp
+
+    def _approve_all(self, camp, email):
+        for m in models.list_messages(self.conn, campaign_id=camp):
+            models.approve_message(self.conn, m["id"], 1, email)
+
+    def test_hard_bounce_suppresses_and_marks_sent_bounced(self):
+        email = "bouncer@co.example"
+        camp = self._active_campaign_to(email)
+        self._approve_all(camp, email)
+        self.assertEqual(models.run_send_simulation(self.conn, camp)["sent"], 1)
+        # Event arrives with mixed case — normalization still matches.
+        res = models.record_delivery_event(self.conn, "Bouncer@CO.example",
+                                            "hard_bounce")
+        self.assertTrue(res["suppressed"])
+        self.assertEqual(res["reason"], "bounce")
+        self.assertFalse(res["already"])
+        emails, _ = models.suppression_sets(self.conn)
+        self.assertIn(email, emails)
+        self.assertEqual(models.list_messages(self.conn, campaign_id=camp)[0]["status"],
+                         "bounced")
+
+    def test_complaint_suppresses(self):
+        res = models.record_delivery_event(self.conn, "spam@x.example", "complaint")
+        self.assertEqual(res["reason"], "complaint")
+        self.assertEqual(models.list_suppressions(self.conn)[0]["reason"], "complaint")
+
+    def test_soft_bounce_does_not_suppress(self):
+        res = models.record_delivery_event(self.conn, "soft@x.example", "soft_bounce")
+        self.assertFalse(res["suppressed"])
+        emails, _ = models.suppression_sets(self.conn)
+        self.assertNotIn("soft@x.example", emails)
+
+    def test_repeated_events_are_idempotent(self):
+        models.record_delivery_event(self.conn, "dup@x.example", "bounce")
+        res2 = models.record_delivery_event(self.conn, "dup@x.example", "bounce")
+        self.assertTrue(res2["already"])
+        rows = [s for s in models.list_suppressions(self.conn)
+                if s["email"] == "dup@x.example"]
+        self.assertEqual(len(rows), 1)
+
+    def test_bounce_skips_pending_draft(self):
+        email = "late@co.example"
+        camp = self._active_campaign_to(email)
+        self._approve_all(camp, email)
+        models.record_delivery_event(self.conn, email, "bounce")
+        self.assertEqual(models.list_messages(self.conn, campaign_id=camp)[0]["status"],
+                         "skipped")
+
+    def test_suppressed_recipient_skipped_by_manual_and_scheduled_send(self):
+        email = "blocked@co.example"
+        camp = self._active_campaign_to(email)
+        self._approve_all(camp, email)
+        # A prior suppression (as a webhook bounce would have left). Applied via
+        # add_suppression directly so the approved draft stays approved and the
+        # SEND-TIME guard — not the draft-skip — is what must hold it.
+        models.add_suppression(self.conn, email=email, reason="bounce")
+        r = models.run_send_simulation(self.conn, camp)
+        self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["held"].get("suppressed"), 1)
+        from outreach import worker
+        self.assertEqual(worker.run_once(self.conn, live=False)["sent"], 0)
+
+
 class WorkerTest(unittest.TestCase):
     """The scheduled worker processes ONLY active campaigns and honors every
     dispatch safeguard (here in simulation — live=False)."""

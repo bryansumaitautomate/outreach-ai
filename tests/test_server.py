@@ -866,5 +866,42 @@ class WorkerEndpointTest(ServerTestBase):
             cfg.WORKER_TOKEN = old
 
 
+class DeliveryWebhookEndpointTest(ServerTestBase):
+    """POST /api/webhooks/delivery is disabled until a provider + secret are
+    set; once enabled it requires a valid signature and routes hard bounces
+    into the suppression list."""
+
+    def test_disabled_by_default(self):
+        status, body, _, _ = self.post("/api/webhooks/delivery",
+                                       {"email": "x@y.example", "type": "bounce"})
+        self.assertEqual(status, 404)
+
+    def test_valid_signature_suppresses_bad_signature_rejected(self):
+        import hashlib
+        import hmac as _hmac
+        import json as _json
+        from outreach import config as cfg
+        oldp, olds = cfg.WEBHOOK_PROVIDER, cfg.WEBHOOK_SECRET
+        cfg.WEBHOOK_PROVIDER, cfg.WEBHOOK_SECRET = "hmac_sha256", "whsek"
+        try:
+            raw = _json.dumps({"email": "bouncer@acme.example",
+                               "type": "hard_bounce"}).encode()
+            sig = _hmac.new(b"whsek", raw, hashlib.sha256).hexdigest()
+            status, body, _, _ = self.post("/api/webhooks/delivery", raw,
+                                           headers={"X-Signature": sig})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["suppressed"], 1)
+            # A tampered/invalid signature is refused (fail-closed).
+            bad, _, _, _ = self.post("/api/webhooks/delivery", raw,
+                                     headers={"X-Signature": "deadbeef"})
+            self.assertEqual(bad, 403)
+            # The recipient is now on the suppression list.
+            status, sups, _, _ = self.get("/api/suppressions")
+            emails = [s["email"] for s in sups["suppressions"]]
+            self.assertIn("bouncer@acme.example", emails)
+        finally:
+            cfg.WEBHOOK_PROVIDER, cfg.WEBHOOK_SECRET = oldp, olds
+
+
 if __name__ == "__main__":
     unittest.main()
