@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS companies (
     website     TEXT,
     signals     TEXT NOT NULL DEFAULT '[]',   -- JSON array of strings
     notes       TEXT,
+    -- Member who owns this row. Reads are scoped to the acting member; a
+    -- NULL owner is legacy/shared (production backfills NULLs to an owner).
+    owner_email TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(name, domain)
 );
@@ -32,6 +35,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     phone         TEXT,
     linkedin      TEXT,
     location      TEXT,
+    owner_email   TEXT,   -- owning member; reads scoped to the acting member
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(email)
 );

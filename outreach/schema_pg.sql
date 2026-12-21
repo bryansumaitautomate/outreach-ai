@@ -22,8 +22,8 @@ CREATE TABLE IF NOT EXISTS companies (
     website     TEXT,
     signals     TEXT NOT NULL DEFAULT '[]',
     notes       TEXT,
-    created_at  TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'),
-    UNIQUE(name, domain)
+    owner_email TEXT,
+    created_at  TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')
 );
 
 CREATE TABLE IF NOT EXISTS contacts (
@@ -37,8 +37,8 @@ CREATE TABLE IF NOT EXISTS contacts (
     phone         TEXT,
     linkedin      TEXT,
     location      TEXT,
-    created_at    TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'),
-    UNIQUE(email)
+    owner_email   TEXT,
+    created_at    TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')
 );
 
 CREATE TABLE IF NOT EXISTS campaigns (
@@ -197,3 +197,18 @@ CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- Per-member isolation (idempotent; runs on every connect, after all tables
+-- exist). Replace GLOBAL uniqueness with PER-OWNER uniqueness so two members
+-- may each hold the same company/contact; index owners for scoped reads. The
+-- Python layer backfills NULL owners to the legacy owner. NULL emails/domains
+-- stay distinct under these indexes.
+ALTER TABLE companies DROP CONSTRAINT IF EXISTS companies_name_domain_key;
+ALTER TABLE contacts  DROP CONSTRAINT IF EXISTS contacts_email_key;
+CREATE UNIQUE INDEX IF NOT EXISTS companies_owner_name_domain
+    ON companies(owner_email, name, domain);
+CREATE UNIQUE INDEX IF NOT EXISTS contacts_owner_email
+    ON contacts(owner_email, email);
+CREATE INDEX IF NOT EXISTS idx_companies_owner ON companies(owner_email);
+CREATE INDEX IF NOT EXISTS idx_contacts_owner  ON contacts(owner_email);
+CREATE INDEX IF NOT EXISTS idx_campaigns_owner ON campaigns(owner_email);

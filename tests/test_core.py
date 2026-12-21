@@ -177,6 +177,79 @@ class DnsChecksTest(unittest.TestCase):
         self.assertEqual(h["dmarc"]["policy"], "quarantine")
 
 
+class WorkspaceScopingTest(unittest.TestCase):
+    """Per-member isolation: each account sees only its own companies/contacts/
+    campaigns; no actor (worker/CLI) sees everything; NULL-owner rows are
+    shared/legacy."""
+
+    def setUp(self):
+        self.conn = make_conn()
+        self.addCleanup(lambda: models.set_actor(None))
+
+    def _as(self, email):
+        models.set_actor(email)
+
+    def test_companies_isolated_between_members(self):
+        self._as("a@x.test")
+        models.upsert_company(self.conn, {"name": "Acme A", "domain": "a.test"})
+        self._as("b@y.test")
+        models.upsert_company(self.conn, {"name": "Beta B", "domain": "b.test"})
+
+        self._as("a@x.test")
+        a_names = {c["name"] for c in models.list_companies(self.conn)}
+        self.assertEqual(a_names, {"Acme A"})
+        self._as("b@y.test")
+        b_names = {c["name"] for c in models.list_companies(self.conn)}
+        self.assertEqual(b_names, {"Beta B"})
+
+    def test_cannot_read_or_delete_other_members_row(self):
+        self._as("a@x.test")
+        cid = models.upsert_company(self.conn, {"name": "Acme A", "domain": "a.test"})
+        self._as("b@y.test")
+        self.assertIsNone(models.get_company(self.conn, cid))   # invisible
+        models.delete_company(self.conn, cid)                   # no-op for B
+        self._as("a@x.test")
+        self.assertIsNotNone(models.get_company(self.conn, cid))  # still there
+
+    def test_contacts_and_campaigns_isolated(self):
+        self._as("a@x.test")
+        ca = models.upsert_company(self.conn, {"name": "A", "domain": "a.test"})
+        models.upsert_contact(self.conn, {"company_id": ca, "first_name": "Ann",
+                                          "email": "ann@a.test"})
+        models.create_campaign(self.conn, {"name": "A camp"})
+        self._as("b@y.test")
+        self.assertEqual(models.list_contacts(self.conn), [])
+        self.assertEqual(models.list_campaigns(self.conn), [])
+
+    def test_no_actor_sees_everything(self):
+        self._as("a@x.test")
+        models.upsert_company(self.conn, {"name": "A", "domain": "a.test"})
+        self._as("b@y.test")
+        models.upsert_company(self.conn, {"name": "B", "domain": "b.test"})
+        models.set_actor(None)   # worker / CLI context
+        self.assertEqual(len(models.list_companies(self.conn)), 2)
+
+    def test_null_owner_is_shared_and_backfill_assigns(self):
+        # A legacy row (no actor at creation) is visible to a member...
+        models.set_actor(None)
+        models.upsert_company(self.conn, {"name": "Legacy", "domain": "legacy.test"})
+        self._as("a@x.test")
+        self.assertEqual(len(models.list_companies(self.conn)), 1)
+        # ...until backfill assigns it to a specific owner, after which another
+        # member no longer sees it.
+        import os
+        os.environ["OUTREACH_LEGACY_OWNER"] = "a@x.test"
+        try:
+            from outreach import db as dbmod
+            dbmod.backfill_owners(self.conn)
+        finally:
+            del os.environ["OUTREACH_LEGACY_OWNER"]
+        self._as("b@y.test")
+        self.assertEqual(models.list_companies(self.conn), [])
+        self._as("a@x.test")
+        self.assertEqual(len(models.list_companies(self.conn)), 1)
+
+
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
     the insert-only save — all with mock pages, no network."""

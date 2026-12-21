@@ -290,10 +290,15 @@ def _rank(people: list[dict]) -> list[dict]:
 
 
 def _contact_exists(conn, company_id: int, person: dict) -> bool:
+    # Scope the existence check to the acting member (NULL = legacy/shared) so
+    # it never reveals another member's contacts.
+    actor = models.current_actor()
+    scope = " AND (owner_email = ? OR owner_email IS NULL)" if actor else ""
+    tail = [actor] if actor else []
     email = (person.get("email") or "").strip().lower()
     if email:
-        row = conn.execute("SELECT 1 FROM contacts WHERE lower(email)=?",
-                           (email,)).fetchone()
+        row = conn.execute("SELECT 1 FROM contacts WHERE lower(email)=?" + scope,
+                           [email, *tail]).fetchone()
         if row:
             return True
     fn = (person.get("first_name") or "").strip()
@@ -301,8 +306,8 @@ def _contact_exists(conn, company_id: int, person: dict) -> bool:
     if fn:
         row = conn.execute(
             "SELECT 1 FROM contacts WHERE company_id=? AND lower(first_name)=lower(?) "
-            "AND lower(IFNULL(last_name,''))=lower(?)",
-            (company_id, fn, ln)).fetchone()
+            "AND lower(IFNULL(last_name,''))=lower(?)" + scope,
+            [company_id, fn, ln, *tail]).fetchone()
         if row:
             return True
     return False

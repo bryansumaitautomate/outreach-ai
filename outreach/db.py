@@ -61,6 +61,31 @@ def init_schema(conn: sqlite3.Connection) -> None:
     # Bring databases created by older builds up to date (idempotent).
     from . import migrations
     migrations.migrate(conn)
+    backfill_owners(conn)
+
+
+def backfill_owners(conn) -> None:
+    """Assign legacy (owner-less) prospect data to a single owner so per-member
+    isolation is complete once this runs. The owner is OUTREACH_LEGACY_OWNER if
+    set, else the first-registered account. Idempotent (only touches NULLs) and
+    never raises — enrichment of ownership must not block startup. Runs on both
+    SQLite and Postgres connects. Does nothing until there is a user and some
+    owner-less rows (so fresh test databases are untouched)."""
+    import os
+    try:
+        owner = (os.environ.get("OUTREACH_LEGACY_OWNER") or "").strip()
+        if not owner:
+            row = conn.execute("SELECT email FROM users ORDER BY id LIMIT 1").fetchone()
+            owner = (row[0] if row else "") or ""
+        if not owner:
+            return
+        for table in ("companies", "contacts", "campaigns"):
+            conn.execute(
+                f"UPDATE {table} SET owner_email=? WHERE owner_email IS NULL",
+                (owner,))
+        conn.commit()
+    except Exception:
+        pass
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

@@ -189,6 +189,18 @@ def _m8_mailboxes_and_secrets(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _m10_company_contact_owner(conn: sqlite3.Connection) -> None:
+    """Per-member isolation: give companies and contacts an owner (campaigns
+    got one in m9). Additive; existing rows get NULL and are backfilled to the
+    legacy owner by db.backfill_owners(). Reads are scoped to the acting member
+    in models.py. SQLite keeps its global UNIQUE here (effectively single-user
+    locally); Postgres relaxes it to per-owner — see schema_pg.sql."""
+    if "owner_email" not in _table_columns(conn, "companies"):
+        conn.execute("ALTER TABLE companies ADD COLUMN owner_email TEXT")
+    if "owner_email" not in _table_columns(conn, "contacts"):
+        conn.execute("ALTER TABLE contacts ADD COLUMN owner_email TEXT")
+
+
 def _m9_campaigns_owner(conn: sqlite3.Connection) -> None:
     """Record which member owns each campaign. The scheduled worker uses this
     to send a campaign's due messages from that member's verified mailbox.
@@ -209,6 +221,7 @@ MIGRATIONS = [
     (7, "inbound_events", _m7_inbound_events),
     (8, "mailboxes_and_secrets", _m8_mailboxes_and_secrets),
     (9, "campaigns.owner_email", _m9_campaigns_owner),
+    (10, "company_contact.owner_email", _m10_company_contact_owner),
 ]
 
 

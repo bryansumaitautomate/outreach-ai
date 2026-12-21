@@ -250,4 +250,6 @@ def connect() -> PgConnection:
     conn.executescript(schema)
     # No PRAGMA user_version migrations: schema_pg.sql already carries the
     # current column set (incl. events.actor), so a fresh DB is up to date.
+    from . import db as dbmod
+    dbmod.backfill_owners(conn)   # assign legacy prospect data to one owner
     return conn

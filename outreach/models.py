@@ -37,6 +37,18 @@ def current_actor() -> str | None:
     return getattr(_actor_tls, "email", None)
 
 
+def _scope(column: str = "owner_email") -> tuple[str, list]:
+    """AND-clause that limits rows to the acting member for per-account
+    isolation. A NULL owner is legacy/shared and stays visible (production
+    backfills NULLs to a real owner, so isolation is then complete). When NO
+    actor is set — the scheduled worker, the CLI, tests — nothing is added, so
+    those contexts still see everything they must."""
+    actor = current_actor()
+    if actor is None:
+        return "", []
+    return f" AND ({column} = ? OR {column} IS NULL)", [actor]
+
+
 # --------------------------------------------------------------------------
 # Events / activity
 # --------------------------------------------------------------------------
@@ -55,9 +67,11 @@ def log_event(conn: sqlite3.Connection, type_: str, summary: str = "",
 
 
 def recent_events(conn: sqlite3.Connection, limit: int = 15) -> list[dict]:
+    s, a = _scope("actor")
     rows = conn.execute(
-        "SELECT * FROM events ORDER BY datetime(created_at) DESC, id DESC LIMIT ?",
-        (limit,),
+        "SELECT * FROM events WHERE 1=1" + s +
+        " ORDER BY datetime(created_at) DESC, id DESC LIMIT ?",
+        [*a, limit],
     ).fetchall()
     out = dbmod.rows_to_list(rows)
     for e in out:
@@ -80,6 +94,9 @@ def list_companies(conn, q: str = "", industry: str = "", signal: str = "",
     if industry:
         sql += " AND industry = ?"
         args.append(industry)
+    s, a = _scope()
+    sql += s
+    args += a
     sql += " ORDER BY name LIMIT ?"
     args.append(limit)
     rows = conn.execute(sql, args).fetchall()
@@ -88,9 +105,11 @@ def list_companies(conn, q: str = "", industry: str = "", signal: str = "",
         c["signals"] = dbmod.load_json(c.get("signals"), [])
     if signal:
         out = [c for c in out if signal in c["signals"]]
-    # contact counts
+    # contact counts (scoped to the acting member too)
+    cs, ca = _scope()
     counts = dict(conn.execute(
-        "SELECT company_id, COUNT(*) FROM contacts GROUP BY company_id"
+        "SELECT company_id, COUNT(*) FROM contacts WHERE 1=1" + cs +
+        " GROUP BY company_id", ca
     ).fetchall())
     for c in out:
         c["contact_count"] = counts.get(c["id"], 0)
@@ -98,7 +117,9 @@ def list_companies(conn, q: str = "", industry: str = "", signal: str = "",
 
 
 def get_company(conn, company_id: int) -> dict | None:
-    row = conn.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
+    s, a = _scope()
+    row = conn.execute("SELECT * FROM companies WHERE id=?" + s,
+                       [company_id, *a]).fetchone()
     c = dbmod.row_to_dict(row)
     if c:
         c["signals"] = dbmod.load_json(c.get("signals"), [])
@@ -115,14 +136,16 @@ def upsert_company(conn, data: dict) -> int:
     signals = data.get("signals", [])
     if isinstance(signals, str):
         signals = [s.strip() for s in signals.split(",") if s.strip()]
+    s, a = _scope()
     existing = None
     if data.get("id"):
         existing = conn.execute(
-            "SELECT id FROM companies WHERE id=?", (data["id"],)).fetchone()
+            "SELECT id FROM companies WHERE id=?" + s,
+            [data["id"], *a]).fetchone()
     if existing is None:
         existing = conn.execute(
-            "SELECT id FROM companies WHERE name=? AND IFNULL(domain,'')=IFNULL(?, '')",
-            (data.get("name"), data.get("domain")),
+            "SELECT id FROM companies WHERE name=? AND IFNULL(domain,'')=IFNULL(?, '')" + s,
+            [data.get("name"), data.get("domain"), *a],
         ).fetchone()
     fields = (
         data.get("name"), data.get("domain"), data.get("industry"),
@@ -139,8 +162,8 @@ def upsert_company(conn, data: dict) -> int:
     else:
         cur = conn.execute(
             "INSERT INTO companies (name,domain,industry,size,location,website,"
-            "signals,notes) VALUES (?,?,?,?,?,?,?,?)",
-            fields,
+            "signals,notes,owner_email) VALUES (?,?,?,?,?,?,?,?,?)",
+            (*fields, current_actor()),
         )
         cid = int(cur.lastrowid)
     dbmod.safe_commit(conn)
@@ -148,21 +171,24 @@ def upsert_company(conn, data: dict) -> int:
 
 
 def delete_company(conn, company_id: int) -> None:
-    conn.execute("DELETE FROM companies WHERE id=?", (company_id,))
+    s, a = _scope()
+    conn.execute("DELETE FROM companies WHERE id=?" + s, [company_id, *a])
     dbmod.safe_commit(conn)
 
 
 def industries(conn) -> list[str]:
+    s, a = _scope()
     rows = conn.execute(
         "SELECT DISTINCT industry FROM companies WHERE industry IS NOT NULL "
-        "AND industry<>'' ORDER BY industry"
+        "AND industry<>''" + s + " ORDER BY industry", a
     ).fetchall()
     return [r[0] for r in rows]
 
 
 def all_signals(conn) -> list[str]:
     seen: dict[str, int] = {}
-    for row in conn.execute("SELECT signals FROM companies"):
+    s, a = _scope()
+    for row in conn.execute("SELECT signals FROM companies WHERE 1=1" + s, a):
         for s in dbmod.load_json(row[0], []):
             seen[s] = seen.get(s, 0) + 1
     return sorted(seen, key=lambda s: (-seen[s], s))
@@ -191,17 +217,21 @@ def list_contacts(conn, q: str = "", company_id: int | None = None,
     if email_status:
         sql += " AND ct.email_status = ?"
         args.append(email_status)
+    s, a = _scope("ct.owner_email")
+    sql += s
+    args += a
     sql += " ORDER BY ct.first_name, ct.last_name LIMIT ?"
     args.append(limit)
     return dbmod.rows_to_list(conn.execute(sql, args).fetchall())
 
 
 def get_contact(conn, contact_id: int) -> dict | None:
+    s, a = _scope("ct.owner_email")
     row = conn.execute(
         "SELECT ct.*, co.name AS company_name, co.industry AS company_industry, "
         "co.location AS company_location FROM contacts ct "
-        "LEFT JOIN companies co ON co.id = ct.company_id WHERE ct.id=?",
-        (contact_id,),
+        "LEFT JOIN companies co ON co.id = ct.company_id WHERE ct.id=?" + s,
+        [contact_id, *a],
     ).fetchone()
     return dbmod.row_to_dict(row)
 
@@ -209,9 +239,11 @@ def get_contact(conn, contact_id: int) -> dict | None:
 def upsert_contact(conn, data: dict) -> int:
     email = verify.normalize(data.get("email"))
     status = verify.classify(email).status if email else "unverified"
+    s, a = _scope()
     existing = None
     if email:
-        existing = conn.execute("SELECT id FROM contacts WHERE email=?", (email,)).fetchone()
+        existing = conn.execute(
+            "SELECT id FROM contacts WHERE email=?" + s, [email, *a]).fetchone()
     fields = (
         data.get("company_id"), data.get("first_name"), data.get("last_name"),
         data.get("title"), email or None, status, data.get("phone"),
@@ -227,8 +259,9 @@ def upsert_contact(conn, data: dict) -> int:
     else:
         cur = conn.execute(
             "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
-            "email_status,phone,linkedin,location) VALUES (?,?,?,?,?,?,?,?,?)",
-            fields,
+            "email_status,phone,linkedin,location,owner_email) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (*fields, current_actor()),
         )
         cid = int(cur.lastrowid)
         log_event(conn, "contact_added",
@@ -255,9 +288,10 @@ def add_contact_if_absent(conn, data: dict) -> tuple[int, bool]:
     Returns (contact_id, created). Used by website enrichment: emails found on
     a page are stored as 'unverified' ("found", not verified)."""
     email = verify.normalize(data.get("email"))
+    s, a = _scope()
     if email:
-        row = conn.execute("SELECT id FROM contacts WHERE lower(email)=?",
-                           (email,)).fetchone()
+        row = conn.execute("SELECT id FROM contacts WHERE lower(email)=?" + s,
+                           [email, *a]).fetchone()
         if row:
             return int(row["id"]), False
     fn = (data.get("first_name") or "").strip()
@@ -265,16 +299,17 @@ def add_contact_if_absent(conn, data: dict) -> tuple[int, bool]:
     if fn and data.get("company_id"):
         row = conn.execute(
             "SELECT id FROM contacts WHERE company_id=? AND lower(first_name)=lower(?) "
-            "AND lower(IFNULL(last_name,''))=lower(?)",
-            (data["company_id"], fn, ln)).fetchone()
+            "AND lower(IFNULL(last_name,''))=lower(?)" + s,
+            [data["company_id"], fn, ln, *a]).fetchone()
         if row:
             return int(row["id"]), False
     cur = conn.execute(
         "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
-        "email_status,phone,linkedin,location) VALUES (?,?,?,?,?,?,?,?,?)",
+        "email_status,phone,linkedin,location,owner_email) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
         (data.get("company_id"), fn or None, ln or None,
          data.get("title") or None, email or None, "unverified",
-         None, None, None))
+         None, None, None, current_actor()))
     cid = int(cur.lastrowid)
     log_event(conn, "contact_enriched", (f"{fn} {ln}".strip() or email or "contact"),
               entity=f"contact:{cid}")
@@ -283,7 +318,8 @@ def add_contact_if_absent(conn, data: dict) -> tuple[int, bool]:
 
 
 def delete_contact(conn, contact_id: int) -> None:
-    conn.execute("DELETE FROM contacts WHERE id=?", (contact_id,))
+    s, a = _scope()
+    conn.execute("DELETE FROM contacts WHERE id=?" + s, [contact_id, *a])
     dbmod.safe_commit(conn)
 
 
@@ -292,7 +328,9 @@ def delete_contact(conn, contact_id: int) -> None:
 # --------------------------------------------------------------------------
 
 def list_campaigns(conn) -> list[dict]:
-    rows = conn.execute("SELECT * FROM campaigns ORDER BY id DESC").fetchall()
+    s, a = _scope()
+    rows = conn.execute(
+        "SELECT * FROM campaigns WHERE 1=1" + s + " ORDER BY id DESC", a).fetchall()
     out = dbmod.rows_to_list(rows)
     for c in out:
         c["step_count"] = conn.execute(
@@ -305,7 +343,9 @@ def list_campaigns(conn) -> list[dict]:
 
 
 def get_campaign(conn, campaign_id: int) -> dict | None:
-    row = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+    s, a = _scope()
+    row = conn.execute("SELECT * FROM campaigns WHERE id=?" + s,
+                       [campaign_id, *a]).fetchone()
     c = dbmod.row_to_dict(row)
     if not c:
         return None
@@ -368,7 +408,8 @@ def update_campaign(conn, campaign_id: int, data: dict) -> None:
 
 
 def delete_campaign(conn, campaign_id: int) -> None:
-    conn.execute("DELETE FROM campaigns WHERE id=?", (campaign_id,))
+    s, a = _scope()
+    conn.execute("DELETE FROM campaigns WHERE id=?" + s, [campaign_id, *a])
     dbmod.safe_commit(conn)
 
 
@@ -532,6 +573,9 @@ def list_messages(conn, status: str = "", campaign_id: int | None = None,
     if campaign_id:
         sql += " AND m.campaign_id = ?"
         args.append(campaign_id)
+    s, a = _scope("cp.owner_email")
+    sql += s
+    args += a
     sql += " ORDER BY m.updated_at DESC, m.id DESC LIMIT ?"
     args.append(limit)
     out = dbmod.rows_to_list(conn.execute(sql, args).fetchall())
@@ -541,11 +585,12 @@ def list_messages(conn, status: str = "", campaign_id: int | None = None,
 
 
 def get_message(conn, message_id: int) -> dict | None:
+    s, a = _scope("ct.owner_email")
     row = conn.execute(
         "SELECT m.*, ct.first_name, ct.last_name, ct.email, co.name AS company_name "
         "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
-        "LEFT JOIN companies co ON co.id=ct.company_id WHERE m.id=?",
-        (message_id,),
+        "LEFT JOIN companies co ON co.id=ct.company_id WHERE m.id=?" + s,
+        [message_id, *a],
     ).fetchone()
     m = dbmod.row_to_dict(row)
     if m:
@@ -1189,14 +1234,21 @@ def dashboard_metrics(conn) -> dict:
     def scalar(sql, args=()):
         return conn.execute(sql, args).fetchone()[0]
 
-    companies = scalar("SELECT COUNT(*) FROM companies")
-    contacts = scalar("SELECT COUNT(*) FROM contacts")
-    verified = scalar("SELECT COUNT(*) FROM contacts WHERE email_status='valid'")
-    campaigns_active = scalar("SELECT COUNT(*) FROM campaigns WHERE status='active'")
+    s, a = _scope()                       # for companies/contacts/campaigns
+    ms, ma = _scope("cp.owner_email")     # for messages, via their campaign
+    companies = scalar("SELECT COUNT(*) FROM companies WHERE 1=1" + s, a)
+    contacts = scalar("SELECT COUNT(*) FROM contacts WHERE 1=1" + s, a)
+    verified = scalar(
+        "SELECT COUNT(*) FROM contacts WHERE email_status='valid'" + s, a)
+    campaigns_active = scalar(
+        "SELECT COUNT(*) FROM campaigns WHERE status='active'" + s, a)
 
-    # Outreach funnel — real counts from the messages table.
+    # Outreach funnel — real counts from the messages table (scoped to the
+    # acting member via each message's campaign).
     def mcount(status):
-        return scalar("SELECT COUNT(*) FROM messages WHERE status=?", (status,))
+        return scalar(
+            "SELECT COUNT(*) FROM messages m JOIN campaigns cp ON cp.id=m.campaign_id "
+            "WHERE m.status=?" + ms, [status, *ma])
 
     funnel = {
         "pending_approval": mcount("pending_approval"),
@@ -1220,10 +1272,11 @@ def dashboard_metrics(conn) -> dict:
     bounce_rate = round(100.0 * funnel["bounced"] / dispatched, 1) if dispatched else 0.0
 
     # 14-day activity series for the sparkline/bars (sent per day).
+    es, ea = _scope("actor")
     series = conn.execute(
         "SELECT substr(created_at,1,10) AS day, COUNT(*) AS n FROM events "
-        "WHERE type='message_sent' AND datetime(created_at) >= datetime('now','-13 days') "
-        "GROUP BY day ORDER BY day"
+        "WHERE type='message_sent' AND datetime(created_at) >= datetime('now','-13 days')"
+        + es + " GROUP BY day ORDER BY day", ea
     ).fetchall()
     sent_by_day = {r["day"]: r["n"] for r in series}
 
