@@ -241,7 +241,13 @@ def upsert_contact(conn, data: dict) -> int:
     status = verify.classify(email).status if email else "unverified"
     s, a = _scope()
     existing = None
-    if email:
+    # An explicit id (edit path) identifies the exact row, so changing the
+    # email updates that contact instead of inserting a duplicate. Only when
+    # creating (no id) do we dedup by email. Mirrors upsert_company.
+    if data.get("id"):
+        existing = conn.execute(
+            "SELECT id FROM contacts WHERE id=?" + s, [data["id"], *a]).fetchone()
+    if existing is None and email:
         existing = conn.execute(
             "SELECT id FROM contacts WHERE email=?" + s, [email, *a]).fetchone()
     fields = (

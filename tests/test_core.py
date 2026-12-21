@@ -250,6 +250,39 @@ class WorkspaceScopingTest(unittest.TestCase):
         self.assertEqual(len(models.list_companies(self.conn)), 1)
 
 
+class UpsertContactEditTest(unittest.TestCase):
+    """Editing a contact must update that row even when the email changes —
+    it must not insert a duplicate (upsert_contact honoring an explicit id)."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _count(self):
+        return self.conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
+
+    def test_edit_changing_email_updates_same_row(self):
+        ca = models.upsert_company(self.conn, {"name": "A", "domain": "a.test"})
+        c1 = models.upsert_contact(self.conn, {"company_id": ca,
+                                               "first_name": "Ann",
+                                               "email": "ann@a.test"})
+        before = self._count()
+        # Edit path: explicit id, changed email.
+        c2 = models.upsert_contact(self.conn, {"id": c1, "company_id": ca,
+                                               "first_name": "Ann",
+                                               "email": "ann.new@a.test"})
+        self.assertEqual(c2, c1, "edit should update the same row")
+        self.assertEqual(self._count(), before, "no duplicate contact created")
+        self.assertEqual(models.get_contact(self.conn, c1)["email"],
+                         "ann.new@a.test")
+
+    def test_create_still_dedups_by_email(self):
+        models.upsert_contact(self.conn, {"first_name": "Bo", "email": "bo@x.test"})
+        n = self._count()
+        # No id => create path; same email should dedup, not duplicate.
+        models.upsert_contact(self.conn, {"first_name": "Bo", "email": "bo@x.test"})
+        self.assertEqual(self._count(), n)
+
+
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
     the insert-only save — all with mock pages, no network."""
