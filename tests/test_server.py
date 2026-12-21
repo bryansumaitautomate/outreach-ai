@@ -903,5 +903,33 @@ class DeliveryWebhookEndpointTest(ServerTestBase):
             cfg.WEBHOOK_PROVIDER, cfg.WEBHOOK_SECRET = oldp, olds
 
 
+class ReadinessEndpointTest(ServerTestBase):
+    """GET /api/readiness reports the three capabilities (SMTP unchecked /
+    needs_setup here, never probed); the authorized POST probe never attempts
+    a connection when SMTP is unconfigured. Both require a session."""
+
+    def test_report_requires_auth(self):
+        self.cookie = None
+        status, _, _, _ = self.get("/api/readiness")
+        self.assertEqual(status, 401)
+
+    def test_report_shape(self):
+        status, body, _, _ = self.get("/api/readiness")
+        self.assertEqual(status, 200, body)
+        for k in ("smtp", "domain_auth", "webhook"):
+            self.assertIn(k, body["checks"])
+            self.assertIn(body["checks"][k]["status"],
+                          ("ready", "needs_setup", "unchecked"))
+        # The test environment configures no SMTP mailbox.
+        self.assertEqual(body["checks"]["smtp"]["status"], "needs_setup")
+        self.assertFalse(body["live_sending"])
+
+    def test_authorized_smtp_check_unconfigured_needs_setup(self):
+        # No mailbox configured -> the probe is not attempted (no network).
+        status, body, _, _ = self.post("/api/readiness/smtp-check", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["checks"]["smtp"]["status"], "needs_setup")
+
+
 if __name__ == "__main__":
     unittest.main()

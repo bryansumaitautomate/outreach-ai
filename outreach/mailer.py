@@ -91,3 +91,38 @@ def _auth_send(s: smtplib.SMTP, msg: EmailMessage) -> None:
     if config.SMTP_USER:
         s.login(config.SMTP_USER, config.SMTP_PASSWORD)
     s.send_message(msg)
+
+
+def verify_connection() -> None:
+    """Authorized live SMTP readiness probe: connect, negotiate TLS and log in
+    — WITHOUT sending any message. Raises MailerError on any failure.
+
+    This is the only live network action in a readiness check, and it still
+    transmits no email: it ends with a NOOP and disconnects. Call it only when
+    the user has explicitly authorized a connection check.
+    """
+    if not is_configured():
+        raise MailerError("SMTP is not configured")
+    host, port = config.SMTP_HOST, config.SMTP_PORT
+    security = config.SMTP_SECURITY
+    timeout = config.SMTP_TIMEOUT
+    try:
+        if security == "ssl":
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as s:
+                _auth_only(s)
+        else:
+            with smtplib.SMTP(host, port, timeout=timeout) as s:
+                s.ehlo()
+                if security != "none":
+                    s.starttls(context=ssl.create_default_context())
+                    s.ehlo()
+                _auth_only(s)
+    except (smtplib.SMTPException, ssl.SSLError, OSError) as e:
+        raise MailerError(f"SMTP connect/login failed: {e}") from e
+
+
+def _auth_only(s: smtplib.SMTP) -> None:
+    if config.SMTP_USER:
+        s.login(config.SMTP_USER, config.SMTP_PASSWORD)
+    s.noop()

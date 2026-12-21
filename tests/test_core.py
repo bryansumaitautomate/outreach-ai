@@ -851,6 +851,103 @@ class LiveSendTest(unittest.TestCase):
             self.assertFalse(mailer.is_live())
 
 
+class ReadinessTest(unittest.TestCase):
+    """Live-readiness check: three states per capability, no network — the
+    SMTP probe is injected as a mock and never over-reports."""
+
+    def setUp(self):
+        from outreach import config as cfg
+        self.conn = make_conn()
+        self._cfg = cfg
+        self._saved = {k: getattr(cfg, k) for k in
+                       ("SMTP_HOST", "SMTP_FROM", "SMTP_USER", "SMTP_PASSWORD",
+                        "SEND_LIVE", "WEBHOOK_PROVIDER", "WEBHOOK_SECRET")}
+        # Deterministic, fully-unconfigured baseline.
+        cfg.SMTP_HOST = ""
+        cfg.SMTP_FROM = ""
+        cfg.SMTP_USER = ""
+        cfg.SMTP_PASSWORD = ""
+        cfg.SEND_LIVE = False
+        cfg.WEBHOOK_PROVIDER = ""
+        cfg.WEBHOOK_SECRET = ""
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(self._cfg, k, v)
+
+    def _configure_smtp(self):
+        self._cfg.SMTP_HOST = "smtp.example"
+        self._cfg.SMTP_FROM = "me@example.com"
+
+    def test_all_unconfigured_needs_setup(self):
+        from outreach import readiness
+        r = readiness.report(self.conn)
+        self.assertEqual(r["checks"]["smtp"]["status"], "needs_setup")
+        self.assertEqual(r["checks"]["domain_auth"]["status"], "needs_setup")
+        self.assertEqual(r["checks"]["webhook"]["status"], "needs_setup")
+        self.assertEqual(r["overall"], "needs_setup")
+        self.assertFalse(r["live_sending"])
+
+    def test_smtp_configured_but_unprobed_is_unchecked(self):
+        from outreach import readiness
+        self._configure_smtp()
+        r = readiness.report(self.conn)  # no probe passed
+        self.assertEqual(r["checks"]["smtp"]["status"], "unchecked")
+
+    def test_smtp_probe_success_is_ready(self):
+        from outreach import readiness
+        self._configure_smtp()
+        r = readiness.report(self.conn, smtp_probe=lambda: None)
+        self.assertEqual(r["checks"]["smtp"]["status"], "ready")
+
+    def test_smtp_probe_failure_is_needs_setup(self):
+        from outreach import readiness, mailer
+        self._configure_smtp()
+
+        def boom():
+            raise mailer.MailerError("auth rejected")
+
+        r = readiness.report(self.conn, smtp_probe=boom)
+        self.assertEqual(r["checks"]["smtp"]["status"], "needs_setup")
+        self.assertIn("auth rejected", r["checks"]["smtp"]["detail"])
+
+    def test_domain_on_record_is_unchecked(self):
+        from outreach import readiness
+        self.conn.execute(
+            "INSERT INTO sending_domains (domain, role) VALUES (?,?)",
+            ("acme.example", "sending"))
+        r = readiness.report(self.conn)
+        self.assertEqual(r["checks"]["domain_auth"]["status"], "unchecked")
+        self.assertIn("acme.example", r["checks"]["domain_auth"]["detail"])
+
+    def test_webhook_enabled_is_ready(self):
+        from outreach import readiness
+        self._cfg.WEBHOOK_PROVIDER = "hmac_sha256"
+        self._cfg.WEBHOOK_SECRET = "s"
+        r = readiness.report(self.conn)
+        self.assertEqual(r["checks"]["webhook"]["status"], "ready")
+
+    def test_webhook_partial_is_needs_setup(self):
+        from outreach import readiness
+        self._cfg.WEBHOOK_PROVIDER = "hmac_sha256"  # secret still missing
+        r = readiness.report(self.conn)
+        self.assertEqual(r["checks"]["webhook"]["status"], "needs_setup")
+        self.assertIn("SECRET", r["checks"]["webhook"]["detail"])
+
+    def test_never_over_reports_overall_ready(self):
+        # SMTP ready + webhook ready, but no sending domain -> domain_auth is
+        # needs_setup, so overall must NOT be ready.
+        from outreach import readiness
+        self._configure_smtp()
+        self._cfg.WEBHOOK_PROVIDER = "hmac_sha256"
+        self._cfg.WEBHOOK_SECRET = "s"
+        r = readiness.report(self.conn, smtp_probe=lambda: None)
+        self.assertEqual(r["checks"]["smtp"]["status"], "ready")
+        self.assertEqual(r["checks"]["webhook"]["status"], "ready")
+        self.assertEqual(r["checks"]["domain_auth"]["status"], "needs_setup")
+        self.assertEqual(r["overall"], "needs_setup")
+
+
 class DeliveryEventTest(unittest.TestCase):
     """Provider delivery events: hard bounces and spam complaints suppress the
     address; soft/transient events do not; repeats are harmless; and a

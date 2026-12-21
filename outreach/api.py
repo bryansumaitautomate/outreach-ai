@@ -547,6 +547,20 @@ def domains_list(conn, params, body):
     return 200, {"domains": [dict(r) for r in rows]}
 
 
+def readiness_get(conn, params, body):
+    """Read-only live-readiness report. SMTP is 'unchecked' here — the live
+    SMTP probe only runs via the explicitly authorized POST below."""
+    from . import readiness
+    return 200, readiness.report(conn)
+
+
+def readiness_smtp_check(conn, params, body):
+    """Explicitly authorized SMTP readiness probe: connect + log in, NO send.
+    Returns a fresh full report with the SMTP check now Ready / Needs setup."""
+    from . import readiness, mailer
+    return 200, readiness.report(conn, smtp_probe=mailer.verify_connection)
+
+
 def domain_create(conn, params, body):
     from . import domainhealth
     domain = req_str(body, "domain", max_key="domain")

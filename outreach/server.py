@@ -73,6 +73,8 @@ ROUTES = [
     ("POST",   r"^/api/domains$", api.domain_create),
     ("DELETE", r"^/api/domains/(?P<domain_id>\d+)$", api.domain_delete),
     ("GET",    r"^/api/domain-records$", api.domain_records),
+    ("GET",    r"^/api/readiness$", api.readiness_get),
+    ("POST",   r"^/api/readiness/smtp-check$", api.readiness_smtp_check),
     ("POST",   r"^/api/import/(?P<kind>contacts|companies)$", None),  # special
     ("GET",    r"^/api/export/(?P<kind>contacts|companies)$", None),  # special
 ]

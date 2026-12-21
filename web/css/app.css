@@ -395,3 +395,11 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
   .sim-chip { font-size: 11px; padding: 3px 8px; }
   .funnel-row { grid-template-columns: 90px 1fr 40px; }
 }
+
+/* Live-sending readiness (dashboard card) */
+.rdy-list { display: flex; flex-direction: column; gap: 10px; }
+.rdy-row { padding: 10px 12px; border: 1px solid var(--border-soft);
+  border-radius: 8px; background: var(--surface-2); }
+.rdy-cap { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.rdy-cap .chip { margin-left: auto; }
+.rdy-detail { margin-top: 4px; line-height: 1.4; }

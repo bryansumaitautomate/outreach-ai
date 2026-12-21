@@ -243,19 +243,77 @@ views.dashboard = async (el) => {
           <div class="card-head"><div class="grow"><h2>Recent activity</h2></div></div>
           <ul class="feed">${events}</ul>
         </div>
-        <div class="card">
-          <div class="card-head"><div class="grow"><h2>Build status</h2></div></div>
-          <div class="notice ok" style="margin-bottom:10px"><div><strong>Working now:</strong> prospecting lists, contacts,
-          CSV import/export, campaign drafting, review queue, suppressions, simulated dispatch.</div></div>
-          <div class="notice warn" style="margin-bottom:0"><div><strong>Not implemented:</strong> real sending,
-          deliverability checks, enrichment, integrations. See the
-          <a href="#/roadmap">roadmap</a>.</div></div>
+        <div class="card" id="readinessCard">
+          <div class="card-head"><div class="grow"><h2>Live-sending readiness</h2>
+            <p class="card-sub">Checks that must pass before real email can go out.</p></div></div>
+          <div id="readinessBody" class="empty">Loading…</div>
         </div>
       </div>
     </div>`;
   $("#dashAddMeeting").addEventListener("click", () => meetingForm(el));
+  loadReadiness();
   refreshReviewBadge();
 };
+
+/* ---------------- live-sending readiness ---------------- */
+
+const READINESS_LABEL = {
+  smtp: "SMTP connection",
+  domain_auth: "SPF / DKIM / DMARC",
+  webhook: "Delivery webhook verification",
+};
+const READINESS_PILL = {
+  ready: ["Ready", "ok"],
+  needs_setup: ["Needs setup", "warn"],
+  unchecked: ["Unchecked", "dim"],
+};
+
+function readinessHtml(r) {
+  const rows = ["smtp", "domain_auth", "webhook"].map((k) => {
+    const c = (r.checks && r.checks[k]) || { status: "unchecked", detail: "" };
+    const [label, tone] = READINESS_PILL[c.status] || READINESS_PILL.unchecked;
+    return `<div class="rdy-row">
+        <div class="rdy-cap">${esc(READINESS_LABEL[k] || k)}
+          <span class="chip ${tone}">${esc(label)}</span></div>
+        <div class="rdy-detail t">${esc(c.detail || "")}</div>
+      </div>`;
+  }).join("");
+  return `
+    <div class="notice ${r.live_sending ? "warn" : ""}" style="margin-bottom:10px"><div>
+      Live sending is <strong>${r.live_sending ? "ON" : "OFF"}</strong>. These checks
+      must pass before real email goes out.</div></div>
+    <div class="rdy-list">${rows}</div>
+    <div style="margin-top:12px">
+      <button class="btn sm" id="readinessSmtpBtn">Run SMTP check</button>
+      <span class="t" style="margin-left:8px">Connects and logs in — never sends a message.</span>
+    </div>`;
+}
+
+function renderReadiness(r) {
+  const body = document.getElementById("readinessBody");
+  if (!body) return;
+  body.innerHTML = readinessHtml(r);
+  const btn = document.getElementById("readinessSmtpBtn");
+  if (btn) btn.addEventListener("click", async () => {
+    btn.disabled = true; btn.textContent = "Checking…";
+    try {
+      renderReadiness(await api("/api/readiness/smtp-check", { body: {} }));
+    } catch (e) {
+      toast(e.message, "bad");
+      btn.disabled = false; btn.textContent = "Run SMTP check";
+    }
+  });
+}
+
+async function loadReadiness() {
+  const body = document.getElementById("readinessBody");
+  if (!body) return;
+  try {
+    renderReadiness(await api("/api/readiness"));
+  } catch (e) {
+    body.innerHTML = `<div class="notice warn"><div>${esc(e.message)}</div></div>`;
+  }
+}
 
 async function meetingForm(el) {
   const contacts = (await api("/api/contacts")).contacts;
