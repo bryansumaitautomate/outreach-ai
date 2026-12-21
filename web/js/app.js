@@ -57,6 +57,38 @@ function openModal(title, bodyHtml) {
 function closeModal() { $("#modal").hidden = true; $("#modalBody").innerHTML = ""; }
 $("#modalClose").addEventListener("click", closeModal);
 $("#modal").addEventListener("click", (e) => { if (e.target === $("#modal")) closeModal(); });
+
+/* Custom confirm dialog (replaces window.confirm). Returns a Promise<boolean>.
+   Any dismissal — Cancel, the X, backdrop click, or Esc — resolves false,
+   detected by watching the modal's `hidden` attribute so the promise can never
+   hang. `message` may contain newlines. */
+function confirmDialog(message, opts = {}) {
+  const title = opts.title || "Please confirm";
+  const okLabel = opts.confirmLabel || "Confirm";
+  const cancelLabel = opts.cancelLabel || "Cancel";
+  const danger = !!opts.danger;
+  return new Promise((resolve) => {
+    openModal(title, `
+      <p style="margin:0 0 4px;line-height:1.5">${esc(String(message)).replace(/\n/g, "<br>")}</p>
+      <div class="modal-actions">
+        <button class="btn" id="cd_cancel">${esc(cancelLabel)}</button>
+        <button class="btn ${danger ? "danger" : "primary"}" id="cd_ok">${esc(okLabel)}</button>
+      </div>`);
+    const modal = $("#modal");
+    let done = false;
+    const obs = new MutationObserver(() => { if (modal.hidden) finish(false); });
+    function finish(val) {
+      if (done) return;
+      done = true;
+      obs.disconnect();
+      closeModal();
+      resolve(val);
+    }
+    obs.observe(modal, { attributes: true, attributeFilter: ["hidden"] });
+    $("#cd_ok").addEventListener("click", () => finish(true));
+    $("#cd_cancel").addEventListener("click", () => finish(false));
+  });
+}
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 
 function fmtWhen(iso) {
@@ -462,7 +494,8 @@ async function companyDetail(el, id) {
 
   $("#editCompany").addEventListener("click", () => companyForm(c));
   $("#delCompany").addEventListener("click", async () => {
-    if (!confirm(`Delete ${c.name} and its contacts?`)) return;
+    if (!(await confirmDialog(`Delete ${c.name} and its contacts? This can't be undone.`,
+          {title: "Delete company", confirmLabel: "Delete", danger: true}))) return;
     await api(`/api/companies/${c.id}`, {method: "DELETE"});
     toast("Company deleted", "ok");
     location.hash = "#/companies";
@@ -471,7 +504,8 @@ async function companyDetail(el, id) {
   const enrichBtn = $("#enrichContacts");
   if (enrichBtn) enrichBtn.addEventListener("click", () => enrichCompany(el, c));
   $$("[data-del-contact]", el).forEach((b) => b.addEventListener("click", async () => {
-    if (!confirm("Remove this contact?")) return;
+    if (!(await confirmDialog("Remove this contact from the company?",
+          {title: "Remove contact", confirmLabel: "Remove", danger: true}))) return;
     await api(`/api/contacts/${b.dataset.delContact}`, {method: "DELETE"});
     toast("Contact removed", "ok");
     companyDetail(el, id);
@@ -686,7 +720,8 @@ async function contactDetail(el, id) {
     contactDetail(el, id);
   });
   $("#delContact").addEventListener("click", async () => {
-    if (!confirm("Delete this contact?")) return;
+    if (!(await confirmDialog("Delete this contact? This can't be undone.",
+          {title: "Delete contact", confirmLabel: "Delete", danger: true}))) return;
     await api(`/api/contacts/${id}`, {method: "DELETE"});
     toast("Contact deleted", "ok");
     location.hash = "#/contacts";
@@ -783,9 +818,11 @@ views.campaigns = async (el) => {
     } catch (e) { toast(e.message, "bad"); }
   }));
   $$("[data-live]", el).forEach((b) => b.addEventListener("click", async () => {
-    if (!confirm("LIVE SEND\n\nThis actually emails every approved, eligible message "
-                 + "in this campaign over SMTP. Suppressed, unapproved, quiet-hours and "
-                 + "over-limit messages are still held.\n\nContinue?")) return;
+    if (!(await confirmDialog(
+          "This actually emails every approved, eligible message in this campaign "
+          + "over SMTP. Suppressed, unapproved, quiet-hours and over-limit messages "
+          + "are still held.\n\nContinue?",
+          {title: "Live send", confirmLabel: "Send for real", danger: true}))) return;
     try {
       const r = await api(`/api/campaigns/${b.dataset.live}/send`, {body: {}});
       const held = Object.entries(r.held).map(([k, v]) => `${k}: ${v}`).join(", ") || "none";
@@ -1382,7 +1419,8 @@ views.mailbox = async (el) => {
           return;
         }
         if (act === "remove") {
-          if (!confirm("Remove this mailbox? Its stored credentials are deleted.")) return;
+          if (!(await confirmDialog("Remove this mailbox? Its stored credentials are deleted.",
+                {title: "Remove mailbox", confirmLabel: "Remove", danger: true}))) return;
           await api(`/api/mailboxes/${id}`, {method: "DELETE"});
           toast("Mailbox removed", "ok");
           views.mailbox(el);
@@ -1463,7 +1501,8 @@ views.suppressions = async (el) => {
     });
   });
   $$("[data-del]", el).forEach((b) => b.addEventListener("click", async () => {
-    if (!confirm("Remove this suppression? Opt-outs should generally stay.")) return;
+    if (!(await confirmDialog("Remove this suppression? Opt-outs should generally stay.",
+          {title: "Remove suppression", confirmLabel: "Remove", danger: true}))) return;
     await api(`/api/suppressions/${b.dataset.del}`, {method: "DELETE"});
     toast("Suppression removed", "ok"); views.suppressions(el);
   }));
@@ -1735,10 +1774,12 @@ views.members = async (el) => {
       ? '<span class="chip warn">locked</span>'
       : '<span class="chip ok">active</span>';
     const actions = [
+      `<button class="btn sm" data-view="${u.id}">View</button>`,
+      `<button class="btn sm" data-edit="${u.id}">Edit</button>`,
       u.locked ? `<button class="btn sm" data-unlock="${u.id}">Unlock</button>` : "",
       (isSelf || total <= 1) ? ""
         : `<button class="btn sm danger" data-remove="${u.id}" data-email="${esc(u.email)}">Remove</button>`,
-    ].filter(Boolean).join(" ") || '<span class="cell-sub">—</span>';
+    ].filter(Boolean).join(" ");
     return `<tr>
       <td><span class="cell-main">${esc(u.display_name || "—")}</span>${
         isSelf ? ' <span class="chip dim">you</span>' : ""}
@@ -1766,6 +1807,10 @@ views.members = async (el) => {
     throttle (5 failed attempts → 15-minute lock); <strong>Unlock</strong> clears it immediately.</p>`;
 
   document.getElementById("mb_add").addEventListener("click", () => addMemberForm(el));
+  el.querySelectorAll("[data-view]").forEach((b) =>
+    b.addEventListener("click", () => memberView(el, b.dataset.view)));
+  el.querySelectorAll("[data-edit]").forEach((b) =>
+    b.addEventListener("click", () => memberEditForm(el, b.dataset.edit)));
   el.querySelectorAll("[data-unlock]").forEach((b) =>
     b.addEventListener("click", async () => {
       try {
@@ -1775,7 +1820,8 @@ views.members = async (el) => {
     }));
   el.querySelectorAll("[data-remove]").forEach((b) =>
     b.addEventListener("click", async () => {
-      if (!confirm(`Remove ${b.dataset.email}? Their sessions end immediately.`)) return;
+      if (!(await confirmDialog(`Remove ${b.dataset.email}? Their sessions end immediately.`,
+            {title: "Remove member", confirmLabel: "Remove", danger: true}))) return;
       try {
         await api(`/api/members/${b.dataset.remove}`, {method: "DELETE"});
         toast("Member removed", "ok"); views.members(el);
@@ -1811,6 +1857,70 @@ function addMemberForm(el) {
     try {
       await api("/api/members", {body: {email, password, display_name}});
       closeModal(); toast("Member added", "ok"); views.members(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+async function memberView(el, id) {
+  let m;
+  try { m = (await api(`/api/members/${id}`)).member; }
+  catch (e) { return toast(e.message, "bad"); }
+  const status = m.locked
+    ? '<span class="chip warn">locked</span>'
+    : '<span class="chip ok">active</span>';
+  openModal("Member", `
+    <div style="display:grid;gap:10px">
+      <div><div class="cell-sub">Display name</div>
+        <div class="cell-main">${esc(m.display_name || "—")}</div></div>
+      <div><div class="cell-sub">Email</div>
+        <div style="font-family:var(--mono);font-size:13px">${esc(m.email)}</div></div>
+      <div><div class="cell-sub">Status</div>${status}</div>
+      <div><div class="cell-sub">Added</div>${esc(fmtWhen(m.created_at))}</div>
+      <div><div class="cell-sub">Owns</div>
+        <div>${m.companies_count} companies · ${m.contacts_count} contacts · ${m.campaigns_count} campaigns</div></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="mv_close">Close</button>
+      <button class="btn primary" id="mv_edit">Edit</button>
+    </div>`);
+  $("#mv_close").addEventListener("click", closeModal);
+  $("#mv_edit").addEventListener("click", () => memberEditForm(el, id, m));
+}
+
+async function memberEditForm(el, id, prefetched = null) {
+  let m = prefetched;
+  if (!m) {
+    try { m = (await api(`/api/members/${id}`)).member; }
+    catch (e) { return toast(e.message, "bad"); }
+  }
+  openModal("Edit member", `
+    <label>Email</label>
+    <input type="email" value="${esc(m.email)}" disabled>
+    <div class="field-hint">Email can't be changed.</div>
+    <label for="me_name">Display name <span class="label-opt">optional</span></label>
+    <input type="text" id="me_name" maxlength="120" value="${esc(m.display_name || "")}">
+    <label for="me_pass">New password <span class="label-opt">optional</span></label>
+    <input type="password" id="me_pass" autocomplete="new-password">
+    <div class="field-hint">Leave blank to keep the current password. At least 10 characters.</div>
+    <label for="me_confirm">Confirm new password</label>
+    <input type="password" id="me_confirm" autocomplete="new-password">
+    <div class="modal-actions">
+      <button class="btn" id="me_cancel">Cancel</button>
+      <button class="btn primary" id="me_save">Save</button>
+    </div>`);
+  $("#me_cancel").addEventListener("click", closeModal);
+  $("#me_save").addEventListener("click", async () => {
+    const display_name = $("#me_name").value.trim();
+    const password = $("#me_pass").value;
+    const body = { display_name };
+    if (password) {
+      if (password.length < 10) return toast("Password must be at least 10 characters", "bad");
+      if (password !== $("#me_confirm").value) return toast("Passwords do not match", "bad");
+      body.password = password;
+    }
+    try {
+      await api(`/api/members/${id}`, { method: "PUT", body });
+      closeModal(); toast("Member updated", "ok"); views.members(el);
     } catch (e) { toast(e.message, "bad"); }
   });
 }
@@ -1890,7 +2000,8 @@ views.domain = async (el) => {
   });
   el.querySelectorAll("[data-del-domain]").forEach((b) =>
     b.addEventListener("click", async () => {
-      if (!confirm("Remove this domain?")) return;
+      if (!(await confirmDialog("Remove this sending domain?",
+            {title: "Remove domain", confirmLabel: "Remove", danger: true}))) return;
       await api(`/api/domains/${b.dataset.delDomain}`, {method: "DELETE"});
       toast("Domain removed", "ok");
       views.domain(el);

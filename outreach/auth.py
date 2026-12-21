@@ -98,6 +98,51 @@ def list_users(conn: sqlite3.Connection) -> list[dict]:
     return out
 
 
+_UNSET = object()   # sentinel: "argument not supplied" (distinct from None)
+
+
+def get_user(conn: sqlite3.Connection, user_id: int) -> dict | None:
+    """One member for the view/edit UI. Never returns the password hash; adds
+    the computed `locked` flag and owned-data counts (workspace scoping keys on
+    owner_email, so these are what this member can see)."""
+    r = conn.execute(
+        "SELECT id, email, display_name, created_at, failed_attempts, "
+        "locked_until FROM users WHERE id=?", (int(user_id),)).fetchone()
+    if r is None:
+        return None
+    now = _now().replace(microsecond=0).isoformat()
+    d = dict(r)
+    d["locked"] = bool(d["locked_until"]) and d["locked_until"] > now
+    for tbl in ("companies", "contacts", "campaigns"):
+        d[f"{tbl}_count"] = int(conn.execute(
+            f"SELECT COUNT(*) FROM {tbl} WHERE owner_email=?",
+            (d["email"],)).fetchone()[0])
+    return d
+
+
+def update_user(conn: sqlite3.Connection, user_id: int,
+                display_name: object = _UNSET,
+                password: str | None = None) -> None:
+    """Edit a member: set display_name (pass "" to clear) and/or reset the
+    password. Omitted fields are left unchanged. Raises if not found."""
+    user_id = int(user_id)
+    if conn.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone() is None:
+        raise AuthError("member not found")
+    sets: list[str] = []
+    args: list = []
+    if display_name is not _UNSET:
+        sets.append("display_name=?")
+        args.append((str(display_name or "")).strip() or None)
+    if password:
+        sets.append("password_hash=?")
+        args.append(hash_password(password))   # validates length
+    if not sets:
+        return
+    args.append(user_id)
+    conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=?", args)
+    dbmod.safe_commit(conn)
+
+
 def delete_user(conn: sqlite3.Connection, user_id: int,
                 acting_user_id: int | None = None) -> None:
     """Remove a member. Guards against two self-lockout mistakes: you cannot

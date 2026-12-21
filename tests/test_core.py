@@ -2326,6 +2326,44 @@ class AuthTest(unittest.TestCase):
         with self.assertRaises(auth.AuthError):
             auth.hash_password("short")
 
+    def test_get_and_update_user(self):
+        from outreach import auth, models
+        uid = auth.register(self.conn, "boss@example.com",
+                            "long-enough-pass-1", "Boss")
+        u = auth.get_user(self.conn, uid)
+        self.assertEqual(u["email"], "boss@example.com")
+        self.assertEqual(u["display_name"], "Boss")
+        self.assertNotIn("password_hash", u)          # never leak the hash
+        for k in ("companies_count", "contacts_count", "campaigns_count"):
+            self.assertEqual(u[k], 0)
+        # owned-data counts reflect this member's own rows
+        models.set_actor("boss@example.com")
+        try:
+            models.upsert_company(self.conn, {"name": "C", "domain": "c.test"})
+        finally:
+            models.set_actor(None)
+        self.assertEqual(auth.get_user(self.conn, uid)["companies_count"], 1)
+        # rename, and clearing the display name
+        auth.update_user(self.conn, uid, display_name="Chief")
+        self.assertEqual(auth.get_user(self.conn, uid)["display_name"], "Chief")
+        auth.update_user(self.conn, uid, display_name="")
+        self.assertIsNone(auth.get_user(self.conn, uid)["display_name"])
+        # password reset actually takes effect: old fails, new works
+        self.assertTrue(auth.login(self.conn, "boss@example.com", "long-enough-pass-1"))
+        auth.update_user(self.conn, uid, password="brand-new-pass-99")
+        with self.assertRaises(auth.AuthError):
+            auth.login(self.conn, "boss@example.com", "long-enough-pass-1")
+        self.assertTrue(auth.login(self.conn, "boss@example.com", "brand-new-pass-99"))
+        # a bare display-name edit must NOT wipe the password
+        auth.update_user(self.conn, uid, display_name="Boss2")
+        self.assertTrue(auth.login(self.conn, "boss@example.com", "brand-new-pass-99"))
+        # guards
+        with self.assertRaises(auth.AuthError):
+            auth.update_user(self.conn, uid, password="short")
+        with self.assertRaises(auth.AuthError):
+            auth.update_user(self.conn, 999999, display_name="x")
+        self.assertIsNone(auth.get_user(self.conn, 999999))
+
     def test_register_login_session_lifecycle(self):
         from outreach import auth
         self.assertFalse(auth.has_users(self.conn))

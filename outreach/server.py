@@ -530,6 +530,28 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"ok": True})
             return
+        if m and self.command == "GET":
+            from . import auth
+            u = auth.get_user(self.conn, int(m["id"]))
+            if not u:
+                self._json(404, {"error": "member not found"})
+                return
+            self._json(200, {"member": u})
+            return
+        if m and self.command == "PUT":
+            from . import auth
+            kwargs = {}
+            if "display_name" in body:
+                kwargs["display_name"] = body.get("display_name")
+            if body.get("password"):
+                kwargs["password"] = body.get("password")
+            try:
+                auth.update_user(self.conn, int(m["id"]), **kwargs)
+            except auth.AuthError as e:
+                self._json(400, {"error": str(e)})
+                return
+            self._json(200, {"ok": True})
+            return
         m = re.match(r"^/api/members/(?P<id>\d+)/unlock$", path)
         if m and self.command == "POST":
             from . import auth
