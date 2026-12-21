@@ -853,6 +853,52 @@ def stop_followups_for_recipient(conn, recipient: str) -> dict:
             "stopped": stopped}
 
 
+def stop_followups_for_message(conn, message_id: int) -> dict:
+    """A reply matched to an EXACT outbound message: mark that message
+    'replied' (if dispatched) and stop not-yet-sent follow-ups to the same
+    contact IN THE SAME CAMPAIGN only. Scoped by campaign so a reply to one
+    sequence never halts another sequence reaching the same person.
+    Idempotent."""
+    msg = get_message(conn, message_id)
+    if msg is None:
+        raise ValueError("message not found")
+    with dbmod.atomic(conn):
+        cur0 = conn.execute(
+            "UPDATE messages SET status='replied', updated_at=? "
+            "WHERE id=? AND status='sent'", (_now_iso(), message_id))
+        replied = cur0.rowcount == 1
+        cur = conn.execute(
+            "UPDATE messages SET status='skipped', updated_at=? "
+            "WHERE campaign_id=? AND contact_id=? "
+            "AND status IN ('pending_approval','approved','scheduled')",
+            (_now_iso(), msg["campaign_id"], msg["contact_id"]))
+        stopped = cur.rowcount
+        log_event(conn, "reply_received", msg.get("approved_recipient") or "",
+                  meta={"message_id": message_id,
+                        "campaign_id": msg["campaign_id"],
+                        "followups_stopped": stopped})
+    return {"message_id": message_id, "campaign_id": msg["campaign_id"],
+            "replied": replied, "stopped": stopped}
+
+
+def outbound_candidates(conn, recipient: str) -> dict:
+    """Map campaign_id -> latest dispatched message id to `recipient`. Used to
+    decide, when an inbound carries no Message-ID, whether an address match is
+    unambiguous (exactly one campaign) or must go to review (two or more)."""
+    norm = verify.normalize(recipient)
+    if not norm:
+        return {}
+    rows = conn.execute(
+        "SELECT campaign_id, id FROM messages "
+        "WHERE status IN ('sent','replied','bounced') "
+        "AND LOWER(IFNULL(approved_recipient,''))=? "
+        "ORDER BY datetime(sent_at) DESC", (norm,)).fetchall()
+    out: dict = {}
+    for r in rows:
+        out.setdefault(r["campaign_id"], int(r["id"]))  # first seen = latest
+    return out
+
+
 def register_inbound(conn, uid: str, kind: str, recipient: str = None,
                      matched_message_id: int = None, action: str = None,
                      detail: str = None) -> bool:
@@ -999,7 +1045,8 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
                 try:
                     send_fn(m["approved_recipient"], m.get("subject") or "",
                             body,
-                            campaign.get("from_email"), campaign.get("from_name"))
+                            campaign.get("from_email"), campaign.get("from_name"),
+                            message_id=d.message_id)
                 except Exception as e:  # mailer raises MailerError; stay defensive
                     held["send_error"] = held.get("send_error", 0) + 1
                     log_event(conn, "message_send_failed",

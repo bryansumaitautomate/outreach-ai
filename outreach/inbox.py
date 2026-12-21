@@ -24,7 +24,7 @@ from email import message_from_bytes
 from email.policy import default as _default_policy
 from email.utils import parseaddr
 
-from . import config, models
+from . import config, models, msgid
 from . import db as dbmod
 
 
@@ -106,8 +106,47 @@ _ACTION = {"reply": "replied_stopped", "bounce": "suppressed",
            "ambiguous": "review"}
 
 
+def _match_reply(conn, msg, raw):
+    """Return (message_id, detail) for a reply, matching to the EXACT outbound
+    message. Prefer the Message-ID our send embedded, quoted back in
+    In-Reply-To / References. Fall back to an address match only when it is
+    unambiguous (the contact is in a single sequence); two or more sequences
+    to the same person is left for review."""
+    ids = msgid.extract(msg.get("In-Reply-To"), msg.get("References"))
+    for mid in ids:
+        if models.get_message(conn, mid) is not None:
+            return mid, "matched In-Reply-To/References"
+    sender = parseaddr(str(msg.get("From", "")))[1].lower()
+    cands = models.outbound_candidates(conn, sender) if sender else {}
+    if len(cands) == 1:
+        return next(iter(cands.values())), "matched sole outbound to sender"
+    if len(cands) > 1:
+        return None, "reply matches multiple sequences to this address"
+    return None, "no matching outbound"
+
+
+def _match_bounce(conn, msg, raw):
+    """Return (message_id, recipient, detail) for a bounce. Prefer the
+    original Message-ID embedded in the returned headers; fall back to the
+    DSN's Final-Recipient address."""
+    text = raw.decode("utf-8", "replace")
+    ids = msgid.extract(text)  # scans the embedded original headers
+    mid = next((i for i in ids if models.get_message(conn, i) is not None), None)
+    _, _, final = _parse_dsn(msg)
+    recip = parseaddr(final or "")[1].lower() or None
+    if recip is None and mid is not None:
+        om = models.get_message(conn, mid)
+        recip = (om.get("approved_recipient") or "").lower() or None
+    if mid is not None:
+        return mid, recip, "matched original Message-ID"
+    if recip and models.sent_message_to(conn, recip) is not None:
+        return None, recip, "matched Final-Recipient address"
+    return None, recip, "no matching outbound"
+
+
 def process_raw(conn, raw) -> dict:
-    """Process one inbound email given as raw bytes. Idempotent by uid."""
+    """Process one inbound email given as raw bytes. Idempotent by uid, and
+    tied to the EXACT outbound message where possible."""
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
     msg = message_from_bytes(raw, policy=_default_policy)
@@ -116,13 +155,18 @@ def process_raw(conn, raw) -> dict:
 
     c = classify(msg)
     kind, recipient, detail = c["kind"], c["recipient"], c["detail"]
+    matched = None
 
-    # Tie the event to one of OUR outbound messages before acting on it. An
-    # inbound that matches nothing we sent is not actionable -> review.
-    matched = models.sent_message_to(conn, recipient) if recipient else None
-    if kind in ("reply", "bounce") and matched is None:
-        kind = "ambiguous"
-        detail += "; no matching outbound"
+    if kind == "reply":
+        matched, detail = _match_reply(conn, msg, raw)
+        if matched is None:
+            kind = "ambiguous"  # unmatched or more than one candidate sequence
+    elif kind == "bounce":
+        matched, recipient, detail = _match_bounce(conn, msg, raw)
+        if matched is None and (recipient is None or
+                                models.sent_message_to(conn, recipient) is None):
+            kind = "ambiguous"
+
     action = _ACTION[kind]
 
     # Idempotency gate: record first. A duplicate uid stops here, so no email
@@ -134,15 +178,15 @@ def process_raw(conn, raw) -> dict:
         return {"uid": uid, "status": "duplicate"}
 
     if kind == "reply":
-        res = models.stop_followups_for_recipient(conn, recipient)
+        res = models.stop_followups_for_message(conn, matched)
         return {"uid": uid, "status": "processed", "kind": "reply",
-                "recipient": recipient, "stopped": res["stopped"],
-                "replied_message_id": res["replied_message_id"]}
+                "message_id": matched, "campaign_id": res["campaign_id"],
+                "stopped": res["stopped"], "detail": detail}
     if kind == "bounce":
         models.record_delivery_event(conn, recipient, "hard_bounce",
                                      note="imap bounce notice")
         return {"uid": uid, "status": "processed", "kind": "bounce",
-                "recipient": recipient}
+                "recipient": recipient, "message_id": matched, "detail": detail}
     return {"uid": uid, "status": "review", "kind": "ambiguous",
             "recipient": recipient, "detail": detail}
 

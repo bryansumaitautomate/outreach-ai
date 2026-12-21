@@ -817,8 +817,8 @@ class LiveSendTest(unittest.TestCase):
     def test_live_send_transmits_then_marks_sent(self):
         camp, mid = self._approved()
         calls = []
-        def fake_send(to, subject, body, from_email, from_name):
-            calls.append((to, subject, body, from_email, from_name))
+        def fake_send(to, subject, body, from_email, from_name, message_id=None):
+            calls.append((to, subject, body, from_email, from_name, message_id))
         r = models.run_send_simulation(self.conn, camp, send_fn=fake_send)
         self.assertEqual(r["sent"], 1)
         self.assertFalse(r["simulated"])
@@ -1153,6 +1153,69 @@ class InboxTest(unittest.TestCase):
             len([s for s in models.list_suppressions(self.conn)
                  if s["email"] == email]), 1)
         self.assertEqual(len(models.list_inbound_events(self.conn)), 1)
+
+    def _two_campaigns_to(self, email):
+        """Same contact enrolled in two active sequences, step 1 sent in each,
+        step 2 pending in each. Returns (campA, campB)."""
+        cidco = models.upsert_company(self.conn, {"name": "Co",
+                                                  "domain": "co.example"})
+        models.upsert_contact(self.conn, {"company_id": cidco,
+                                          "first_name": "P", "email": email})
+
+        def make(name):
+            camp = models.create_campaign(self.conn, {
+                "name": name, "status": "active",
+                "quiet_start": "00:00", "quiet_end": "00:00"})
+            models.set_steps(self.conn, camp,
+                             [{"subject": "s1", "body": "b1"},
+                              {"subject": "s2", "body": "b2"}])
+            models.generate_messages(self.conn, camp, step_number=1)
+            m1 = models.list_messages(self.conn, campaign_id=camp)[0]
+            models.approve_message(self.conn, m1["id"], 1, email)
+            models.run_send_simulation(self.conn, camp)          # step 1 -> sent
+            models.generate_messages(self.conn, camp, step_number=2)  # pending
+            return camp
+
+        return make("A"), make("B")
+
+    def _statuses(self, camp):
+        return {m["step_number"]: m["status"]
+                for m in models.list_messages(self.conn, campaign_id=camp)}
+
+    def test_reply_matches_exact_sequence_only(self):
+        from outreach import inbox, msgid
+        email = "dual@co.example"
+        campA, campB = self._two_campaigns_to(email)
+        mid_a = next(m["id"] for m in models.list_messages(self.conn,
+                     campaign_id=campA) if m["status"] == "sent")
+        # Reply quotes campaign A's outbound Message-ID in In-Reply-To.
+        r = inbox.process_raw(self.conn, _raw_email(
+            {"From": email, "Subject": "Re: s1",
+             "In-Reply-To": msgid.make(mid_a), "Message-ID": "<rA@m>"},
+            "Yes, let's talk (A)"))
+        self.assertEqual(r["status"], "processed")
+        self.assertEqual(r["kind"], "reply")
+        self.assertEqual(r["campaign_id"], campA)
+        a, b = self._statuses(campA), self._statuses(campB)
+        self.assertEqual(a[1], "replied")           # the matched sequence stops
+        self.assertEqual(a[2], "skipped")
+        self.assertEqual(b[1], "sent")              # the other is untouched
+        self.assertEqual(b[2], "pending_approval")
+
+    def test_address_only_reply_in_two_sequences_is_review(self):
+        from outreach import inbox
+        email = "dual2@co.example"
+        campA, campB = self._two_campaigns_to(email)
+        # No In-Reply-To: the address alone matches two sequences -> review,
+        # and neither sequence is stopped.
+        r = inbox.process_raw(self.conn, _raw_email(
+            {"From": email, "Subject": "Re: s1", "Message-ID": "<amb@m>"},
+            "which one is this?"))
+        self.assertEqual(r["status"], "review")
+        for camp in (campA, campB):
+            st = self._statuses(camp)
+            self.assertEqual(st[1], "sent")
+            self.assertEqual(st[2], "pending_approval")
 
     def test_run_once_batch_summary(self):
         from outreach import inbox

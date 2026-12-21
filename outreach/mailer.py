@@ -40,7 +40,8 @@ def is_live() -> bool:
 
 
 def _build(to_email: str, subject: str, body: str,
-           from_email: str | None, from_name: str | None) -> EmailMessage:
+           from_email: str | None, from_name: str | None,
+           message_id: int | None = None) -> EmailMessage:
     # Envelope/header From defaults to the authenticated mailbox; a campaign
     # may override the display address, but note many providers reject a From
     # that is not the authenticated identity.
@@ -53,12 +54,18 @@ def _build(to_email: str, subject: str, body: str,
     msg["To"] = to_addr
     msg["From"] = formataddr((display, sender)) if display else sender
     msg["Subject"] = subject or ""
+    # A self-verifying Message-ID so replies/bounces correlate to THIS exact
+    # outbound message (not just the recipient address). See outreach/msgid.py.
+    if message_id is not None:
+        from . import msgid as _msgid
+        msg["Message-ID"] = _msgid.make(message_id)
     msg.set_content(body or "")
     return msg
 
 
 def send(to_email: str, subject: str, body: str,
-         from_email: str | None = None, from_name: str | None = None) -> None:
+         from_email: str | None = None, from_name: str | None = None,
+         message_id: int | None = None) -> None:
     """Send one message now. Raises MailerError on any failure.
 
     The caller is responsible for all policy (approval evidence, recipient
@@ -67,7 +74,7 @@ def send(to_email: str, subject: str, body: str,
     """
     if not is_configured():
         raise MailerError("SMTP is not configured")
-    msg = _build(to_email, subject, body, from_email, from_name)
+    msg = _build(to_email, subject, body, from_email, from_name, message_id)
     host, port = config.SMTP_HOST, config.SMTP_PORT
     security = config.SMTP_SECURITY
     timeout = config.SMTP_TIMEOUT
