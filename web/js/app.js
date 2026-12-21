@@ -833,56 +833,98 @@ async function reviewAndSend(campaignId) {
       <div class="modal-actions"><button class="btn" id="pk_close">Close</button></div>`);
     return $("#pk_close").addEventListener("click", closeModal);
   }
+  // Group contacts by company so a whole company can be picked at once.
+  const groups = new Map();
+  eligible.forEach((c) => {
+    const key = (c.company_name || "").trim() || "— No company —";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  });
+  const sortedGroups = [...groups.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]));
   const row = (c) => `
     <label class="pk-row" data-hay="${esc(((c.first_name||"")+" "+(c.last_name||"")+" "+(c.email||"")+" "+(c.company_name||"")).toLowerCase())}"
-           style="display:flex;gap:10px;align-items:center;padding:7px 8px;border-bottom:1px solid var(--line);cursor:pointer">
+           style="display:flex;gap:10px;align-items:center;padding:6px 10px 6px 26px;border-top:1px solid var(--line);cursor:pointer">
       <input type="checkbox" class="pk-ck" data-id="${c.id}" checked style="width:auto">
       <div style="min-width:0">
         <div class="cell-main">${esc(((c.first_name||"")+" "+(c.last_name||"")).trim()||"—")}</div>
-        <div class="cell-sub" style="font-family:var(--mono);font-size:12px">${esc(c.email)}${c.company_name?` · ${esc(c.company_name)}`:""}</div>
+        <div class="cell-sub" style="font-family:var(--mono);font-size:12px">${esc(c.email)}</div>
       </div>
     </label>`;
+  const groupHtml = sortedGroups.map(([name, cs], i) => `
+    <div class="pk-group" data-grp="${i}">
+      <label class="pk-ghead" data-hay="${esc(name.toLowerCase())}"
+             style="display:flex;gap:10px;align-items:center;padding:8px 10px;background:var(--bg-soft,rgba(128,128,128,.08));cursor:pointer;position:sticky;top:0">
+        <input type="checkbox" class="pk-gck" data-grp="${i}" checked style="width:auto">
+        <strong style="flex:1;min-width:0">${esc(name)}</strong>
+        <span class="cell-sub">${cs.length}</span>
+      </label>
+      ${cs.map(row).join("")}
+    </div>`).join("");
   openModal("Choose contacts", `
-    <div class="field-hint">Pick who gets this campaign — all selected by default.</div>
+    <div class="field-hint">Pick who gets this campaign — grouped by company, all
+      selected by default. Tick a company header to take everyone in it.</div>
     <input type="text" id="pk_search" placeholder="Filter by name, email or company"
-           style="margin:8px 0" oninput="void 0">
+           style="margin:8px 0">
     <div style="margin-bottom:6px">
       <button class="btn sm" id="pk_all">Select all</button>
       <button class="btn sm" id="pk_none">Select none</button>
       <span class="cell-sub" id="pk_count" style="margin-left:8px"></span>
     </div>
     <div id="pk_list" style="max-height:48vh;overflow:auto;border:1px solid var(--line);border-radius:8px">
-      ${eligible.map(row).join("")}
+      ${groupHtml}
     </div>
     <div class="modal-actions">
       <button class="btn" id="pk_cancel">Cancel</button>
       <button class="btn primary" id="pk_next">Continue to review →</button>
     </div>`);
   const cks = () => [...document.querySelectorAll(".pk-ck")];
-  const updateCount = () => {
-    const n = cks().filter((c) => c.checked).length;
-    $("#pk_count").textContent = `${n} selected`;
+  const visibleRows = (scope) =>
+    [...(scope || document).querySelectorAll(".pk-row")]
+      .filter((r) => r.style.display !== "none");
+  // Reflect each group header's state (checked / unchecked / indeterminate)
+  // from its visible rows, and refresh the total count.
+  const sync = () => {
+    document.querySelectorAll(".pk-group").forEach((g) => {
+      const rows = visibleRows(g);
+      const on = rows.filter((r) => r.querySelector(".pk-ck").checked).length;
+      const gck = g.querySelector(".pk-gck");
+      gck.checked = rows.length > 0 && on === rows.length;
+      gck.indeterminate = on > 0 && on < rows.length;
+    });
+    $("#pk_count").textContent =
+      `${cks().filter((c) => c.checked).length} selected`;
   };
-  updateCount();
   document.querySelectorAll(".pk-ck").forEach((c) =>
-    c.addEventListener("change", updateCount));
+    c.addEventListener("change", sync));
+  document.querySelectorAll(".pk-gck").forEach((gck) =>
+    gck.addEventListener("change", (e) => {
+      const g = e.target.closest(".pk-group");
+      visibleRows(g).forEach((r) => { r.querySelector(".pk-ck").checked = e.target.checked; });
+      sync();
+    }));
   $("#pk_search").addEventListener("input", (e) => {
     const q = e.target.value.trim().toLowerCase();
-    document.querySelectorAll(".pk-row").forEach((r) => {
-      r.style.display = !q || r.dataset.hay.includes(q) ? "" : "none";
+    document.querySelectorAll(".pk-group").forEach((g) => {
+      const head = g.querySelector(".pk-ghead");
+      const companyHit = !q || head.dataset.hay.includes(q);
+      let anyRow = false;
+      g.querySelectorAll(".pk-row").forEach((r) => {
+        const show = !q || companyHit || r.dataset.hay.includes(q);
+        r.style.display = show ? "" : "none";
+        anyRow = anyRow || show;
+      });
+      g.style.display = anyRow ? "" : "none";
     });
+    sync();
   });
   $("#pk_all").addEventListener("click", () => {
-    document.querySelectorAll(".pk-row").forEach((r) => {
-      if (r.style.display !== "none") r.querySelector(".pk-ck").checked = true;
-    });
-    updateCount();
+    visibleRows().forEach((r) => { r.querySelector(".pk-ck").checked = true; });
+    sync();
   });
   $("#pk_none").addEventListener("click", () => {
-    document.querySelectorAll(".pk-row").forEach((r) => {
-      if (r.style.display !== "none") r.querySelector(".pk-ck").checked = false;
-    });
-    updateCount();
+    visibleRows().forEach((r) => { r.querySelector(".pk-ck").checked = false; });
+    sync();
   });
   $("#pk_cancel").addEventListener("click", closeModal);
   $("#pk_next").addEventListener("click", () => {
@@ -890,6 +932,7 @@ async function reviewAndSend(campaignId) {
     if (!ids.length) return toast("Select at least one contact", "bad");
     openReviewScreen(campaignId, ids);
   });
+  sync();
 }
 
 // Step 2: auto-draft the chosen contacts, show sender + each email's exact
