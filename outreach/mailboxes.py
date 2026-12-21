@@ -86,13 +86,16 @@ def create(conn, owner: str, data: dict) -> dict:
         raise MailboxError("not signed in")
     from_email = _req(data, "from_email")
     smtp_host = _req(data, "smtp_host")
-    smtp_user = _req(data, "smtp_user")
+    # SMTP username defaults to the From address (true for Gmail/Workspace and
+    # most providers); the member can still override it in the form.
+    smtp_user = (data.get("smtp_user") or "").strip() or from_email
     smtp_password = data.get("smtp_password") or ""
     if not smtp_password:
-        raise MailboxError("'smtp_password' is required")
+        raise MailboxError("'smtp_password' (app password) is required")
     smtp_security = _norm_security(data.get("smtp_security"), SMTP_SECURITIES, "starttls")
     imap_host = (data.get("imap_host") or "").strip()
-    imap_user = (data.get("imap_user") or "").strip()
+    # IMAP username defaults to the SMTP username when an IMAP host is given.
+    imap_user = (data.get("imap_user") or "").strip() or (smtp_user if imap_host else "")
     imap_security = _norm_security(data.get("imap_security"), IMAP_SECURITIES, "ssl")
     # Common case: one app password works for both. Default IMAP pw to SMTP's.
     imap_password = data.get("imap_password") or smtp_password

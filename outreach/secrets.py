@@ -68,7 +68,10 @@ def put(conn, ref: str, plaintext: str) -> None:
         "INSERT INTO secrets (ref, ciphertext, created_at, updated_at) "
         "VALUES (?,?,?,?) "
         "ON CONFLICT(ref) DO UPDATE SET ciphertext=excluded.ciphertext, "
-        "updated_at=excluded.updated_at",
+        "updated_at=excluded.updated_at "
+        # RETURNING ref so the Postgres shim does not append its default
+        # `RETURNING id` (the secrets table's primary key is ref, not id).
+        "RETURNING ref",
         (ref, token, now, now),
     )
     dbmod.safe_commit(conn)

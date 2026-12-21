@@ -1200,7 +1200,7 @@ views.mailbox = async (el) => {
         <div><label>SMTP host *</label><input type="text" id="mb_smtphost" value="smtp.gmail.com"></div>
         <div><label>Port</label><input type="number" id="mb_smtpport" value="587"></div>
         <div><label>Security</label><select id="mb_smtpsec"><option value="starttls">STARTTLS</option><option value="ssl">SSL</option><option value="none">None</option></select></div>
-        <div><label>SMTP username *</label><input type="text" id="mb_smtpuser" placeholder="you@yourdomain.com"></div>
+        <div><label>SMTP username</label><input type="text" id="mb_smtpuser" placeholder="defaults to From email"></div>
         <div><label>App password *</label><input type="password" id="mb_smtppass" autocomplete="new-password"></div>
       </div>
       <h3 class="form-sub">Replies &amp; bounces (IMAP)</h3>

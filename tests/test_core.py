@@ -1180,6 +1180,15 @@ class MailboxTest(unittest.TestCase):
         row = self.conn.execute("SELECT ciphertext FROM secrets").fetchone()
         self.assertNotIn("app-pw-123", row[0])
 
+    def test_smtp_user_defaults_to_from_email(self):
+        # Omitting smtp_user is fine — it defaults to the From address, and
+        # IMAP user defaults to that in turn.
+        mb = self.mailboxes.create(self.conn, self.OWNER, dict(
+            from_email="dana@acme.test", smtp_host="smtp.test",
+            smtp_password="pw", imap_host="imap.test"))
+        self.assertEqual(mb["smtp_user"], "dana@acme.test")
+        self.assertEqual(mb["imap_user"], "dana@acme.test")
+
     def test_settings_decrypt_password(self):
         mb = self._connect()
         st = self.mailboxes.smtp_settings(self.conn, self.OWNER, mb["id"])
