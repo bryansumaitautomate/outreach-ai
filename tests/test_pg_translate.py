@@ -67,5 +67,23 @@ class NoSqliteOnlyFuncReachesPostgresTest(unittest.TestCase):
                          "an IFNULL( would reach Postgres untranslated")
 
 
+class CursorSurfaceTest(unittest.TestCase):
+    """The PG _Cursor must mimic the sqlite3 cursor attributes the app uses
+    (lastrowid, rowcount). Missing rowcount 500'd message approve on Supabase
+    while SQLite tests stayed green."""
+
+    def test_cursor_exposes_rowcount_and_lastrowid(self):
+        class FakeCur:
+            rowcount = 3
+            def fetchone(self): return None
+            def fetchall(self): return []
+        c = pg._Cursor(FakeCur(), 42)
+        self.assertEqual(c.rowcount, 3)
+        self.assertEqual(c.lastrowid, 42)
+
+    def test_null_cursor_has_rowcount(self):
+        self.assertEqual(pg._NullCur().rowcount, -1)
+
+
 if __name__ == "__main__":
     unittest.main()

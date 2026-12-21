@@ -132,6 +132,13 @@ class _Cursor:
         self._cur = pgcur
         self.lastrowid = lastrowid
 
+    @property
+    def rowcount(self) -> int:
+        # sqlite3 exposes rows affected by the last UPDATE/DELETE as rowcount;
+        # the app relies on it (e.g. message approve, unlock). psycopg provides
+        # the same, so delegate. -1 if the underlying cursor has none.
+        return getattr(self._cur, "rowcount", -1)
+
     def fetchone(self) -> Row | None:
         return self._cur.fetchone()
 
@@ -219,6 +226,8 @@ class PgConnection:
 
 class _NullCur:
     """Stand-in cursor for control statements (no result set)."""
+
+    rowcount = -1
 
     def fetchone(self) -> None:
         return None
