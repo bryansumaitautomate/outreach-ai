@@ -1038,6 +1038,13 @@ class MailboxEndpointTest(ServerTestBase):
         self.assertEqual(sent["from_email"], "m@acme.test")
         self.assertEqual(sent["to"], "x@dest.test")
 
+    def test_poll_requires_imap_verified(self):
+        _, body, _, _ = self._connect()
+        mid = body["mailbox"]["id"]
+        # IMAP not verified yet -> refused (400), not a crash.
+        status, _, _, _ = self.post(f"/api/mailboxes/{mid}/poll", {})
+        self.assertEqual(status, 400)
+
     def test_delete_endpoint(self):
         _, body, _, _ = self._connect()
         mid = body["mailbox"]["id"]

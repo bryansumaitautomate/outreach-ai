@@ -723,6 +723,20 @@ def mailbox_verify_imap(conn, params, body, mailbox_id: int):
     return 200, {"mailbox": mb, "check": "imap", "status": "ok"}
 
 
+def mailbox_poll(conn, params, body, mailbox_id: int):
+    """Read this member's mailbox once and process replies/bounces."""
+    from . import mailboxes, inbox
+    try:
+        summary = mailboxes.poll(conn, _owner(conn), mailbox_id)
+    except mailboxes.MailboxError as e:
+        raise ApiError(400, str(e))
+    except inbox.InboxError as e:
+        raise ApiError(502, str(e))
+    return 200, {"summary": {k: summary[k] for k in
+                             ("seen", "replies", "bounces", "review",
+                              "duplicates", "errors") if k in summary}}
+
+
 def mailbox_send_test(conn, params, body, mailbox_id: int):
     """Send one real test email after an EXPLICIT confirmation of the exact
     sender and recipient. `confirm_from` must equal the mailbox's From address

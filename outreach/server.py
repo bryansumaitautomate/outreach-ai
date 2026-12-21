@@ -71,6 +71,7 @@ ROUTES = [
     ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/verify-smtp$", api.mailbox_verify_smtp),
     ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/verify-imap$", api.mailbox_verify_imap),
     ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/send-test$", api.mailbox_send_test),
+    ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/poll$", api.mailbox_poll),
     ("POST",   r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$",
      None),  # handled specially below
     ("GET",    r"^/api/suppressions$", api.suppressions_list),

@@ -1151,6 +1151,7 @@ function mailboxCard(mb) {
       <button class="btn sm" data-act="verify-smtp">Verify SMTP</button>
       <button class="btn sm" data-act="verify-imap" ${mb.imap_host ? "" : "disabled"}>Verify IMAP</button>
       <button class="btn sm" data-act="toggle-test" ${testDisabled} title="${testDisabled ? "Verify SMTP first" : "Send one real test email you approve"}">Send test…</button>
+      ${mb.imap_verified_at ? '<button class="btn sm" data-act="poll" title="Read this mailbox now; a confirmed reply stops that sequence, a hard bounce suppresses.">Check replies now</button>' : ""}
       <button class="btn sm danger" data-act="remove">Remove</button>
     </div>
     <div class="mbx-test" hidden>
@@ -1248,6 +1249,15 @@ views.mailbox = async (el) => {
             await api(`/api/mailboxes/${id}/verify-${which}`, {body: {}});
             toast(`${which.toUpperCase()} verified`, "ok");
             views.mailbox(el);
+          } finally { b.disabled = false; b.textContent = old; }
+          return;
+        }
+        if (act === "poll") {
+          const old = b.textContent; b.disabled = true; b.textContent = "Checking…";
+          try {
+            const r = await api(`/api/mailboxes/${id}/poll`, {body: {}});
+            const s = r.summary;
+            toast(`Checked: ${s.replies} reply(s), ${s.bounces} bounce(s), ${s.review} for review`, "ok");
           } finally { b.disabled = false; b.textContent = old; }
           return;
         }

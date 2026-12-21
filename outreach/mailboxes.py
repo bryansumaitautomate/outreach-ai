@@ -285,3 +285,24 @@ def send_test(conn, owner: str, mailbox_id: int, to_email: str,
                      f"test email sent from {st.from_email} to {to_email}",
                      entity=f"mailbox:{mailbox_id}")
     return {"ok": True, "from": st.from_email, "to": to_email}
+
+
+def poll(conn, owner: str, mailbox_id: int) -> dict:
+    """Read this member's IMAP mailbox once and process replies/bounces
+    through the exact-match pipeline (inbox.run_once): a confirmed reply stops
+    that one sequence, a hard bounce suppresses, anything else is left for
+    review. Idempotent. Requires IMAP to have been verified first."""
+    from . import inbox
+    pub = get(conn, owner, mailbox_id)
+    if pub is None:
+        raise MailboxError("mailbox not found")
+    if not pub.get("imap_verified_at"):
+        raise MailboxError("verify IMAP for this mailbox before checking replies")
+    st = imap_settings(conn, owner, mailbox_id)
+    summary = inbox.run_once(conn, settings=st)
+    models.log_event(
+        conn, "mailbox_polled",
+        f"read mailbox {mailbox_id}: {summary.get('replies', 0)} reply(s), "
+        f"{summary.get('bounces', 0)} bounce(s), {summary.get('review', 0)} for review",
+        entity=f"mailbox:{mailbox_id}")
+    return summary

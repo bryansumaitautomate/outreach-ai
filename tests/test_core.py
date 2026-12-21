@@ -1277,6 +1277,34 @@ class MailboxTest(unittest.TestCase):
         self.assertIsNone(after["smtp_verified_at"])   # changed -> must re-verify
         self.assertEqual(after["smtp_host"], "smtp2.test")
 
+    def test_poll_requires_imap_verified_and_reads_its_mailbox(self):
+        from outreach import inbox
+        mb = self._connect()
+        with self.assertRaises(self.mailboxes.MailboxError):
+            self.mailboxes.poll(self.conn, self.OWNER, mb["id"])   # not verified
+        orig_v = inbox.verify_imap
+        inbox.verify_imap = lambda st=None: None
+        try:
+            self.mailboxes.verify_imap(self.conn, self.OWNER, mb["id"])
+        finally:
+            inbox.verify_imap = orig_v
+        seen = {}
+        orig_r = inbox.run_once
+
+        def fake_run_once(conn, messages=None, settings=None):
+            seen["settings"] = settings
+            return {"seen": 0, "replies": 0, "bounces": 0, "review": 0,
+                    "duplicates": 0, "errors": 0}
+
+        inbox.run_once = fake_run_once
+        try:
+            summary = self.mailboxes.poll(self.conn, self.OWNER, mb["id"])
+        finally:
+            inbox.run_once = orig_r
+        self.assertEqual(seen["settings"].host, "imap.test")      # its own mailbox
+        self.assertEqual(seen["settings"].password, "app-pw-123")
+        self.assertEqual(summary["replies"], 0)
+
     def test_delete_removes_stored_secret(self):
         mb = self._connect()
         ref = self.conn.execute("SELECT secret_ref FROM mailboxes WHERE id=?",
