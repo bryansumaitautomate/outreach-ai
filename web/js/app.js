@@ -694,8 +694,13 @@ async function contactDetail(el, id) {
 }
 
 async function contactForm(existing = null) {
+  // `existing` may be a full contact (edit) OR a prefill object like
+  // {company_id, company_name} passed by the company page's "Add contact".
+  // Only a real id means edit; otherwise we create. Without this guard a
+  // prefill was treated as edit and PUT /api/contacts/undefined -> 404.
+  const isEdit = !!(existing && existing.id);
   const companies = (await api("/api/companies")).companies;
-  openModal(existing ? "Edit contact" : "Add contact", `
+  openModal(isEdit ? "Edit contact" : "Add contact", `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
       <div><label>First name *</label><input type="text" id="c_first" maxlength="100" value="${esc(existing?.first_name||"")}"></div>
       <div><label>Last name</label><input type="text" id="c_last" maxlength="100" value="${esc(existing?.last_name||"")}"></div>
@@ -713,7 +718,7 @@ async function contactForm(existing = null) {
     </div>
     <div class="modal-actions">
       <button class="btn" id="c_cancel">Cancel</button>
-      <button class="btn primary" id="c_save">${existing ? "Save" : "Add"}</button>
+      <button class="btn primary" id="c_save">${isEdit ? "Save" : "Add"}</button>
     </div>`);
   $("#c_cancel").addEventListener("click", closeModal);
   $("#c_save").addEventListener("click", async () => {
@@ -725,9 +730,9 @@ async function contactForm(existing = null) {
     };
     if (!body.first_name) return toast("First name is required", "bad");
     try {
-      if (existing) await api(`/api/contacts/${existing.id}`, {method:"PUT", body});
+      if (isEdit) await api(`/api/contacts/${existing.id}`, {method:"PUT", body});
       else await api("/api/contacts", {body});
-      closeModal(); toast(existing ? "Contact updated" : "Contact added", "ok"); navigate();
+      closeModal(); toast(isEdit ? "Contact updated" : "Contact added", "ok"); navigate();
     } catch (e) { toast(e.message, "bad"); }
   });
 }
