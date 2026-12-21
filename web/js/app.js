@@ -35,6 +35,7 @@ async function api(path, opts = {}) {
 /* Signed-in member (null until /api/auth/me succeeds). */
 let ME = null;
 let AI_DRAFTING = false;  // set from /api/meta on boot; gates the AI draft button
+let LIVE = false;         // set from /api/meta on boot; when true, drop "simulation" labels
 
 function toast(msg, kind = "") {
   const el = document.createElement("div");
@@ -79,7 +80,9 @@ const MSG_CHIP = {
   pending_approval:'<span class="chip accent">needs approval</span>',
   approved:'<span class="chip dim">approved</span>',
   scheduled:'<span class="chip purple">scheduled</span>',
-  sent:'<span class="chip ok" title="Simulated dispatch — no email left this machine.">sent*</span>',
+  get sent(){ return LIVE
+    ? '<span class="chip ok" title="Dispatched over SMTP.">sent</span>'
+    : '<span class="chip ok" title="Simulated dispatch — no email left this machine.">sent*</span>'; },
   replied:'<span class="chip ok">replied</span>',
   bounced:'<span class="chip bad">bounced</span>',
   skipped:'<span class="chip dim">skipped</span>',
@@ -89,8 +92,6 @@ const CAMPAIGN_CHIP = {
   active:'<span class="chip ok">active</span>',
   paused:'<span class="chip warn">paused</span>',
 };
-
-const NOT_SIM_NOTE = '* "sent" marks a simulated local dispatch. No email leaves this machine.';
 
 /* ---------------- routing ---------------- */
 
@@ -163,7 +164,7 @@ views.dashboard = async (el) => {
   const byDay = m.sent_by_day || {};
   const maxDay = Math.max(1, ...days.map((k) => byDay[k] || 0));
   const bars = days.map((k) =>
-    `<div class="bar" style="height:${Math.round(100*(byDay[k]||0)/maxDay)}%" title="${esc(fmtDay(k))}: ${byDay[k]||0} simulated send(s)"></div>`).join("");
+    `<div class="bar" style="height:${Math.round(100*(byDay[k]||0)/maxDay)}%" title="${esc(fmtDay(k))}: ${byDay[k]||0} ${LIVE?"":"simulated "}send(s)"></div>`).join("");
   const axis = days.map((k, i) => (i % 2 === 0 ? `<span>${esc(fmtDay(k))}</span>` : "<span></span>")).join("");
 
   const events = (d.events || []).map((e) => `
@@ -193,9 +194,12 @@ views.dashboard = async (el) => {
 
     <div class="notice">
       <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/></svg>
-      <div><strong>What the numbers mean.</strong> Everything here reflects data stored locally in this workspace.
-      “Sent*” counts are <strong>simulated dispatches</strong> — no email is transmitted. Metrics are not
-      comparable to real campaign results.</div>
+      ${LIVE
+        ? `<div><strong>What the numbers mean.</strong> Metrics reflect activity in this workspace.
+           “Sent” counts are messages dispatched over SMTP.</div>`
+        : `<div><strong>What the numbers mean.</strong> Everything here reflects data stored locally in this workspace.
+           “Sent*” counts are <strong>simulated dispatches</strong> — no email is transmitted. Metrics are not
+           comparable to real campaign results.</div>`}
     </div>
 
     <div class="metrics">
@@ -204,10 +208,10 @@ views.dashboard = async (el) => {
       <div class="metric"><div class="m-label">Needs approval</div>
         <div class="m-value ${f.pending_approval ? "tone-warn" : ""}">${f.pending_approval}</div>
         <div class="m-extra">drafts awaiting review</div></div>
-      <div class="metric"><div class="m-label">Sent*</div><div class="m-value">${f.sent}</div>
-        <div class="m-extra">simulated dispatches</div></div>
+      <div class="metric"><div class="m-label">Sent${LIVE?"":"*"}</div><div class="m-value">${f.sent}</div>
+        <div class="m-extra">${LIVE?"dispatched over SMTP":"simulated dispatches"}</div></div>
       <div class="metric"><div class="m-label">Replies</div><div class="m-value">${f.replied}</div>
-        <div class="m-extra">${m.reply_rate}% of simulated sends</div></div>
+        <div class="m-extra">${m.reply_rate}% of ${LIVE?"":"simulated "}sends</div></div>
       <div class="metric"><div class="m-label">Bounces</div><div class="m-value ${f.bounced ? "tone-bad" : ""}">${f.bounced}</div>
         <div class="m-extra">${m.bounce_rate}% · auto-suppressed</div></div>
       <div class="metric"><div class="m-label">Meetings</div><div class="m-value tone-accent">${m.meetings_upcoming}</div>
@@ -219,13 +223,13 @@ views.dashboard = async (el) => {
         <div class="card">
           <div class="card-head">
             <div class="grow"><h2>Message pipeline</h2>
-              <p class="card-sub">Local message counts by approval stage — nothing is transmitted.</p></div>
+              <p class="card-sub">Local message counts by approval stage${LIVE?"":" — nothing is transmitted"}.</p></div>
           </div>
           <div class="funnel">${funnel}</div>
         </div>
         <div class="card">
           <div class="card-head">
-            <div class="grow"><h2>Simulated sends — last 14 days</h2>
+            <div class="grow"><h2>${LIVE?"Sends":"Simulated sends"} — last 14 days</h2>
               <p class="card-sub">From the local event log. Hover a bar for detail.</p></div>
           </div>
           <div class="bars">${bars}</div>
@@ -669,7 +673,7 @@ views.campaigns = async (el) => {
       <td class="num">${c.message_count}</td>
       <td class="num">
         <button class="btn sm" data-gen="${c.id}">Generate drafts</button>
-        <button class="btn sm" data-sim="${c.id}" title="Simulated dispatch — approved messages are marked sent locally. Nothing is emailed.">Simulate send*</button>
+        <button class="btn sm" data-sim="${c.id}" title="Dry run — approved messages are marked sent locally. Nothing is emailed, even when live sending is on.">Simulate send</button>
         <button class="btn sm danger" data-live="${c.id}" title="LIVE send — actually emails approved, eligible messages over SMTP. Disabled unless live sending is configured and enabled on the server.">Send (live)</button>
       </td>
     </tr>`).join("") || '<tr><td colspan="4" class="empty">No campaigns yet. Create one to start drafting.</td></tr>';
@@ -677,14 +681,14 @@ views.campaigns = async (el) => {
   el.innerHTML = `
     <div class="page-head">
       <div class="grow"><h1>Campaigns</h1>
-        <p class="page-sub">Sequences with safety settings. Dispatch is a labeled simulation in this build.</p></div>
+        <p class="page-sub">Sequences with safety settings. ${LIVE?"Approved, eligible messages are emailed over SMTP.":"Dispatch is a labeled simulation in this build."}</p></div>
       <button class="btn primary" id="addCampaign">+ New campaign</button>
     </div>
     <div class="notice warn">
       <svg viewBox="0 0 24 24" class="ic"><path d="M12 9v4m0 4h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
-      <div><strong>“Simulate send*” does not email anyone.</strong> It runs the safety pipeline locally
+      <div><strong>“Simulate send” never emails anyone${LIVE?", even with live sending on":""}.</strong> It runs the safety pipeline
       (approval → suppression → quiet hours → daily limit) and marks eligible approved messages as
-      sent* in the local database, so you can exercise the full workflow safely.</div>
+      sent in the local database, so you can exercise the full workflow safely.${LIVE?" Use <strong>Send (live)</strong> to actually email over SMTP.":""}</div>
     </div>
     <div class="card" style="padding:0">
       <div class="table-wrap"><table class="tbl">
@@ -870,7 +874,7 @@ async function campaignForm(existing = null) {
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 12px">
       <div><label>Daily limit</label><input type="number" id="k_limit" min="1" max="2000" value="${existing?.daily_limit ?? 50}">
-        <div class="field-hint">Max simulated sends per day.</div></div>
+        <div class="field-hint">Max ${LIVE?"":"simulated "}sends per day.</div></div>
       <div><label>Quiet from</label><input type="text" id="k_qs" placeholder="20:00" value="${esc(existing?.quiet_start||"")}"></div>
       <div><label>Quiet until</label><input type="text" id="k_qe" placeholder="08:00" value="${esc(existing?.quiet_end||"")}"></div>
     </div>
@@ -986,7 +990,7 @@ views.review = async (el) => {
     <div class="page-head">
       <div class="grow"><h1>Review queue</h1>
         <p class="page-sub">${needsApproval.length} awaiting approval or re-approval ·
-        ${ready.length} fully approved awaiting (simulated) dispatch.
+        ${ready.length} fully approved awaiting ${LIVE?"":"(simulated) "}dispatch.
         Approval-by-default: nothing dispatches until approved here.</p></div>
     </div>
     <div class="notice">
@@ -1001,7 +1005,7 @@ views.review = async (el) => {
       ${needsApproval.map((m) => reviewCard(m, "review", evidenceHeld(m), recipientChanged(m))).join("") ||
         '<div class="empty"><div>No drafts waiting. Generate some from a campaign page.</div></div>'}
     </div>
-    <h2 style="margin:18px 0 8px">Approved — awaiting simulated dispatch</h2>
+    <h2 style="margin:18px 0 8px">Approved — awaiting ${LIVE?"":"simulated "}dispatch</h2>
     <div id="readyList">
       ${ready.map((m) => reviewCard(m, "ready", false, false)).join("") ||
         '<div class="empty"><div>Nothing fully approved right now. Approve drafts above, then run “Simulate send” from the campaign page.</div></div>'}
@@ -1018,7 +1022,7 @@ function reviewCard(m, section, evidenceHeldFlag, changed) {
     ? `<button class="btn sm primary" data-act="approve">${legacy ? "Re-approve" : "Approve"}</button>
        <button class="btn sm" data-act="edit">Edit</button>
        <button class="btn sm danger" data-act="reject">Skip</button>`
-    : `<button class="btn sm" data-act="schedule" title="Schedules an absolute instant 30 minutes from now. Shown below in your browser's local time. Simulation-only — no email is sent.">Schedule +30m</button>
+    : `<button class="btn sm" data-act="schedule" title="Schedules an absolute instant 30 minutes from now. Shown below in your browser's local time.${LIVE?"":" Simulation-only — no email is sent."}">Schedule +30m</button>
        <button class="btn sm" data-act="edit">Edit</button>`;
   return `
   <div class="review-card" data-mid="${m.id}" data-rev="${m.revision}" data-recipient="${esc(m.email||"")}" data-notes="${esc(notes)}">
@@ -1030,7 +1034,7 @@ function reviewCard(m, section, evidenceHeldFlag, changed) {
           ${evidenceHeldFlag ? '<span class="chip warn" title="Held: approval evidence is missing, blank or whitespace (legacy row) — re-approve to make it eligible.">evidence held</span>' : ""}
           ${changed ? '<span class="chip warn" title="The contact\'s email changed after approval — dispatch is held until re-approval for the current address.">recipient changed</span>' : ""}
           ${m.status === "scheduled" && m.scheduled_at && !changed
-            ? `<span class="chip purple" title="Future schedule — a normal hold. Stored as an absolute instant and shown here in your browser's local time; simulation-only.">${esc(fmtWhen(m.scheduled_at))}</span>` : ""}
+            ? `<span class="chip purple" title="Future schedule — a normal hold. Stored as an absolute instant and shown here in your browser's local time${LIVE?"":"; simulation-only"}.">${esc(fmtWhen(m.scheduled_at))}</span>` : ""}
         </div>
       </div>
       ${MSG_CHIP[m.status] || ""}
@@ -1137,7 +1141,7 @@ views.suppressions = async (el) => {
     <div class="page-head">
       <div class="grow"><h1>Suppressions</h1>
         <p class="page-sub">Emails and domains that must never be contacted. Enforced on draft
-        generation and on every dispatch pass (simulated or, later, real).</p></div>
+        generation and on every dispatch pass${LIVE?"":" (simulated or, later, real)"}.</p></div>
       <button class="btn primary" id="addSup">+ Suppress email or domain</button>
     </div>
     <div class="notice warn">
@@ -1287,7 +1291,7 @@ views.roadmap = async (el) => {
         <li><strong>Campaigns</strong> — sequences with token templates, fallbacks, and safety settings.</li>
         <li><strong>Review queue</strong> — approval-by-default, per-draft edit/approve/schedule/skip.</li>
         <li><strong>Safeguards</strong> — suppressions (email/domain), quiet hours, daily limits, bounce auto-suppression — enforced on every dispatch pass.</li>
-        <li><strong>Simulated dispatch</strong> — clearly labeled; exercises the full pipeline without email.</li>
+        <li><strong>Dispatch</strong> — ${LIVE?"live SMTP sending behind the approval gate, plus a labeled dry-run simulation":"clearly labeled simulation; exercises the full pipeline without email"}.</li>
         <li><strong>Dashboard</strong> — funnel, activity, meetings; local data only.</li>
       </ul>
       <h2>Next (planned, not implemented)</h2>
@@ -1320,6 +1324,23 @@ function syncUserChip() {
   } else {
     chip.hidden = true;
     btn.hidden = true;
+  }
+}
+
+// Header mode chip: honest in both modes — "nothing is sent" in simulation,
+// a live-sending warning when OUTREACH_SEND_LIVE is on.
+function syncModeChip() {
+  const chip = document.getElementById("modeChip");
+  const text = document.getElementById("modeChipText");
+  if (!chip || !text) return;
+  if (LIVE) {
+    chip.classList.add("live");
+    chip.title = "Live sending is ON — approved, eligible messages are emailed over SMTP.";
+    text.textContent = "Live sending ON";
+  } else {
+    chip.classList.remove("live");
+    chip.title = "This app is not sending email. Dispatch actions are labeled local simulations.";
+    text.textContent = "Simulation mode — nothing is sent";
   }
 }
 
@@ -1642,7 +1663,9 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
 
 (async function boot() {
   try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
-  try { AI_DRAFTING = !!(await api("/api/meta")).ai_drafting; } catch { AI_DRAFTING = false; }
+  try { const meta = await api("/api/meta"); AI_DRAFTING = !!meta.ai_drafting; LIVE = !!meta.send_live; }
+  catch { AI_DRAFTING = false; LIVE = false; }
+  syncModeChip();
   syncUserChip();
   navigate();
   if (ME) refreshReviewBadge();
