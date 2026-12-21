@@ -203,6 +203,11 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 -- may each hold the same company/contact; index owners for scoped reads. The
 -- Python layer backfills NULL owners to the legacy owner. NULL emails/domains
 -- stay distinct under these indexes.
+-- Add the owner columns on ALREADY-CREATED tables first (CREATE TABLE IF NOT
+-- EXISTS above never alters an existing table), or the indexes below fail.
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS owner_email TEXT;
+ALTER TABLE contacts  ADD COLUMN IF NOT EXISTS owner_email TEXT;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS owner_email TEXT;
 ALTER TABLE companies DROP CONSTRAINT IF EXISTS companies_name_domain_key;
 ALTER TABLE contacts  DROP CONSTRAINT IF EXISTS contacts_email_key;
 CREATE UNIQUE INDEX IF NOT EXISTS companies_owner_name_domain
