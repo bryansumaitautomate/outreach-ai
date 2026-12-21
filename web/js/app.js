@@ -983,8 +983,11 @@ async function previewForm(c) {
 function quietHourOptions(selected) {
   const opts = ['<option value="">— none —</option>'];
   for (let h = 0; h < 24; h++) {
-    const v = String(h).padStart(2, "0") + ":00";
-    opts.push(`<option value="${v}" ${selected === v ? "selected" : ""}>${v}</option>`);
+    const v = String(h).padStart(2, "0") + ":00";      // stored value (24h)
+    const ampm = h < 12 ? "AM" : "PM";
+    const h12 = ((h + 11) % 12) + 1;                    // 0->12, 13->1 ...
+    const label = `${h12}:00 ${ampm} (${v})`;           // e.g. "9:00 PM (21:00)"
+    opts.push(`<option value="${v}" ${selected === v ? "selected" : ""}>${label}</option>`);
   }
   if (selected && !/^\d{2}:00$/.test(selected)) {
     opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
