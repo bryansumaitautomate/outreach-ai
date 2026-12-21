@@ -862,6 +862,16 @@ class WorkerEndpointTest(ServerTestBase):
             bad, _, _, _ = self.post("/api/worker/run", {},
                                      headers={"X-Worker-Token": "wrong"})
             self.assertEqual(bad, 403)
+            # Cron callers use GET with an Authorization: Bearer token.
+            gstatus, gbody, _, _ = self.get(
+                "/api/worker/run",
+                headers={"Authorization": "Bearer s3cret-token"})
+            self.assertEqual(gstatus, 200, gbody)
+            self.assertIn("inbox", gbody)
+            gbad, _, _, _ = self.get(
+                "/api/worker/run",
+                headers={"Authorization": "Bearer nope"})
+            self.assertEqual(gbad, 403)
         finally:
             cfg.WORKER_TOKEN = old
 

@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS campaigns (
     -- instant (with a defined DST gap/fold policy; see timezones.py).
     timezone          TEXT NOT NULL DEFAULT 'UTC',
     approval_required INTEGER NOT NULL DEFAULT 1,
+    -- Email of the member who owns this campaign; the scheduled worker sends
+    -- its due messages from this member's verified mailbox.
+    owner_email       TEXT,
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

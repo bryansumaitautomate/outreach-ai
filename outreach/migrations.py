@@ -189,6 +189,15 @@ def _m8_mailboxes_and_secrets(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _m9_campaigns_owner(conn: sqlite3.Connection) -> None:
+    """Record which member owns each campaign. The scheduled worker uses this
+    to send a campaign's due messages from that member's verified mailbox.
+    Additive; existing campaigns get NULL (owner-less) and are only sent by
+    the env mailbox fallback or manual Send-live by a member with a mailbox."""
+    if "owner_email" not in _table_columns(conn, "campaigns"):
+        conn.execute("ALTER TABLE campaigns ADD COLUMN owner_email TEXT")
+
+
 # Ordered list: (version, name, callable). Append-only.
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
@@ -199,6 +208,7 @@ MIGRATIONS = [
     (6, "events.actor", _m6_events_actor),
     (7, "inbound_events", _m7_inbound_events),
     (8, "mailboxes_and_secrets", _m8_mailboxes_and_secrets),
+    (9, "campaigns.owner_email", _m9_campaigns_owner),
 ]
 
 

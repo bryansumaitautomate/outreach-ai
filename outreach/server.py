@@ -169,7 +169,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "worker endpoint is disabled — set "
                                       "OUTREACH_WORKER_TOKEN to enable it"})
             return
-        supplied = self.headers.get("X-Worker-Token") or params.get("token") or ""
+        auth = self.headers.get("Authorization") or ""
+        bearer = auth[7:] if auth[:7].lower() == "bearer " else ""
+        supplied = (self.headers.get("X-Worker-Token") or bearer
+                    or params.get("token") or "")
         if not _hmac.compare_digest(supplied, config.WORKER_TOKEN):
             self._json(403, {"error": "invalid worker token"})
             return
@@ -457,8 +460,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/unsubscribe" and self.command == "GET":
             self._handle_unsubscribe(params)
             return
-        # Scheduled-sending worker trigger — token-gated (for cron), not a session.
-        if path == "/api/worker/run" and self.command == "POST":
+        # Scheduled-sending worker trigger — token-gated (for cron), not a
+        # session. Accept GET and POST: schedulers (Vercel Cron, GitHub
+        # Actions) issue GET.
+        if path == "/api/worker/run" and self.command in ("GET", "POST"):
             self._handle_worker_run(params)
             return
         if not path.startswith(PUBLIC_API):

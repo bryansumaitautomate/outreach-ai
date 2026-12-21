@@ -386,12 +386,7 @@ def campaign_send(conn, params, body, campaign_id: int):
     """
     from . import mailer, mailboxes
     owner = models.current_actor()
-    sender = None          # a verified member mailbox, if any
-    if owner:
-        for mb in mailboxes.list_for(conn, owner):
-            if mb.get("smtp_verified_at") and mb.get("status") == "active":
-                sender = mb
-                break
+    sender = mailboxes.default_sender(conn, owner) if owner else None
 
     if sender is not None:
         st = mailboxes.smtp_settings(conn, owner, sender["id"])

@@ -1,0 +1,57 @@
+name: Outreach scheduler
+
+# INSTALL: copy this file to .github/workflows/scheduler.yml in the repo
+#   (GitHub → Add file → Create new file → paste → commit), OR push it with a
+#   token that has the `workflow` scope. It lives here (outside .github/) only
+#   because the current push token lacks that scope.
+#
+# Autonomous engine: every 15 minutes, ping the token-gated worker endpoint so
+# approved, due follow-ups go out from each member's verified mailbox and
+# replies/bounces are read — no manual clicking.
+#
+# SETUP (one time):
+#   1. Pick a long random token. In your terminal:  openssl rand -hex 32
+#   2. Vercel → project → Settings → Environment Variables (Production):
+#        OUTREACH_WORKER_TOKEN = <that token>
+#      (The worker endpoint stays DISABLED until this is set, so autosend is
+#       strictly opt-in — nothing sends on its own until you do this.)
+#   3. GitHub → repo → Settings → Secrets and variables → Actions → New secret:
+#        OUTREACH_WORKER_TOKEN = <the same token>
+#   4. (Optional) set WORKER_URL repo variable if your domain isn't the default.
+#
+# Notes: GitHub cron timing is best-effort (can run a few minutes late) and
+# scheduled workflows auto-pause after 60 days without repo activity.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch: {}      # lets you run it on demand from the Actions tab
+
+concurrency:
+  group: outreach-scheduler
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger one worker pass
+        env:
+          TOKEN: ${{ secrets.OUTREACH_WORKER_TOKEN }}
+          WORKER_URL: ${{ vars.WORKER_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "OUTREACH_WORKER_TOKEN secret not set — nothing to do. Skipping."
+            exit 0
+          fi
+          URL="${WORKER_URL:-https://outreach-ai.vercel.app}/api/worker/run"
+          code=$(curl -sS -m 60 -o /tmp/worker.json -w '%{http_code}' \
+                   -H "Authorization: Bearer ${TOKEN}" "$URL" || echo 000)
+          echo "HTTP ${code}"
+          cat /tmp/worker.json 2>/dev/null || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::worker endpoint returned ${code}"
+            exit 1
+          fi

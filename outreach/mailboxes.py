@@ -67,6 +67,27 @@ def list_for(conn, owner: str) -> list[dict]:
     return [_public(r) for r in rows]
 
 
+def default_sender(conn, owner: str) -> dict | None:
+    """The member's first active, SMTP-verified mailbox (the one the scheduled
+    worker and live campaign send transmit from), or None if they have none."""
+    if not owner:
+        return None
+    for mb in list_for(conn, owner):
+        if mb.get("smtp_verified_at") and mb.get("status") == "active":
+            return mb
+    return None
+
+
+def verified_imap_boxes(conn) -> list[tuple[str, int]]:
+    """(owner_email, id) for every active mailbox with IMAP verified, across
+    all members — used by the scheduled worker to poll replies/bounces."""
+    rows = conn.execute(
+        "SELECT id, owner_email FROM mailboxes "
+        "WHERE status='active' AND imap_verified_at IS NOT NULL ORDER BY id"
+    ).fetchall()
+    return [(r["owner_email"], r["id"]) for r in rows]
+
+
 def _row(conn, owner: str, mailbox_id: int):
     """Internal: the full row (incl. secret_ref), owner-scoped, or None."""
     return conn.execute(

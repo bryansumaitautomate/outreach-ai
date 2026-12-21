@@ -1634,6 +1634,68 @@ class WorkerTest(unittest.TestCase):
         # The draft campaign's approved message is untouched by the worker.
         self.assertEqual(models.get_message(self.conn, draft_mid)["status"], "approved")
 
+    def test_worker_sends_from_owners_verified_mailbox(self):
+        """An active campaign owned by a member with a verified mailbox is sent
+        through THAT mailbox's SMTP settings, with no env live switch."""
+        from outreach import worker, mailboxes, mailer
+        owner = "rep@acme.test"
+        models.set_actor(owner)
+        self.addCleanup(lambda: models.set_actor(None))
+        camp, mid = self._approved_in("active")  # created while actor=owner
+        mb = mailboxes.create(self.conn, owner, dict(
+            from_email="rep@acme.test", smtp_host="smtp.rep", smtp_user="rep@acme.test",
+            smtp_password="pw", imap_host="imap.rep"))
+        orig_v = mailer.verify_connection
+        mailer.verify_connection = lambda st=None: None
+        try:
+            mailboxes.verify_smtp(self.conn, owner, mb["id"])
+        finally:
+            mailer.verify_connection = orig_v
+
+        captured = {}
+        orig_send = mailer.send
+
+        def fake_send(to, subject, body, from_email=None, from_name=None,
+                      message_id=None, settings=None):
+            captured["host"] = getattr(settings, "host", None)
+
+        mailer.send = fake_send
+        try:
+            r = worker.run_once(self.conn, poll=False)  # live=None → auto
+        finally:
+            mailer.send = orig_send
+        self.assertTrue(r["live"])
+        self.assertEqual(r["sent"], 1)
+        self.assertEqual(captured["host"], "smtp.rep")
+        self.assertEqual(r["per_campaign"][0]["via"], "mailbox rep@acme.test")
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+
+    def test_worker_poll_aggregates_member_mailboxes(self):
+        """run_once(poll=True) folds each verified mailbox's reply/bounce counts
+        into result['inbox']."""
+        from outreach import worker, mailboxes
+        calls = []
+
+        def fake_boxes(conn):
+            return [("a@x.test", 1), ("b@y.test", 2)]
+
+        def fake_poll(conn, owner, mbid):
+            calls.append((owner, mbid))
+            return {"seen": 3, "replies": 1, "bounces": 1, "review": 1}
+
+        o_boxes, o_poll = mailboxes.verified_imap_boxes, mailboxes.poll
+        mailboxes.verified_imap_boxes = fake_boxes
+        mailboxes.poll = fake_poll
+        try:
+            r = worker.run_once(self.conn, live=False)
+        finally:
+            mailboxes.verified_imap_boxes = o_boxes
+            mailboxes.poll = o_poll
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(r["inbox"]["mailboxes"], 2)
+        self.assertEqual(r["inbox"]["replies"], 2)
+        self.assertEqual(r["inbox"]["bounces"], 2)
+
 
 class UnsubscribeTokenTest(unittest.TestCase):
     """Signed opt-out tokens round-trip and reject tampering."""

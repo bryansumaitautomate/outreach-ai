@@ -27,26 +27,81 @@ from . import config, mailer, models
 from . import db as dbmod
 
 
-def run_once(conn, live: bool | None = None) -> dict:
-    """Process one dispatch pass for every active campaign. Returns an
-    aggregate summary. ``live`` defaults to whether live sending is enabled."""
-    if live is None:
-        live = mailer.is_live()
-    send_fn = mailer.send if live else None
+def _sender_for(conn, campaign) -> tuple[object, str]:
+    """Pick the send function + a human label for one campaign.
+
+    Preference: the campaign owner's own verified mailbox (per-member live
+    send). Fallback: the env main mailbox when env live sending is enabled.
+    Otherwise None → the labeled simulation (nothing on the wire)."""
+    from . import mailboxes
+    owner = campaign.get("owner_email")
+    mb = mailboxes.default_sender(conn, owner) if owner else None
+    if mb is not None:
+        st = mailboxes.smtp_settings(conn, owner, mb["id"])
+
+        def send_fn(to_email, subject, body_text, from_email=None,
+                    from_name=None, message_id=None, _st=st):
+            mailer.send(to_email, subject, body_text, from_email=from_email,
+                        from_name=from_name, message_id=message_id, settings=_st)
+        return send_fn, f"mailbox {mb['from_email']}"
+    if mailer.is_live():
+        return mailer.send, "env mailbox"
+    return None, "simulation"
+
+
+def _poll_replies(conn) -> dict:
+    """Poll every member's IMAP-verified mailbox once for replies/bounces.
+    A confirmed reply stops that sequence; a hard bounce auto-suppresses."""
+    from . import mailboxes
+    agg = {"mailboxes": 0, "replies": 0, "bounces": 0, "review": 0, "errors": 0}
+    for owner, mbid in mailboxes.verified_imap_boxes(conn):
+        agg["mailboxes"] += 1
+        try:
+            s = mailboxes.poll(conn, owner, mbid)
+            for k in ("replies", "bounces", "review"):
+                agg[k] += int(s.get(k, 0) or 0)
+        except Exception:  # one mailbox's failure must not sink the pass
+            agg["errors"] += 1
+    return agg
+
+
+def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
+    """One autonomous pass: send every active campaign's due, approved
+    messages from its owner's verified mailbox (env/simulation fallback), then
+    poll member mailboxes for replies/bounces. Every safeguard still runs in
+    run_send_simulation; only fully-approved, due messages are sent.
+
+    ``live`` forces the env-mailbox branch on/off for campaigns without an
+    owner mailbox (default: whatever env live sending is set to)."""
     campaigns = [c for c in models.list_campaigns(conn)
                  if c.get("status") == "active"]
     sent = 0
     held: dict[str, int] = {}
     per = []
+    any_live = False
     for c in campaigns:
+        if live is None:
+            send_fn, label = _sender_for(conn, c)
+        else:
+            # Explicit override still prefers the owner mailbox when present.
+            send_fn, label = _sender_for(conn, c)
+            if send_fn is None and live:
+                send_fn, label = mailer.send, "env mailbox"
+            elif not live:
+                send_fn, label = None, "simulation"
+        if send_fn is not None:
+            any_live = True
         r = models.run_send_simulation(conn, c["id"], send_fn=send_fn)
         sent += r["sent"]
         for k, v in r["held"].items():
             held[k] = held.get(k, 0) + v
         per.append({"campaign_id": c["id"], "name": c.get("name"),
-                    "sent": r["sent"]})
-    return {"live": bool(live), "campaigns": len(campaigns), "sent": sent,
-            "held": held, "per_campaign": per}
+                    "sent": r["sent"], "via": label})
+    result = {"live": any_live, "campaigns": len(campaigns), "sent": sent,
+              "held": held, "per_campaign": per}
+    if poll:
+        result["inbox"] = _poll_replies(conn)
+    return result
 
 
 def _loop(interval: int) -> None:

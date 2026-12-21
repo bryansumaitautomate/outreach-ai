@@ -289,10 +289,11 @@ def create_campaign(conn, data: dict) -> int:
     tz = data.get("timezone", d["timezone"]) or d["timezone"]
     if not timezones.is_valid_zone(tz):
         raise ValueError(f"unknown timezone '{tz}'")
+    owner = data.get("owner_email") or current_actor()
     cur = conn.execute(
         "INSERT INTO campaigns (name,status,from_name,from_email,daily_limit,"
-        "quiet_start,quiet_end,timezone,approval_required) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
+        "quiet_start,quiet_end,timezone,approval_required,owner_email) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             data.get("name", "Untitled campaign"),
             data.get("status", "draft"),
@@ -302,6 +303,7 @@ def create_campaign(conn, data: dict) -> int:
             data.get("quiet_end", d["quiet_end"]),
             tz,
             1 if data.get("approval_required", d["approval_required"]) else 0,
+            owner,
         ),
     )
     cid = int(cur.lastrowid)
