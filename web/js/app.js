@@ -871,6 +871,10 @@ async function reviewAndSend(campaignId) {
       <button class="btn sm" id="pk_none">Select none</button>
       <span class="cell-sub" id="pk_count" style="margin-left:8px"></span>
     </div>
+    ${AI_DRAFTING ? `<label style="display:flex;gap:8px;align-items:center;margin:0 0 8px;cursor:pointer">
+      <input type="checkbox" id="pk_ai" style="width:auto">
+      <span>✨ Write each draft with AI (Claude) — you still review &amp; approve every one before it sends.</span>
+    </label>` : ""}
     <div id="pk_list" style="max-height:48vh;overflow:auto;border:1px solid var(--line);border-radius:8px">
       ${groupHtml}
     </div>
@@ -930,7 +934,8 @@ async function reviewAndSend(campaignId) {
   $("#pk_next").addEventListener("click", () => {
     const ids = cks().filter((c) => c.checked).map((c) => Number(c.dataset.id));
     if (!ids.length) return toast("Select at least one contact", "bad");
-    openReviewScreen(campaignId, ids);
+    const useAi = !!($("#pk_ai") && $("#pk_ai").checked);
+    openReviewScreen(campaignId, ids, useAi);
   });
   sync();
 }
@@ -940,11 +945,11 @@ async function reviewAndSend(campaignId) {
 // selected batch. Anything edited after this screen opened is held server-side
 // (revision+recipient binding); opt-outs, quiet hours and daily limits still
 // apply in the send pass.
-async function openReviewScreen(campaignId, contactIds) {
+async function openReviewScreen(campaignId, contactIds, useAi) {
   let data;
   try {
     data = await api(`/api/campaigns/${campaignId}/review`,
-                     { body: { contact_ids: contactIds } });
+                     { body: { contact_ids: contactIds, use_ai: !!useAi } });
   } catch (e) { return toast(e.message, "bad"); }
   const items = data.items || [];
   if (!items.length) {
@@ -967,7 +972,7 @@ async function openReviewScreen(campaignId, contactIds) {
       </div>
     </label>`).join("");
   openModal("Review & send", `
-    <div class="field-hint">From: ${sender}${data.drafted ? ` · ${data.drafted} new draft(s) auto-created` : ""}</div>
+    <div class="field-hint">From: ${sender}${data.drafted ? ` · ${data.drafted} new draft(s) auto-created` : ""}${data.ai_written ? ` · ✨ ${data.ai_written} written by AI` : ""}${data.ai_failed ? ` · ${data.ai_failed} fell back to template` : ""}</div>
     <div style="max-height:52vh;overflow:auto;margin:10px 0">${rows}</div>
     <div class="field-hint">Approval binds to the exact text and recipient shown here.
       Anything changed after this screen opened is held; opt-outs, quiet hours and
@@ -1776,6 +1781,97 @@ function importResult(r) {
 }
 
 /* ---------------- roadmap ---------------- */
+
+views.guide = async (el) => {
+  el.innerHTML = `
+    <div class="page-head"><div class="grow">
+      <h1>Guide — how to use this</h1>
+      <p class="page-sub">The short version: add who you're emailing, write a
+      campaign, then review &amp; send. Nothing is ever emailed until you approve it.</p>
+    </div></div>
+
+    <div class="md card">
+      <h2>Quick start (5 steps)</h2>
+      <ol>
+        <li><strong>Connect your mailbox.</strong> Go to
+          <a href="#/mailbox">My Mailbox</a>, add your SMTP/IMAP details and verify
+          both. Emails send <em>from</em> this mailbox; it's encrypted at rest.</li>
+        <li><strong>Add contacts.</strong> Add them under
+          <a href="#/contacts">Contacts</a> (linked to a
+          <a href="#/companies">Company</a>), or bulk-load a spreadsheet from
+          <a href="#/data">Import / Export</a> — so you're not typing them one by
+          one. Each contact needs a valid email.</li>
+        <li><strong>Create a campaign.</strong> Under
+          <a href="#/campaigns">Campaigns</a>, click <em>+ New campaign</em>. Set the
+          from-name/email, a step with a subject and body (use tokens like
+          <code>{{first_name}}</code>), and your safety settings (quiet hours,
+          timezone, daily limit).</li>
+        <li><strong>Review &amp; send.</strong> On the campaign row click
+          <strong>Review &amp; send</strong>. Pick who gets it (whole companies at
+          once), then you'll see every email's exact sender, recipient, subject and
+          body on one screen.</li>
+        <li><strong>Approve.</strong> Click <em>Approve &amp; simulate</em> to dry-run
+          (nothing is emailed), or <em>Approve &amp; send (live)</em> to actually
+          send over your mailbox. Done.</li>
+      </ol>
+
+      <h2>The one rule: nothing sends without your approval</h2>
+      <p>Every draft starts as <em>pending approval</em>. Sending only ever goes out
+      for drafts you approved, bound to the <strong>exact text and recipient</strong>
+      you saw. If you edit a draft after opening the review screen, that one is
+      <strong>held</strong> (it needs a fresh look) while the rest of the batch
+      proceeds. On top of that, every send pass still honors opt-outs
+      (<a href="#/suppressions">Suppressions</a>), quiet hours and your daily limit.</p>
+
+      <h2>Choosing contacts</h2>
+      <p>In <strong>Review &amp; send</strong>, the picker groups contacts by company.
+      Tick a <strong>company header</strong> to take everyone in it at once, search by
+      name / email / company, or use <em>Select all / none</em>. Only the contacts you
+      pick get a draft.</p>
+
+      <h2>Writing the emails</h2>
+      <p>By default, drafts are filled from your campaign template with tokens like
+      <code>{{first_name}}</code> and <code>{{company}}</code> swapped in.${AI_DRAFTING ? `
+      You can also tick <strong>“✨ Write each draft with AI”</strong> in the picker to
+      have Claude write each one — they still land in the review queue for your
+      approval, exactly like template drafts.` : `
+      <em>AI drafting (have Claude write each email) is available when the operator
+      enables it on the server.</em>`}
+      You can edit any draft on the review screen before approving.</p>
+
+      <h2>Simulate vs. live</h2>
+      <ul>
+        <li><strong>Approve &amp; simulate</strong> — runs the full pipeline
+          (approval → suppression → quiet hours → daily limit) and marks drafts sent
+          <em>locally only</em>. No email leaves. Use it to rehearse safely.</li>
+        <li><strong>Approve &amp; send (live)</strong> — actually emails over your
+          verified mailbox. ${LIVE ? "Live sending is enabled on this server." : "Needs a verified mailbox connected under My Mailbox."}</li>
+      </ul>
+
+      <h2>After you send</h2>
+      <ul>
+        <li><strong>Replies &amp; bounces</strong> are detected from your mailbox
+          (IMAP): a reply pauses that contact's sequence; a bounce auto-adds the
+          address to <a href="#/suppressions">Suppressions</a>.</li>
+        <li><strong>Autonomous engine</strong> (optional) — a scheduled worker drips
+          due follow-ups and checks replies for you. Opt in with a worker token.</li>
+        <li><strong>Dashboard</strong> — see the funnel and recent activity on the
+          <a href="#/dashboard">Dashboard</a>.</li>
+      </ul>
+
+      <h2>Keeping deliverability healthy</h2>
+      <ul>
+        <li>Set a realistic <strong>daily limit</strong> and <strong>quiet hours</strong>
+          on each campaign — the send pass enforces both.</li>
+        <li>Check <a href="#/domain">Sending domain</a> for SPF/DMARC health.</li>
+        <li>Honor opt-outs — unsubscribes and bounces land in
+          <a href="#/suppressions">Suppressions</a> and are skipped automatically.</li>
+      </ul>
+
+      <p class="field-hint" style="margin-top:14px">Want the engineering view of what's
+      built vs. planned? See the <a href="#/roadmap">Roadmap</a>.</p>
+    </div>`;
+};
 
 views.roadmap = async (el) => {
   el.innerHTML = `

@@ -436,11 +436,19 @@ def set_steps(conn, campaign_id: int, steps: list[dict]) -> None:
 # --------------------------------------------------------------------------
 
 def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = None,
-                      step_number: int = 1) -> dict:
+                      step_number: int = 1, use_ai: bool = False,
+                      ai_client=None) -> dict:
     """Render step-N drafts for the given contacts (or all contacts).
 
     Drafts start in 'pending_approval' (approval-by-default). Contacts that
     are suppressed or lack a usable email are skipped and reported.
+
+    When ``use_ai`` is set AND AI drafting is enabled, each draft's subject and
+    body are written by the model (per contact) instead of the token template;
+    any single AI failure falls back to the template for that contact so a
+    whole batch is never lost. AI-written or not, every draft lands in
+    'pending_approval' — nothing is approved or sent here. ``ai_client`` is
+    injected by tests.
     """
     campaign = get_campaign(conn, campaign_id)
     if not campaign:
@@ -456,8 +464,13 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     else:
         contacts = list_contacts(conn, limit=100000)
 
+    ai_on = False
+    if use_ai:
+        from . import drafter
+        ai_on = drafter.is_enabled()
+
     sup_emails, sup_domains = suppression_sets(conn)
-    created, skipped = 0, []
+    created, skipped, ai_written, ai_failed = 0, [], 0, 0
     for ct in contacts:
         email = (ct.get("email") or "").strip().lower()
         if not email:
@@ -477,19 +490,36 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
         company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
         ctx = personalize.build_context(ct, company, campaign.get("from_name") or "")
         rendered = personalize.render_message(step["subject"], step["body"], ctx)
+        subject, body = rendered["subject"], rendered["body"]
+        note = {"missing": rendered["missing_tokens"],
+                "unknown": rendered["unknown_tokens"]}
+        if ai_on:
+            # AI-write this draft; on any failure fall back to the template so a
+            # single contact never loses the whole batch. Still pending_approval.
+            try:
+                ai = drafter.draft_fields(ct, company or {}, campaign,
+                                          step_number, client=ai_client)
+                subject, body = ai["subject"], ai["body"]
+                note["ai"] = True
+                ai_written += 1
+            except drafter.DraftError as e:
+                note["ai_error"] = str(e)[:200]
+                ai_failed += 1
         conn.execute(
             "INSERT INTO messages (campaign_id,contact_id,step_number,subject,body,"
             "token_notes,status) VALUES (?,?,?,?,?,?, 'pending_approval')",
-            (campaign_id, ct["id"], step_number, rendered["subject"], rendered["body"],
-             dbmod.dump_json({"missing": rendered["missing_tokens"],
-                              "unknown": rendered["unknown_tokens"]})),
+            (campaign_id, ct["id"], step_number, subject, body,
+             dbmod.dump_json(note)),
         )
         created += 1
     dbmod.safe_commit(conn)
     log_event(conn, "messages_generated",
               f"{created} draft(s) for {campaign['name']}",
-              entity=f"campaign:{campaign_id}", meta={"created": created})
-    return {"created": created, "skipped": skipped}
+              entity=f"campaign:{campaign_id}",
+              meta={"created": created, "ai_written": ai_written,
+                    "ai_failed": ai_failed})
+    return {"created": created, "skipped": skipped,
+            "ai_written": ai_written, "ai_failed": ai_failed}
 
 
 def preview_message(conn, campaign_id: int, contact_id: int | None = None,

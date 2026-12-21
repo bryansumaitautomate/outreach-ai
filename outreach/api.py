@@ -466,9 +466,11 @@ def campaign_review(conn, params, body, campaign_id: int):
                                 and all(isinstance(i, int) for i in ids)
                                 and len(ids) <= 5000):
         raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
+    from . import drafter
+    use_ai = bool(body.get("use_ai")) and drafter.is_enabled()
     try:
-        drafted = models.generate_messages(conn, campaign_id,
-                                           contact_ids=ids, step_number=step)
+        drafted = models.generate_messages(conn, campaign_id, contact_ids=ids,
+                                           step_number=step, use_ai=use_ai)
     except ValueError as e:
         raise ApiError(400, str(e))
     sel = set(ids) if ids is not None else None
@@ -491,6 +493,9 @@ def campaign_review(conn, params, body, campaign_id: int):
         "from_name": campaign.get("from_name") or "",
         "from_email": campaign.get("from_email") or "",
         "drafted": drafted.get("created", 0),
+        "ai_enabled": drafter.is_enabled(),
+        "ai_written": drafted.get("ai_written", 0),
+        "ai_failed": drafted.get("ai_failed", 0),
         "items": items,
     }
 

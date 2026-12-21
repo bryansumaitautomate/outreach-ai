@@ -108,13 +108,26 @@ def _parse(text: str) -> tuple[str, str]:
     return subject, body
 
 
-def draft_for_message(conn, message_id: int, client=None) -> dict:
-    """Return a suggested {"subject","body"} for a draft message. Does NOT save
-    or approve. `client` is a callable (system, prompt) -> text; it defaults to
-    the live Anthropic client and is injected by tests."""
+def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,
+                 client=None) -> dict:
+    """Return an AI-written {"subject","body"} from raw context (no saved
+    message needed). Used both by the per-message suggestion and by bulk
+    auto-drafting. Does NOT save or approve. Raises DraftError on any failure.
+    `client` is a callable (system, prompt) -> text, injected by tests."""
     if not is_enabled():
         raise DraftError("AI drafting is disabled — set OUTREACH_AI_DRAFTING=1 "
                          "and OUTREACH_ANTHROPIC_API_KEY to enable it.")
+    client = client or _anthropic_client
+    text = client(_SYSTEM, _prompt(contact or {}, company or {},
+                                   campaign or {}, step or 1))
+    subject, body = _parse(text)
+    # Trim to the editor's field limits so the suggestion stays saveable.
+    return {"subject": subject[:500], "body": body[:5000]}
+
+
+def draft_for_message(conn, message_id: int, client=None) -> dict:
+    """Return a suggested {"subject","body"} for a saved draft message. Does
+    NOT save or approve. Thin wrapper over draft_fields that loads context."""
     m = models.get_message(conn, message_id)
     if m is None:
         raise DraftError("message not found")
@@ -123,9 +136,5 @@ def draft_for_message(conn, message_id: int, client=None) -> dict:
     if contact.get("company_id"):
         company = models.get_company(conn, contact["company_id"]) or {}
     campaign = models.get_campaign(conn, m["campaign_id"]) or {}
-    client = client or _anthropic_client
-    text = client(_SYSTEM, _prompt(contact, company, campaign,
-                                   m.get("step_number") or 1))
-    subject, body = _parse(text)
-    # Trim to the editor's field limits so the suggestion stays saveable.
-    return {"subject": subject[:500], "body": body[:5000]}
+    return draft_fields(contact, company, campaign,
+                        m.get("step_number") or 1, client=client)

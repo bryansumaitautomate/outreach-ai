@@ -364,6 +364,69 @@ class BatchReviewApproveSendTest(unittest.TestCase):
                 self.conn, {}, {"live": True, "items": batch}, self.camp)
 
 
+class AiBulkDraftTest(unittest.TestCase):
+    """AI-written drafts in the bulk auto-draft flow: model writes each draft,
+    failures fall back to the template, and every draft still lands in
+    pending_approval (never approved/sent here)."""
+
+    def setUp(self):
+        from outreach import config, drafter
+        self.config, self.drafter = config, drafter
+        self.conn = make_conn()
+        co = models.upsert_company(self.conn, {"name": "Acme", "domain": "acme.test"})
+        for n in ("Ann", "Ben"):
+            models.upsert_contact(self.conn, {"company_id": co, "first_name": n,
+                                              "email": f"{n.lower()}@acme.test"})
+        self.camp = models.create_campaign(self.conn, {"name": "C"})
+        models.set_steps(self.conn, self.camp,
+                         [{"step_number": 1, "subject": "T {{first_name}}",
+                           "body": "B {{first_name}}", "wait_days": 0}])
+        # Enable the feature flag for the duration of the test only.
+        self._saved = (config.AI_DRAFTING, config.ANTHROPIC_API_KEY)
+        config.AI_DRAFTING, config.ANTHROPIC_API_KEY = True, "test-key"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self.config.AI_DRAFTING, self.config.ANTHROPIC_API_KEY = self._saved
+
+    def test_ai_writes_each_draft_pending_approval(self):
+        calls = []
+        def client(system, prompt):
+            calls.append(prompt)
+            return '{"subject": "AI subject", "body": "AI body here"}'
+        res = models.generate_messages(self.conn, self.camp, use_ai=True,
+                                       ai_client=client)
+        self.assertEqual(res["created"], 2)
+        self.assertEqual(res["ai_written"], 2)
+        self.assertEqual(res["ai_failed"], 0)
+        self.assertEqual(len(calls), 2)
+        msgs = models.list_messages(self.conn, campaign_id=self.camp, limit=100)
+        self.assertTrue(all(m["subject"] == "AI subject" for m in msgs))
+        self.assertTrue(all(m["body"] == "AI body here" for m in msgs))
+        # Nothing was approved or sent — gate intact.
+        self.assertTrue(all(m["status"] == "pending_approval" for m in msgs))
+
+    def test_ai_failure_falls_back_to_template(self):
+        def boom(system, prompt):
+            raise self.drafter.DraftError("model unavailable")
+        res = models.generate_messages(self.conn, self.camp, use_ai=True,
+                                       ai_client=boom)
+        self.assertEqual(res["created"], 2)
+        self.assertEqual(res["ai_written"], 0)
+        self.assertEqual(res["ai_failed"], 2)
+        msgs = models.list_messages(self.conn, campaign_id=self.camp, limit=100)
+        subs = sorted(m["subject"] for m in msgs)
+        self.assertEqual(subs, ["T Ann", "T Ben"])  # template used
+        self.assertTrue(all(m["status"] == "pending_approval" for m in msgs))
+
+    def test_use_ai_false_never_calls_model(self):
+        def client(system, prompt):
+            raise AssertionError("must not call the model when use_ai is off")
+        res = models.generate_messages(self.conn, self.camp, use_ai=False,
+                                       ai_client=client)
+        self.assertEqual(res["ai_written"], 0)
+
+
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
     the insert-only save — all with mock pages, no network."""
