@@ -1259,7 +1259,18 @@ views.mailbox = async (el) => {
           try {
             const r = await api(`/api/mailboxes/${id}/poll`, {body: {}});
             const s = r.summary;
-            toast(`Checked: ${s.replies} reply(s), ${s.bounces} bounce(s), ${s.review} for review`, "ok");
+            const nothing = !s.seen;
+            openModal("Reply check complete", `
+              <div class="poll-result">
+                <p class="poll-sub">${nothing ? "No new messages in this mailbox." : `Read ${s.seen} new message${s.seen === 1 ? "" : "s"}.`}</p>
+                <div class="poll-grid">
+                  <div class="poll-stat"><span class="poll-n ${s.replies ? "ok" : ""}">${s.replies}</span><span class="poll-lbl">repl${s.replies === 1 ? "y" : "ies"}<br><small>sequence paused</small></span></div>
+                  <div class="poll-stat"><span class="poll-n ${s.bounces ? "bad" : ""}">${s.bounces}</span><span class="poll-lbl">bounce${s.bounces === 1 ? "" : "s"}<br><small>auto-suppressed</small></span></div>
+                  <div class="poll-stat"><span class="poll-n ${s.review ? "warn" : ""}">${s.review}</span><span class="poll-lbl">for review</span></div>
+                </div>
+                <div class="rc-actions"><button class="btn primary" data-close-modal>Done</button></div>
+              </div>`);
+            $("#modalBody [data-close-modal]").addEventListener("click", closeModal);
           } finally { b.disabled = false; b.textContent = old; }
           return;
         }
