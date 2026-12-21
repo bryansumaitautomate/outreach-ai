@@ -78,6 +78,14 @@ PUBLIC_URL = os.environ.get("OUTREACH_PUBLIC_URL", "").strip().rstrip("/")
 SECRET_KEY = (os.environ.get("OUTREACH_SECRET_KEY", "").strip()
               or "outreach-dev-insecure-key")
 
+# Scheduled-sending worker. It processes due messages for ACTIVE campaigns so
+# follow-ups drip automatically. WORKER_TOKEN gates the HTTP trigger endpoint
+# (POST /api/worker/run) — the endpoint is DISABLED unless this is set, which
+# is how a serverless cron (e.g. Vercel Cron) drives one pass. WORKER_INTERVAL
+# is the sleep (seconds) for the standalone loop runner on a persistent host.
+WORKER_TOKEN = os.environ.get("OUTREACH_WORKER_TOKEN", "").strip()
+WORKER_INTERVAL = int(os.environ.get("OUTREACH_WORKER_INTERVAL", "300") or "300")
+
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {

@@ -851,6 +851,40 @@ class LiveSendTest(unittest.TestCase):
             self.assertFalse(mailer.is_live())
 
 
+class WorkerTest(unittest.TestCase):
+    """The scheduled worker processes ONLY active campaigns and honors every
+    dispatch safeguard (here in simulation — live=False)."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _approved_in(self, status):
+        cid = models.upsert_company(self.conn, {"name": f"Co-{status}",
+                                                "domain": f"{status}.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                          "email": f"p@{status}.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": status, "status": status,
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        models.generate_messages(self.conn, camp)
+        mid = models.list_messages(self.conn, campaign_id=camp)[0]["id"]
+        models.approve_message(self.conn, mid, 1, f"p@{status}.example")
+        return camp, mid
+
+    def test_worker_sends_active_campaigns_only(self):
+        from outreach import worker
+        _, active_mid = self._approved_in("active")
+        _, draft_mid = self._approved_in("draft")
+        r = worker.run_once(self.conn, live=False)
+        self.assertEqual(r["campaigns"], 1)   # only the active one
+        self.assertEqual(r["sent"], 1)
+        self.assertFalse(r["live"])
+        self.assertEqual(models.get_message(self.conn, active_mid)["status"], "sent")
+        # The draft campaign's approved message is untouched by the worker.
+        self.assertEqual(models.get_message(self.conn, draft_mid)["status"], "approved")
+
+
 class UnsubscribeTokenTest(unittest.TestCase):
     """Signed opt-out tokens round-trip and reject tampering."""
 

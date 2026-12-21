@@ -841,5 +841,30 @@ class UnsubscribeEndpointTest(ServerTestBase):
         self.assertEqual(status, 200)
 
 
+class WorkerEndpointTest(ServerTestBase):
+    """POST /api/worker/run is disabled unless OUTREACH_WORKER_TOKEN is set, and
+    then requires the matching token (header or ?token=)."""
+
+    def test_disabled_without_token(self):
+        status, body, _, _ = self.post("/api/worker/run", {})
+        self.assertEqual(status, 404)
+
+    def test_enabled_with_token(self):
+        from outreach import config as cfg
+        old = cfg.WORKER_TOKEN
+        cfg.WORKER_TOKEN = "s3cret-token"
+        try:
+            status, body, _, _ = self.post("/api/worker/run", {},
+                                           headers={"X-Worker-Token": "s3cret-token"})
+            self.assertEqual(status, 200, body)
+            self.assertIn("sent", body)
+            self.assertIn("campaigns", body)
+            bad, _, _, _ = self.post("/api/worker/run", {},
+                                     headers={"X-Worker-Token": "wrong"})
+            self.assertEqual(bad, 403)
+        finally:
+            cfg.WORKER_TOKEN = old
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,7 +78,7 @@ ROUTES = [
 ]
 
 # API paths reachable without a session. Everything else requires login.
-PUBLIC_API = ("/api/auth/", "/api/meta", "/api/unsubscribe")
+PUBLIC_API = ("/api/auth/", "/api/meta", "/api/unsubscribe", "/api/worker/run")
 
 SESSION_COOKIE = "outreach_session"
 _SESSION_MAX_AGE = 7 * 24 * 3600  # 7 days, matches auth.SESSION_DAYS
@@ -143,6 +143,23 @@ class Handler(BaseHTTPRequestHandler):
             "<h1>You're unsubscribed</h1><p><strong>" + _h.escape(email) +
             "</strong> has been removed. You will not receive further emails "
             "from this sender.</p>")
+
+    def _handle_worker_run(self, params: dict) -> None:
+        """Run one scheduled-sending pass. Gated by OUTREACH_WORKER_TOKEN (the
+        endpoint is disabled unless the token is configured); the caller supplies
+        it via the X-Worker-Token header or a ?token= param. Meant for a cron /
+        serverless scheduler — not a browser session."""
+        import hmac as _hmac
+        from . import config, worker
+        if not config.WORKER_TOKEN:
+            self._json(404, {"error": "worker endpoint is disabled — set "
+                                      "OUTREACH_WORKER_TOKEN to enable it"})
+            return
+        supplied = self.headers.get("X-Worker-Token") or params.get("token") or ""
+        if not _hmac.compare_digest(supplied, config.WORKER_TOKEN):
+            self._json(403, {"error": "invalid worker token"})
+            return
+        self._json(200, worker.run_once(self.conn))
 
     def _loopback_hosts(self) -> set[str]:
         """The only acceptable Host headers: loopback names at the port this
@@ -382,6 +399,10 @@ class Handler(BaseHTTPRequestHandler):
         # Public opt-out landing — no session required (recipients aren't members).
         if path == "/api/unsubscribe" and self.command == "GET":
             self._handle_unsubscribe(params)
+            return
+        # Scheduled-sending worker trigger — token-gated (for cron), not a session.
+        if path == "/api/worker/run" and self.command == "POST":
+            self._handle_worker_run(params)
             return
         if not path.startswith(PUBLIC_API):
             from . import auth
