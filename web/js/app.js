@@ -941,6 +941,38 @@ async function previewForm(c) {
   render();
 }
 
+// Hourly options (00:00..23:00) for the quiet-hours selects. A "none" option
+// clears them; any already-saved non-hourly value (e.g. "20:30") is preserved.
+function quietHourOptions(selected) {
+  const opts = ['<option value="">— none —</option>'];
+  for (let h = 0; h < 24; h++) {
+    const v = String(h).padStart(2, "0") + ":00";
+    opts.push(`<option value="${v}" ${selected === v ? "selected" : ""}>${v}</option>`);
+  }
+  if (selected && !/^\d{2}:00$/.test(selected)) {
+    opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
+  }
+  return opts.join("");
+}
+
+// IANA timezone options, taken from the browser when available so every value
+// is valid; falls back to a short curated list. UTC first; a stored value not
+// in the list is preserved so editing never silently drops it.
+function timezoneOptions(selected) {
+  let zones = [];
+  try { zones = Intl.supportedValuesOf("timeZone"); } catch (_) { zones = []; }
+  if (!zones.length) {
+    zones = ["UTC", "America/New_York", "America/Chicago", "America/Denver",
+      "America/Los_Angeles", "Europe/London", "Europe/Paris", "Europe/Berlin",
+      "Asia/Kolkata", "Asia/Singapore", "Asia/Tokyo", "Australia/Sydney"];
+  }
+  if (!zones.includes("UTC")) zones.unshift("UTC");
+  const sel = selected || "UTC";
+  if (!zones.includes(sel)) zones.unshift(sel);
+  return zones.map((z) =>
+    `<option value="${esc(z)}" ${z === sel ? "selected" : ""}>${esc(z)}</option>`).join("");
+}
+
 async function campaignForm(existing = null) {
   openModal(existing ? "Campaign settings" : "New campaign", `
     <label>Name *</label><input type="text" id="k_name" maxlength="200" value="${esc(existing?.name||"")}">
@@ -951,15 +983,14 @@ async function campaignForm(existing = null) {
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 12px">
       <div><label>Daily limit</label><input type="number" id="k_limit" min="1" max="2000" value="${existing?.daily_limit ?? 50}">
         <div class="field-hint">Max ${LIVE?"":"simulated "}sends per day.</div></div>
-      <div><label>Quiet from</label><input type="text" id="k_qs" placeholder="20:00" value="${esc(existing?.quiet_start||"")}"></div>
-      <div><label>Quiet until</label><input type="text" id="k_qe" placeholder="08:00" value="${esc(existing?.quiet_end||"")}"></div>
+      <div><label>Quiet from</label><select id="k_qs">${quietHourOptions(existing?.quiet_start||"")}</select></div>
+      <div><label>Quiet until</label><select id="k_qe">${quietHourOptions(existing?.quiet_end||"")}</select></div>
     </div>
-    <div style="margin-top:12px"><label>Timezone (IANA)</label>
-      <input type="text" id="k_tz" placeholder="UTC" value="${esc(existing?.timezone||"UTC")}"></div>
+    <div style="margin-top:12px"><label>Timezone</label>
+      <select id="k_tz">${timezoneOptions(existing?.timezone||"UTC")}</select></div>
     <div class="field-hint">Quiet hours are judged in this zone, and a schedule time you enter
       is read as local wall-clock here before being resolved to an absolute instant
-      (DST gaps shift forward; ambiguous "fall-back" times take the later instant).
-      Use an IANA name such as <code>America/New_York</code> or <code>Europe/London</code>.</div>
+      (DST gaps shift forward; ambiguous "fall-back" times take the later instant).</div>
     <label style="display:flex;gap:8px;align-items:center;margin-top:14px">
       <input type="checkbox" id="k_approval" style="width:auto" ${(!existing || existing.approval_required) ? "checked" : ""} disabled>
       Require approval before dispatch (always on in this build)
