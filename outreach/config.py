@@ -93,6 +93,17 @@ WORKER_INTERVAL = int(os.environ.get("OUTREACH_WORKER_INTERVAL", "300") or "300"
 WEBHOOK_PROVIDER = os.environ.get("OUTREACH_WEBHOOK_PROVIDER", "").strip()
 WEBHOOK_SECRET = os.environ.get("OUTREACH_WEBHOOK_SECRET", "").strip()
 
+# Inbound mailbox reader (IMAP) for replies and bounce notices. Reading is
+# disabled until a host and user are configured; see outreach/inbox.py. This
+# is the Sellbird-style path to bounce/reply handling without a provider
+# webhook — the mailbox itself is the feedback channel.
+IMAP_HOST = os.environ.get("OUTREACH_IMAP_HOST", "").strip()
+IMAP_PORT = int(os.environ.get("OUTREACH_IMAP_PORT", "993") or "993")
+IMAP_USER = os.environ.get("OUTREACH_IMAP_USER", "").strip()
+IMAP_PASSWORD = os.environ.get("OUTREACH_IMAP_PASSWORD", "")
+IMAP_MAILBOX = os.environ.get("OUTREACH_IMAP_MAILBOX", "INBOX").strip() or "INBOX"
+IMAP_SECURITY = os.environ.get("OUTREACH_IMAP_SECURITY", "ssl").strip() or "ssl"
+
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {

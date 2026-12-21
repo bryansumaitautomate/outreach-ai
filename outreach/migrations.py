@@ -131,6 +131,24 @@ def _m6_events_actor(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN actor TEXT")
 
 
+def _m7_inbound_events(conn: sqlite3.Connection) -> None:
+    """Processed-mailbox-event ledger (replies & bounces read over IMAP).
+    Additive. The UNIQUE uid is what makes reprocessing the same email a
+    no-op; no user data is touched."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS inbound_events (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid                 TEXT NOT NULL UNIQUE,
+            kind                TEXT NOT NULL,
+            recipient           TEXT,
+            matched_message_id  INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            action              TEXT,
+            detail              TEXT,
+            created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+    """)
+
+
 # Ordered list: (version, name, callable). Append-only.
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
@@ -139,6 +157,7 @@ MIGRATIONS = [
     (4, "operator_tables", _m4_operator_tables),
     (5, "campaigns.timezone", _m5_campaigns_timezone),
     (6, "events.actor", _m6_events_actor),
+    (7, "inbound_events", _m7_inbound_events),
 ]
 
 

@@ -808,6 +808,81 @@ def record_delivery_event(conn, email: str, event_type: str,
             "reason": reason, "already": already}
 
 
+def sent_message_to(conn, recipient: str) -> int | None:
+    """The id of the most recent message actually dispatched to `recipient`
+    (by approved_recipient — the exact address a send covered), or None. Used
+    to tie an inbound reply/bounce to one of our outbound messages before
+    acting on it; an inbound with no match is left for review."""
+    norm = verify.normalize(recipient)
+    if not norm:
+        return None
+    row = conn.execute(
+        "SELECT id FROM messages WHERE status IN ('sent','replied','bounced') "
+        "AND LOWER(IFNULL(approved_recipient,''))=? "
+        "ORDER BY datetime(sent_at) DESC LIMIT 1", (norm,)).fetchone()
+    return int(row["id"]) if row else None
+
+
+def stop_followups_for_recipient(conn, recipient: str) -> dict:
+    """A confirmed reply from `recipient`: mark their latest dispatched message
+    'replied' and stop any not-yet-sent follow-ups to them (pending/approved/
+    scheduled -> skipped). Idempotent: re-running changes nothing once the
+    sent row is 'replied' and the drafts are 'skipped'."""
+    norm = verify.normalize(recipient)
+    if not norm:
+        raise ValueError("a recipient email is required")
+    with dbmod.atomic(conn):
+        row = conn.execute(
+            "SELECT id FROM messages WHERE status='sent' "
+            "AND LOWER(IFNULL(approved_recipient,''))=? "
+            "ORDER BY datetime(sent_at) DESC LIMIT 1", (norm,)).fetchone()
+        replied_id = int(row["id"]) if row else None
+        if replied_id is not None:
+            conn.execute("UPDATE messages SET status='replied', updated_at=? "
+                         "WHERE id=? AND status='sent'", (_now_iso(), replied_id))
+        cur = conn.execute(
+            "UPDATE messages SET status='skipped', updated_at=? "
+            "WHERE status IN ('pending_approval','approved','scheduled') "
+            "AND EXISTS (SELECT 1 FROM contacts ct WHERE ct.id=messages.contact_id "
+            "            AND LOWER(IFNULL(ct.email,''))=?)", (_now_iso(), norm))
+        stopped = cur.rowcount
+        log_event(conn, "reply_received", norm,
+                  meta={"replied_message_id": replied_id,
+                        "followups_stopped": stopped})
+    return {"recipient": norm, "replied_message_id": replied_id,
+            "stopped": stopped}
+
+
+def register_inbound(conn, uid: str, kind: str, recipient: str = None,
+                     matched_message_id: int = None, action: str = None,
+                     detail: str = None) -> bool:
+    """Record that one inbound email (identified by `uid`) has been processed.
+    Returns True if newly recorded, False if this uid was already seen — the
+    idempotency gate that makes reprocessing the same email a no-op."""
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO inbound_events "
+        "(uid, kind, recipient, matched_message_id, action, detail) "
+        "VALUES (?,?,?,?,?,?)",
+        (uid, kind, (recipient or None), matched_message_id, action, detail))
+    # rowcount is the reliable signal for INSERT OR IGNORE: 1 = newly inserted,
+    # 0 = a duplicate uid was ignored. (lastrowid can stay non-zero on ignore.)
+    newly = cur.rowcount == 1
+    dbmod.safe_commit(conn)
+    return newly
+
+
+def list_inbound_events(conn, kind: str | None = None) -> list[dict]:
+    if kind:
+        rows = conn.execute(
+            "SELECT * FROM inbound_events WHERE kind=? "
+            "ORDER BY datetime(created_at) DESC", (kind,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM inbound_events ORDER BY datetime(created_at) DESC"
+        ).fetchall()
+    return dbmod.rows_to_list(rows)
+
+
 def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
                          evaluated_revision: int, when_iso: str) -> bool:
     """Conditionally mark one evaluated message as simulated-sent.

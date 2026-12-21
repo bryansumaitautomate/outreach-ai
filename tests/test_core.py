@@ -1029,6 +1029,151 @@ class DeliveryEventTest(unittest.TestCase):
         self.assertEqual(worker.run_once(self.conn, live=False)["sent"], 0)
 
 
+def _raw_email(headers, body="hello there"):
+    h = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    return (h + "\r\n" + body).encode("utf-8")
+
+
+def _bounce_dsn(addr, status="5.1.1", msgid="<b1@mail.example>"):
+    b = "=BOUND="
+    return (
+        "From: Mail Delivery Subsystem <mailer-daemon@mail.example>\r\n"
+        "To: me@acme.example\r\n"
+        "Subject: Delivery Status Notification (Failure)\r\n"
+        f"Message-ID: {msgid}\r\n"
+        f"Content-Type: multipart/report; report-type=delivery-status; "
+        f"boundary=\"{b}\"\r\n\r\n"
+        f"--{b}\r\n"
+        "Content-Type: text/plain\r\n\r\n"
+        "Your message wasn't delivered.\r\n"
+        f"--{b}\r\n"
+        "Content-Type: message/delivery-status\r\n\r\n"
+        "Reporting-MTA: dns; mail.example\r\n\r\n"
+        f"Final-Recipient: rfc822; {addr}\r\n"
+        "Action: failed\r\n"
+        f"Status: {status}\r\n"
+        f"--{b}--\r\n"
+    ).encode("utf-8")
+
+
+class InboxTest(unittest.TestCase):
+    """Mailbox reader: replies stop follow-ups, hard bounces suppress, soft
+    bounces / auto-replies / unmatched mail go to review, and reprocessing the
+    same email is a no-op. No IMAP — raw email bytes are fed directly."""
+
+    def setUp(self):
+        self.conn = make_conn()
+
+    def _sent_to(self, email, steps=1):
+        cid = models.upsert_company(self.conn, {"name": "Co",
+                                                "domain": "co.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                          "email": email})
+        camp = models.create_campaign(self.conn, {
+            "name": "c", "status": "active",
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp,
+                         [{"subject": f"s{i}", "body": f"b{i}"}
+                          for i in range(1, steps + 1)])
+        models.generate_messages(self.conn, camp, step_number=1)
+        m1 = models.list_messages(self.conn, campaign_id=camp)[0]
+        models.approve_message(self.conn, m1["id"], 1, email)
+        models.run_send_simulation(self.conn, camp)  # step 1 -> sent
+        self.camp = camp
+        return camp
+
+    def _by_step(self):
+        return {m["step_number"]: m
+                for m in models.list_messages(self.conn, campaign_id=self.camp)}
+
+    def test_confirmed_reply_stops_followups(self):
+        from outreach import inbox
+        email = "lead@co.example"
+        self._sent_to(email, steps=2)
+        models.generate_messages(self.conn, self.camp, step_number=2)  # pending
+        r = inbox.process_raw(self.conn, _raw_email(
+            {"From": email, "To": "me@acme.example", "Subject": "Re: s1",
+             "Message-ID": "<re1@m>"}, "Yes, interested"))
+        self.assertEqual(r["status"], "processed")
+        self.assertEqual(r["kind"], "reply")
+        by = self._by_step()
+        self.assertEqual(by[1]["status"], "replied")
+        self.assertEqual(by[2]["status"], "skipped")
+
+    def test_confirmed_hard_bounce_suppresses(self):
+        from outreach import inbox
+        email = "bouncer@co.example"
+        self._sent_to(email)
+        r = inbox.process_raw(self.conn, _bounce_dsn(email, "5.1.1"))
+        self.assertEqual(r["status"], "processed")
+        self.assertEqual(r["kind"], "bounce")
+        emails, _ = models.suppression_sets(self.conn)
+        self.assertIn(email, emails)
+        self.assertEqual(self._by_step()[1]["status"], "bounced")
+
+    def test_soft_bounce_is_review(self):
+        from outreach import inbox
+        email = "soft@co.example"
+        self._sent_to(email)
+        r = inbox.process_raw(self.conn, _bounce_dsn(email, "4.2.2"))
+        self.assertEqual(r["status"], "review")
+        emails, _ = models.suppression_sets(self.conn)
+        self.assertNotIn(email, emails)
+        self.assertEqual(self._by_step()[1]["status"], "sent")
+
+    def test_autoreply_is_review_even_when_matched(self):
+        from outreach import inbox
+        email = "ooo@co.example"
+        self._sent_to(email, steps=2)
+        models.generate_messages(self.conn, self.camp, step_number=2)
+        r = inbox.process_raw(self.conn, _raw_email(
+            {"From": email, "To": "me@acme.example", "Subject": "Out of office",
+             "Auto-Submitted": "auto-replied", "Message-ID": "<ooo1@m>"},
+            "I'm away until Monday"))
+        self.assertEqual(r["status"], "review")
+        by = self._by_step()
+        self.assertEqual(by[1]["status"], "sent")             # not replied
+        self.assertEqual(by[2]["status"], "pending_approval")  # not stopped
+
+    def test_unmatched_reply_is_review(self):
+        from outreach import inbox
+        r = inbox.process_raw(self.conn, _raw_email(
+            {"From": "stranger@nowhere.example", "To": "me@acme.example",
+             "Subject": "Re: hi", "Message-ID": "<s1@m>"}, "who are you?"))
+        self.assertEqual(r["status"], "review")
+
+    def test_reprocessing_same_email_is_noop(self):
+        from outreach import inbox
+        email = "dup@co.example"
+        self._sent_to(email)
+        raw = _bounce_dsn(email, "5.5.0", msgid="<dupb@m>")
+        self.assertEqual(inbox.process_raw(self.conn, raw)["status"], "processed")
+        self.assertEqual(inbox.process_raw(self.conn, raw)["status"], "duplicate")
+        self.assertEqual(
+            len([s for s in models.list_suppressions(self.conn)
+                 if s["email"] == email]), 1)
+        self.assertEqual(len(models.list_inbound_events(self.conn)), 1)
+
+    def test_run_once_batch_summary(self):
+        from outreach import inbox
+        self._sent_to("reply@co.example")
+        self._sent_to("hardbounce@co.example")
+        batch = [
+            _raw_email({"From": "reply@co.example", "Subject": "Re: s1",
+                        "Message-ID": "<a@m>"}, "yes"),
+            _bounce_dsn("hardbounce@co.example", "5.1.1", "<b@m>"),
+            _bounce_dsn("hardbounce@co.example", "4.1.1", "<c@m>"),  # soft->review
+            _raw_email({"From": "reply@co.example", "Subject": "Re: s1",
+                        "Message-ID": "<a@m>"}, "dup"),              # dup uid
+        ]
+        s = inbox.run_once(self.conn, messages=batch)
+        self.assertEqual(s["seen"], 4)
+        self.assertEqual(s["replies"], 1)
+        self.assertEqual(s["bounces"], 1)
+        self.assertEqual(s["review"], 1)
+        self.assertEqual(s["duplicates"], 1)
+
+
 class WorkerTest(unittest.TestCase):
     """The scheduled worker processes ONLY active campaigns and honors every
     dispatch safeguard (here in simulation — live=False)."""

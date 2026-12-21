@@ -113,6 +113,20 @@ CREATE TABLE IF NOT EXISTS suppressions (
     UNIQUE(domain)
 );
 
+-- Inbound mailbox events already processed (replies & bounce notices read
+-- over IMAP). The UNIQUE uid makes reprocessing the same email a no-op.
+-- kind: reply | bounce | ambiguous    action: replied_stopped | suppressed | review
+CREATE TABLE IF NOT EXISTS inbound_events (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid                 TEXT NOT NULL UNIQUE,
+    kind                TEXT NOT NULL,
+    recipient           TEXT,
+    matched_message_id  INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    action              TEXT,
+    detail              TEXT,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Meetings booked from outreach (used by the dashboard).
 -- status: scheduled | completed | no_show | canceled
 CREATE TABLE IF NOT EXISTS meetings (
