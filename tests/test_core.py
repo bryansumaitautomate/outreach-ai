@@ -177,6 +177,131 @@ class DnsChecksTest(unittest.TestCase):
         self.assertEqual(h["dmarc"]["policy"], "quarantine")
 
 
+class EnrichTest(unittest.TestCase):
+    """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
+    the insert-only save — all with mock pages, no network."""
+
+    TEAM_HTML = (
+        '<html><head>'
+        '<script type="application/ld+json">'
+        '{"@type":"Person","name":"Dana Lee","jobTitle":"VP Engineering",'
+        '"email":"dana@acme.example"}'
+        '</script></head><body>'
+        '<a href="mailto:sam@acme.example">Sam Rivera</a>'
+        '<a href="mailto:info@acme.example">General enquiries</a>'
+        '</body></html>')
+
+    def setUp(self):
+        from outreach import enrich
+        self.enrich = enrich
+        self.conn = make_conn()
+        self.cid = models.upsert_company(self.conn, {
+            "name": "Acme", "domain": "acme.example"})
+
+    # --- SSRF guard ---
+    def test_rejects_non_http_scheme(self):
+        with self.assertRaises(self.enrich.BlockedError):
+            self.enrich._validate_url("file:///etc/passwd")
+
+    def test_rejects_credentials_in_url(self):
+        with self.assertRaises(self.enrich.BlockedError):
+            self.enrich._validate_url("http://user:pw@example.com/")
+
+    def test_rejects_private_address(self):
+        import socket
+        orig = socket.getaddrinfo
+        socket.getaddrinfo = lambda *a, **k: [
+            (2, 1, 6, "", ("127.0.0.1", 0))]
+        try:
+            with self.assertRaises(self.enrich.BlockedError):
+                self.enrich._check_host_public("sneaky.internal")
+        finally:
+            socket.getaddrinfo = orig
+
+    def test_allows_public_address(self):
+        import socket
+        orig = socket.getaddrinfo
+        socket.getaddrinfo = lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))]
+        try:
+            self.enrich._check_host_public("example.com")  # no raise
+        finally:
+            socket.getaddrinfo = orig
+
+    # --- extraction ---
+    def test_extract_people_and_inbox(self):
+        out = self.enrich.extract(self.TEAM_HTML, "acme.example")
+        names = {(p["first_name"], p["last_name"]) for p in out["people"]}
+        self.assertIn(("Dana", "Lee"), names)
+        self.assertIn(("Sam", "Rivera"), names)
+        dana = next(p for p in out["people"] if p["first_name"] == "Dana")
+        self.assertEqual(dana["title"], "VP Engineering")
+        self.assertEqual(dana["email"], "dana@acme.example")
+        self.assertEqual(dana["email_source"], "published")
+        self.assertEqual(out["inbox"], "info@acme.example")  # role → inbox
+        self.assertNotIn("info", {p["first_name"] for p in out["people"]})
+
+    def test_missing_data_leaves_blank(self):
+        out = self.enrich.extract("<html><body>no people here</body></html>",
+                                  "acme.example")
+        self.assertEqual(out["people"], [])
+        self.assertIsNone(out["inbox"])
+
+    # --- orchestration ---
+    def _fetch(self, pages):
+        def fetch(url):
+            if url in pages:
+                return url, pages[url]
+            return url, "<html></html>"   # reachable but empty (not blocked)
+        return fetch
+
+    def test_enrich_company_suggests_and_caps(self):
+        pages = {"https://acme.example/team": self.TEAM_HTML}
+        r = self.enrich.enrich_company(self.conn, self.cid,
+                                       fetch=self._fetch(pages), max_people=2)
+        self.assertEqual(len(r["suggestions"]), 2)
+        self.assertEqual(r["company_inbox"], "info@acme.example")
+        self.assertTrue(all(not s["existing"] for s in r["suggestions"]))
+        self.assertTrue(any("/team" in u for u in r["pages_read"]))
+
+    def test_enrich_flags_existing_contact(self):
+        models.upsert_contact(self.conn, {"company_id": self.cid,
+                                          "first_name": "Dana", "last_name": "Lee",
+                                          "email": "dana@acme.example"})
+        pages = {"https://acme.example/team": self.TEAM_HTML}
+        r = self.enrich.enrich_company(self.conn, self.cid, fetch=self._fetch(pages))
+        dana = next(s for s in r["suggestions"] if s["first_name"] == "Dana")
+        self.assertTrue(dana["existing"])
+
+    def test_blocked_fetches_recorded_and_stopped(self):
+        def fetch(url):
+            raise self.enrich.BlockedError("host resolves to a non-public address")
+        r = self.enrich.enrich_company(self.conn, self.cid, fetch=fetch)
+        self.assertEqual(r["suggestions"], [])
+        self.assertTrue(r["notes"])
+        self.assertTrue(any("block" in n.lower() for n in r["notes"]))
+
+    def test_no_site_errors(self):
+        bare = models.upsert_company(self.conn, {"name": "NoSite"})
+        with self.assertRaises(self.enrich.EnrichError):
+            self.enrich.enrich_company(self.conn, bare, fetch=self._fetch({}))
+
+    # --- insert-only save ---
+    def test_save_is_insert_only(self):
+        # First save creates; second save (same person) is skipped, not updated.
+        data = {"company_id": self.cid, "first_name": "Dana", "last_name": "Lee",
+                "title": "VP Engineering", "email": "dana@acme.example"}
+        cid1, made1 = models.add_contact_if_absent(self.conn, data)
+        self.assertTrue(made1)
+        # A second call with a DIFFERENT title must NOT overwrite.
+        cid2, made2 = models.add_contact_if_absent(
+            self.conn, {**data, "title": "Chief Everything"})
+        self.assertFalse(made2)
+        self.assertEqual(cid1, cid2)
+        kept = models.get_contact(self.conn, cid1)
+        self.assertEqual(kept["title"], "VP Engineering")   # unchanged
+        self.assertEqual(kept["email_status"], "unverified")  # found, not verified
+
+
 class SchedulerTest(unittest.TestCase):
     NOW = datetime(2026, 3, 1, 12, 0)  # outside quiet hours
 

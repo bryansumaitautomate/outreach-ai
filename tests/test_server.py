@@ -896,6 +896,65 @@ class WorkerEndpointTest(ServerTestBase):
             cfg.WORKER_TOKEN = old
 
 
+class CompanyEnrichEndpointTest(ServerTestBase):
+    """POST /enrich suggests (saves nothing); /enrich/save is insert-only and
+    reports duplicates. Website fetch is mocked — no network."""
+
+    TEAM_HTML = (
+        '<html><body>'
+        '<a href="mailto:sam@enrichco.example">Sam Rivera</a>'
+        '<a href="mailto:info@enrichco.example">Enquiries</a>'
+        '</body></html>')
+
+    def _company(self):
+        status, c, _, _ = self.post("/api/companies",
+                                    {"name": "EnrichCo", "domain": "enrichco.example"})
+        self.assertEqual(status, 200, c)
+        return c["id"]
+
+    def _mock_fetch(self):
+        from outreach import enrich
+        pages = {"https://enrichco.example/team": self.TEAM_HTML}
+
+        def fake(url, **kw):
+            if url in pages:
+                return url, pages[url]
+            return url, "<html></html>"
+        return enrich, fake
+
+    def test_enrich_then_save_insert_only(self):
+        cid = self._company()
+        enrich, fake = self._mock_fetch()
+        saved = enrich.safe_fetch
+        enrich.safe_fetch = fake
+        try:
+            st, r, _, _ = self.post(f"/api/companies/{cid}/enrich", {})
+            self.assertEqual(st, 200, r)
+            sam = [s for s in r["suggestions"] if s["first_name"] == "Sam"]
+            self.assertTrue(sam)
+            self.assertEqual(r["company_inbox"], "info@enrichco.example")
+            # /enrich saved nothing on its own.
+            st2, lst, _, _ = self.get(f"/api/companies/{cid}")
+            self.assertFalse(any(ct["first_name"] == "Sam" for ct in lst["contacts"]))
+            # Save the suggestion explicitly.
+            st3, saveres, _, _ = self.post(
+                f"/api/companies/{cid}/enrich/save", {"people": sam})
+            self.assertEqual(st3, 200, saveres)
+            self.assertEqual(len(saveres["created"]), 1)
+            # Saving again is a no-op (duplicate), not an overwrite.
+            st4, again, _, _ = self.post(
+                f"/api/companies/{cid}/enrich/save", {"people": sam})
+            self.assertEqual(len(again["created"]), 0)
+            self.assertEqual(len(again["skipped"]), 1)
+        finally:
+            enrich.safe_fetch = saved
+
+    def test_save_requires_people(self):
+        cid = self._company()
+        st, body, _, _ = self.post(f"/api/companies/{cid}/enrich/save", {"people": []})
+        self.assertEqual(st, 400)
+
+
 class DeliveryWebhookEndpointTest(ServerTestBase):
     """POST /api/webhooks/delivery is disabled until a provider + secret are
     set; once enabled it requires a valid signature and routes hard bounces

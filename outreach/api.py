@@ -264,6 +264,49 @@ def contact_reverify(conn, params, body, contact_id: int):
     return 200, result
 
 
+def company_enrich(conn, params, body, company_id: int):
+    """Read the company's own website and SUGGEST contacts for review. Saves
+    nothing, sends nothing. Returns suggestions + notes + pages read."""
+    from . import enrich
+    try:
+        result = enrich.enrich_company(conn, company_id)
+    except KeyError:
+        raise ApiError(404, "company not found")
+    except enrich.EnrichError as e:
+        raise ApiError(400, str(e))
+    return 200, result
+
+
+def company_enrich_save(conn, params, body, company_id: int):
+    """Save the specific people the user confirmed. Insert-only: never
+    overwrites an existing contact; duplicates are reported, not changed."""
+    if not models.get_company(conn, company_id):
+        raise ApiError(404, "company not found")
+    people = body.get("people")
+    if not isinstance(people, list) or not people:
+        raise ApiError(400, "no people selected to save")
+    if len(people) > 20:
+        raise ApiError(400, "too many people in one save")
+    created, skipped = [], []
+    for p in people:
+        if not isinstance(p, dict):
+            continue
+        data = {
+            "company_id": company_id,
+            "first_name": (p.get("first_name") or "").strip()[:120],
+            "last_name": (p.get("last_name") or "").strip()[:120],
+            "title": (p.get("title") or "").strip()[:200] or None,
+            "email": (p.get("email") or "").strip()[:254] or None,
+        }
+        if not (data["first_name"] or data["email"]):
+            continue  # nothing identifying to save
+        cid, made = models.add_contact_if_absent(conn, data)
+        (created if made else skipped).append({"id": cid, **data})
+    return 200, {"created": created, "skipped": skipped,
+                 "note": "Saved as unverified (found, not verified). "
+                         "Existing contacts were left unchanged."}
+
+
 def campaigns_list(conn, params, body):
     return 200, {"campaigns": models.list_campaigns(conn)}
 

@@ -249,6 +249,39 @@ def reverify_contact(conn, contact_id: int) -> dict:
             "reasons": res.reasons}
 
 
+def add_contact_if_absent(conn, data: dict) -> tuple[int, bool]:
+    """Insert a contact ONLY when no matching one exists; never overwrite an
+    existing record. Match by email, else by (company_id, first+last name).
+    Returns (contact_id, created). Used by website enrichment: emails found on
+    a page are stored as 'unverified' ("found", not verified)."""
+    email = verify.normalize(data.get("email"))
+    if email:
+        row = conn.execute("SELECT id FROM contacts WHERE lower(email)=?",
+                           (email,)).fetchone()
+        if row:
+            return int(row["id"]), False
+    fn = (data.get("first_name") or "").strip()
+    ln = (data.get("last_name") or "").strip()
+    if fn and data.get("company_id"):
+        row = conn.execute(
+            "SELECT id FROM contacts WHERE company_id=? AND lower(first_name)=lower(?) "
+            "AND lower(IFNULL(last_name,''))=lower(?)",
+            (data["company_id"], fn, ln)).fetchone()
+        if row:
+            return int(row["id"]), False
+    cur = conn.execute(
+        "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
+        "email_status,phone,linkedin,location) VALUES (?,?,?,?,?,?,?,?,?)",
+        (data.get("company_id"), fn or None, ln or None,
+         data.get("title") or None, email or None, "unverified",
+         None, None, None))
+    cid = int(cur.lastrowid)
+    log_event(conn, "contact_enriched", (f"{fn} {ln}".strip() or email or "contact"),
+              entity=f"contact:{cid}")
+    dbmod.safe_commit(conn)
+    return cid, True
+
+
 def delete_contact(conn, contact_id: int) -> None:
     conn.execute("DELETE FROM contacts WHERE id=?", (contact_id,))
     dbmod.safe_commit(conn)

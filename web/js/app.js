@@ -452,6 +452,7 @@ async function companyDetail(el, id) {
     ${(c.signals||[]).length ? `<div style="margin-bottom:14px">${c.signals.map((s)=>`<span class="chip accent">${esc(s)}</span>`).join(" ")}</div>` : ""}
     <div class="card" style="padding:0">
       <div class="card-head" style="padding:14px 16px 0;margin-bottom:0"><div class="grow"><h2>Contacts</h2></div>
+        ${(c.website || c.domain) ? '<button class="btn sm" id="enrichContacts" title="Read this company\'s public website (about/team/contact) and suggest people to add.">Enrich from website</button>' : ""}
         <button class="btn sm primary" id="addContact">+ Add contact</button></div>
       <div class="table-wrap" style="margin-top:8px"><table class="tbl">
         <thead><tr><th>Name</th><th>Email</th><th>Check*</th><th class="num">Actions</th></tr></thead>
@@ -467,12 +468,70 @@ async function companyDetail(el, id) {
     location.hash = "#/companies";
   });
   $("#addContact").addEventListener("click", () => contactForm({company_id: c.id, company_name: c.name}));
+  const enrichBtn = $("#enrichContacts");
+  if (enrichBtn) enrichBtn.addEventListener("click", () => enrichCompany(el, c));
   $$("[data-del-contact]", el).forEach((b) => b.addEventListener("click", async () => {
     if (!confirm("Remove this contact?")) return;
     await api(`/api/contacts/${b.dataset.delContact}`, {method: "DELETE"});
     toast("Contact removed", "ok");
     companyDetail(el, id);
   }));
+}
+
+async function enrichCompany(el, c) {
+  openModal("Enrich from website", `<p class="poll-sub">Reading ${esc(c.name)}'s public pages (about, team, contact)…</p>
+    <div class="rc-actions"><button class="btn" data-close-modal>Cancel</button></div>`);
+  $("#modalBody [data-close-modal]").addEventListener("click", closeModal);
+  let r;
+  try {
+    r = await api(`/api/companies/${c.id}/enrich`, {body: {}});
+  } catch (e) {
+    openModal("Enrich from website", `<p class="poll-sub" style="color:var(--bad)">${esc(e.message)}</p>
+      <div class="rc-actions"><button class="btn" data-close-modal>Close</button></div>`);
+    $("#modalBody [data-close-modal]").addEventListener("click", closeModal);
+    return;
+  }
+  const sugg = r.suggestions || [];
+  const rows = sugg.map((s, i) => {
+    const name = [s.first_name, s.last_name].filter(Boolean).join(" ") || "(no name found)";
+    const bits = [s.title, s.email ? `<span style="font-family:var(--mono)">${esc(s.email)}</span>` : ""].filter(Boolean).join(" · ");
+    return `<label class="chk" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0">
+      <input type="checkbox" data-sg="${i}" ${s.existing ? "disabled" : "checked"}>
+      <span><strong>${esc(name)}</strong>${s.existing ? ' <span class="chip dim">already on file</span>' : (s.email ? ' <span class="chip warn">found · unverified</span>' : "")}
+      ${bits ? `<div class="cell-sub" style="margin-top:3px">${bits}</div>` : ""}
+      ${s.source ? `<div class="cell-sub" style="margin-top:2px"><a href="${esc(s.source)}" target="_blank" rel="noopener noreferrer">source ↗</a></div>` : ""}</span>
+    </label>`;
+  }).join("");
+  const inbox = r.company_inbox
+    ? `<p class="poll-sub">Company inbox found: <span style="font-family:var(--mono)">${esc(r.company_inbox)}</span> <span class="chip dim">general</span> — not added as a person.</p>` : "";
+  const notes = (r.notes || []).length
+    ? `<details style="margin-top:8px"><summary class="cell-sub">Pages read (${(r.pages_read||[]).length}) &amp; skips (${r.notes.length})</summary>
+       <div class="cell-sub" style="margin-top:6px;word-break:break-all">${(r.pages_read||[]).map(esc).join("<br>")}${r.notes.length?"<br><em>"+r.notes.map(esc).join("<br>")+"</em>":""}</div></details>` : "";
+  openModal("Review suggested contacts", `
+    ${sugg.length ? "" : '<p class="poll-sub">No people could be found on the public pages read.</p>'}
+    ${inbox}
+    ${rows}
+    ${sugg.length ? '<p class="form-hint">Found addresses are shown as published, not verified — they are saved as “unverified” and never messaged without your approval.</p>' : ""}
+    ${notes}
+    <div class="rc-actions">
+      <button class="btn" data-close-modal>Close</button>
+      ${sugg.some(s => !s.existing) ? '<button class="btn primary" id="enrichSave">Save selected</button>' : ""}
+    </div>`);
+  $("#modalBody [data-close-modal]").addEventListener("click", closeModal);
+  const saveBtn = $("#enrichSave");
+  if (saveBtn) saveBtn.addEventListener("click", async () => {
+    const chosen = [];
+    $$("#modalBody [data-sg]").forEach((cb) => { if (cb.checked && !cb.disabled) chosen.push(sugg[+cb.dataset.sg]); });
+    if (!chosen.length) return toast("Select at least one person", "bad");
+    saveBtn.disabled = true;
+    try {
+      const res = await api(`/api/companies/${c.id}/enrich/save`, {body: {people: chosen.map(s => ({
+        first_name: s.first_name, last_name: s.last_name, title: s.title, email: s.email}))}});
+      closeModal();
+      toast(`Added ${res.created.length} contact(s)${res.skipped.length ? `, ${res.skipped.length} already existed` : ""}`, "ok");
+      companyDetail(el, c.id);
+    } catch (e) { toast(e.message, "bad"); saveBtn.disabled = false; }
+  });
 }
 
 async function companyForm(existing = null) {

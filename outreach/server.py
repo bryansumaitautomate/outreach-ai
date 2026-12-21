@@ -43,6 +43,8 @@ ROUTES = [
     ("GET",    r"^/api/companies/(?P<company_id>\d+)$", api.company_get),
     ("PUT",    r"^/api/companies/(?P<company_id>\d+)$", api.company_update),
     ("DELETE", r"^/api/companies/(?P<company_id>\d+)$", api.company_delete),
+    ("POST",   r"^/api/companies/(?P<company_id>\d+)/enrich$", api.company_enrich),
+    ("POST",   r"^/api/companies/(?P<company_id>\d+)/enrich/save$", api.company_enrich_save),
     ("GET",    r"^/api/contacts$", api.contacts_list),
     ("GET",    r"^/api/contacts/(?P<contact_id>\d+)$", api.contact_get),
     ("POST",   r"^/api/contacts$", api.contact_create),
