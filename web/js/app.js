@@ -36,6 +36,7 @@ async function api(path, opts = {}) {
 let ME = null;
 let AI_DRAFTING = false;  // set from /api/meta on boot; gates the AI draft button
 let LIVE = false;         // set from /api/meta on boot; when true, drop "simulation" labels
+let MX_VERIFY = false;    // set from /api/meta on boot; true when DNS/MX checks are live
 
 function toast(msg, kind = "") {
   const el = document.createElement("div");
@@ -595,9 +596,9 @@ async function contactDetail(el, id) {
     <div class="card">
       <div class="card-head"><div class="grow"><h2>Email</h2></div>${EMAIL_CHIP[c.email_status]||""}</div>
       <div style="font-family:var(--mono);font-size:13px">${esc(c.email||"—")}</div>
-      <p class="card-sub" style="margin-top:6px">Checks in this build are syntax-only (format, role-account and
-      disposable-domain heuristics). <strong>Deliverability is NOT verified</strong> — that requires DNS/SMTP
-      probing, planned but not implemented. See the roadmap.</p>
+      <p class="card-sub" style="margin-top:6px">${MX_VERIFY
+        ? "Re-check verifies syntax (format, role-account, disposable domain) <strong>and the domain's mail servers (MX) via DNS</strong>. A valid individual mailbox is still not guaranteed."
+        : "Checks are syntax-only (format, role-account and disposable-domain heuristics). <strong>Deliverability (MX) is not verified</strong> on this server."}</p>
     </div>
     <div class="card">
       <div class="card-head"><div class="grow"><h2>Details</h2></div></div>
@@ -611,7 +612,18 @@ async function contactDetail(el, id) {
   $("#editContact").addEventListener("click", () => contactForm(c));
   $("#reverify").addEventListener("click", async () => {
     const r = await api(`/api/contacts/${id}/reverify`, {method: "POST", body: {}});
-    toast(`Check result: ${r.status}${(r.reasons||[]).length ? " (" + r.reasons.join(", ") + ")" : ""} — syntax-only`, "ok");
+    const mx = r.mx;
+    const kind = r.status === "invalid" ? "bad" : r.status === "risky" ? "warn" : "ok";
+    let msg = `Status: ${r.status}${(r.reasons||[]).length ? " (" + r.reasons.join(", ") + ")" : ""}`;
+    if (mx && mx.checked) {
+      msg += mx.status === "deliverable"
+        ? ` · domain accepts mail${mx.mx && mx.mx.length ? " (MX: " + mx.mx[0] + ")" : ""}`
+        : mx.status === "undeliverable" ? " · domain has no mail server — would bounce"
+        : " · MX not confirmed";
+    } else if (!MX_VERIFY) {
+      msg += " · syntax-only";
+    }
+    toast(msg, kind);
     contactDetail(el, id);
   });
   $("#delContact").addEventListener("click", async () => {
@@ -1472,14 +1484,14 @@ views.roadmap = async (el) => {
         <li><strong>Dispatch</strong> — ${LIVE?"live SMTP sending behind the approval gate, plus a labeled dry-run simulation":"clearly labeled simulation; exercises the full pipeline without email"}.</li>
         <li><strong>My Mailbox</strong> — each member connects their own SMTP/IMAP (encrypted at rest), verifies both, and campaigns send from it.</li>
         <li><strong>Reply &amp; bounce detection</strong> — IMAP poll matches replies/bounces by Message-ID; replies pause the sequence, bounces auto-suppress.</li>
+        <li><strong>Autonomous engine</strong> — a scheduled worker drips due follow-ups from each member's mailbox and checks replies automatically (opt-in via a worker token).</li>
+        <li><strong>Email verification (MX)</strong> &amp; <strong>live domain health</strong> — real DNS checks for mail servers (MX) and published SPF/DMARC, when the server has DNS enabled.</li>
         <li><strong>Dashboard</strong> — funnel, activity, meetings.</li>
       </ul>
       <h2>Next (planned, not implemented)</h2>
       <ul>
-        <li><strong>Address verification (MX)</strong> — real DNS/MX + optional SMTP handshake. <em>Still syntax-only; needs a DNS resolver.</em></li>
-        <li><strong>Scheduled auto-send &amp; auto-poll</strong> — a cron that drips due follow-ups and checks replies without a manual click. <em>Manual trigger exists; scheduler not wired.</em></li>
-        <li><strong>Domain health checks</strong> — live SPF/DKIM/DMARC lookups (currently guidance only). <em>Needs DNS.</em></li>
-        <li><strong>Contact enrichment / signal prospecting</strong> — requires an approved external data source. <em>Nothing wired.</em></li>
+        <li><strong>Contact enrichment / signal prospecting</strong> — pull titles/emails/company signals from an external provider. <em>Requires a vendor + API key; nothing wired.</em></li>
+        <li><strong>Per-mailbox SMTP handshake</strong> — an optional RCPT probe for individual-mailbox existence (beyond domain MX), behind an allowlist. <em>Not built.</em></li>
         <li><strong>Integrations</strong> — calendar sync, CRM export. <em>Later.</em></li>
       </ul>
       <h2>Non-goals</h2>
@@ -1808,13 +1820,35 @@ views.domain = async (el) => {
           ${x.note ? `<p class="card-sub" style="margin-top:6px">${esc(x.note)}</p>` : ""}
         </div>`;
       };
+      const liveBlock = () => {
+        const L = r.live;
+        if (!L || !L.checked) return "";
+        const yn = (ok, found) => found
+          ? `<span class="chip ${ok ? "ok" : "warn"}">${ok ? "published" : "found — review"}</span>`
+          : `<span class="chip bad">missing</span>`;
+        const mxOk = L.mx && L.mx.found;
+        const spf = L.spf || {}, dmarc = L.dmarc || {};
+        const row = (label, chip, detail) => `<tr><td class="cell-sub">${label}</td>
+          <td>${chip}${detail ? `<div style="font-family:var(--mono);font-size:12px;color:var(--text-dim);margin-top:3px;word-break:break-all">${esc(detail)}</div>` : ""}</td></tr>`;
+        return `<div class="card" style="margin-top:10px">
+          <div class="card-head"><div class="grow"><h2>Live DNS status</h2>
+            <p class="card-sub">What is actually published for <strong>${esc(r.domain)}</strong> right now.</p></div></div>
+          <table class="tbl">
+            ${row("MX (mail servers)", yn(mxOk, mxOk), mxOk ? (L.mx.hosts||[]).join(", ") : (L.mx && L.mx.error) || "no MX record")}
+            ${row("SPF", yn(spf.ok, spf.found), spf.value || spf.note || spf.error || "")}
+            ${row("DMARC", yn(!!dmarc.policy, dmarc.found), dmarc.found ? `policy: p=${dmarc.policy||"?"} — ${dmarc.value||""}` : (dmarc.note || dmarc.error || ""))}
+          </table>
+          <p class="card-sub" style="margin-top:6px">DKIM is selector-specific and can't be auto-detected — copy the record from your provider.</p>
+        </div>`;
+      };
       document.getElementById("dr_out").innerHTML = `
+        ${liveBlock()}
         ${rec("spf", "SPF (who may send as this domain)")}
         ${rec("dkim", "DKIM (signature key from your provider)")}
         ${rec("dmarc", "DMARC (policy + reports)")}
         <div class="card" style="margin-top:10px">
           <div class="card-head"><div class="grow"><h2>Manual checklist</h2>
-            <p class="card-sub">Verify each item yourself — this build checks nothing for you.</p></div></div>
+            <p class="card-sub">${MX_VERIFY ? "MX/SPF/DMARC are auto-checked above; verify the rest yourself." : "Verify each item yourself — this server checks nothing for you."}</p></div></div>
           <ul class="md" style="margin:6px 0 0">${r.checklist.map((c) =>
             `<li><label style="display:flex;gap:8px;align-items:center;margin:4px 0">
              <input type="checkbox" style="width:auto"><span>${esc(c)}</span></label></li>`).join("")}</ul>
@@ -1841,8 +1875,8 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
 
 (async function boot() {
   try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
-  try { const meta = await api("/api/meta"); AI_DRAFTING = !!meta.ai_drafting; LIVE = !!meta.send_live; }
-  catch { AI_DRAFTING = false; LIVE = false; }
+  try { const meta = await api("/api/meta"); AI_DRAFTING = !!meta.ai_drafting; LIVE = !!meta.send_live; MX_VERIFY = !!meta.mx_verification; }
+  catch { AI_DRAFTING = false; LIVE = false; MX_VERIFY = false; }
   // A member with a verified mailbox can really send, regardless of the env
   // switch — so drop the "simulation" labels for them too.
   if (ME) {

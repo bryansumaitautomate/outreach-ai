@@ -69,13 +69,15 @@ def opt_int(body: dict, key: str, lo: int = 0, hi: int = 100000) -> int | None:
 # ---- handlers ---------------------------------------------------------------
 
 def meta(conn, params, body):
-    from . import __version__, personalize, verify, mailer, drafter
+    from . import __version__, personalize, verify, mailer, drafter, dns_checks
     live = mailer.is_live()
+    mx = dns_checks.available()
     return 200, {
         "app": "Outreach (local-first workspace)",
         "version": __version__,
         "send_live": live,
         "ai_drafting": drafter.is_enabled(),
+        "mx_verification": mx,
         "disclaimers": {
             "sending": (
                 "LIVE sending is ENABLED — approved messages are actually sent "
@@ -84,8 +86,12 @@ def meta(conn, params, body):
                 if live else
                 "No email is sent. Dispatch is a clearly labeled local "
                 "simulation so the workflow can be exercised safely."),
-            "verification": "Email checks are syntax-only heuristics. "
-                            "Deliverability is NOT verified (no network).",
+            "verification": (
+                "Email checks validate syntax AND the domain's mail servers "
+                "(MX) via DNS. A valid mailbox is still not guaranteed."
+                if mx else
+                "Email checks are syntax-only heuristics. Deliverability "
+                "(MX) is not verified unless dnspython is installed."),
             "data": "All sample data is synthetic. Metrics reflect local data only.",
         },
         "template_tokens": personalize.KNOWN_TOKENS,
@@ -228,12 +234,33 @@ def contact_delete(conn, params, body, contact_id: int):
 
 
 def contact_reverify(conn, params, body, contact_id: int):
+    from . import dns_checks
     try:
         result = models.reverify_contact(conn, contact_id)
     except KeyError:
         raise ApiError(404, "contact not found")
-    result["note"] = ("Syntax-only check. Deliverability is not verified "
-                      "(no network in this build).")
+    contact = models.get_contact(conn, contact_id)
+    email = (contact or {}).get("email")
+    if email and dns_checks.available():
+        mx = dns_checks.check_email(email)
+        result["deliverability"] = mx["status"]
+        result["mx"] = mx
+        if mx["status"] == "undeliverable":
+            # A confirmed dead domain (no MX/A, or NXDOMAIN) is a real invalid.
+            conn.execute("UPDATE contacts SET email_status='invalid' WHERE id=?",
+                         (contact_id,))
+            dbmod.safe_commit(conn)
+            result["status"] = "invalid"
+        result["note"] = {
+            "deliverable": "Syntax OK and the domain accepts mail (MX found).",
+            "undeliverable": "The domain has no reachable mail server (MX/A) — "
+                             "messages would bounce. Marked invalid.",
+            "unknown": "Syntax checked; the domain's mail servers could not be "
+                       "confirmed right now.",
+        }[mx["status"]]
+    else:
+        result["note"] = ("Syntax-only check. Install dnspython to also verify "
+                          "the domain's mail servers (MX).")
     return 200, result
 
 
@@ -625,14 +652,23 @@ def domain_delete(conn, params, body, domain_id: int):
 
 
 def domain_records(conn, params, body):
-    """Guidance templates for SPF/DKIM/DMARC. No DNS lookups — see notice."""
-    from . import domainhealth
+    """Guidance templates for SPF/DKIM/DMARC, plus LIVE published-record status
+    (SPF/DMARC/MX) when dnspython is available."""
+    from . import domainhealth, dns_checks
     try:
         result = domainhealth.build_records(
             params.get("domain", ""), rua=params.get("rua") or None,
             provider=params.get("provider") or None)
     except ValueError as e:
         raise ApiError(400, str(e))
+    if dns_checks.available():
+        try:
+            result["live"] = dns_checks.domain_health(result["domain"])
+            result["notice"] = ("Live DNS checked below. Templates are "
+                                 "guidance; confirm published records with "
+                                 "your DNS host before tightening policy.")
+        except Exception:
+            pass  # a lookup failure must never break the templates
     return 200, result
 
 

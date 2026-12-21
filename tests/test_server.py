@@ -478,6 +478,26 @@ class ApiFlowTest(ServerTestBase):
             "/api/contacts", {"first_name": "Bad", "email": "not-an-email"})
         self.assertEqual(status, 400)
 
+    def test_reverify_mx_marks_dead_domain_invalid(self):
+        """When DNS says the domain is undeliverable, re-check persists the
+        contact as invalid and reports the MX finding (DNS mocked)."""
+        from outreach import dns_checks
+        status, c, _, _ = self.post(
+            "/api/contacts", {"first_name": "Mx", "email": "p@syntaxok.example"})
+        self.assertEqual(status, 200, c)
+        cid = c["id"]
+        saved_avail, saved_check = dns_checks.available, dns_checks.check_email
+        dns_checks.available = lambda: True
+        dns_checks.check_email = lambda e, timeout=5.0: {
+            "checked": True, "status": "undeliverable", "reason": "nxdomain", "mx": []}
+        try:
+            st, r, _, _ = self.post(f"/api/contacts/{cid}/reverify", {})
+        finally:
+            dns_checks.available, dns_checks.check_email = saved_avail, saved_check
+        self.assertEqual(st, 200, r)
+        self.assertEqual(r["status"], "invalid")
+        self.assertEqual(r["deliverability"], "undeliverable")
+
     def test_import_limits_enforced(self):
         csv_text = "first_name,email\n" + "".join(
             f"U{i},u{i}@x.example\n" for i in range(6000))  # > MAX_CSV_ROWS

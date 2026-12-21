@@ -102,8 +102,79 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(r.status, "invalid")  # < > fail the address regex
 
     def test_deliverability_always_not_checked(self):
+        # classify stays purely local/syntactic; MX lives in dns_checks and is
+        # invoked by the API, never by classify.
         r = verify.classify("fine@example.com")
         self.assertEqual(r.deliverability, "not_checked")
+
+
+class DnsChecksTest(unittest.TestCase):
+    """dns_checks.check_email / domain_health logic, with the network fully
+    mocked (available() + resolve_* monkeypatched)."""
+
+    def setUp(self):
+        from outreach import dns_checks
+        self.dc = dns_checks
+        self._saved = {k: getattr(dns_checks, k) for k in
+                       ("available", "resolve_mx", "_has_address", "resolve_txt")}
+
+        def restore():
+            for k, v in self._saved.items():
+                setattr(dns_checks, k, v)
+        self.addCleanup(restore)
+        dns_checks.available = lambda: True
+
+    def test_unknown_when_dns_unavailable(self):
+        self.dc.available = lambda: False
+        r = self.dc.check_email("a@example.com")
+        self.assertFalse(r["checked"])
+        self.assertEqual(r["status"], "unknown")
+
+    def test_deliverable_with_mx(self):
+        self.dc.resolve_mx = lambda d, timeout=5.0: [(10, "mx.example.com")]
+        r = self.dc.check_email("a@example.com")
+        self.assertEqual(r["status"], "deliverable")
+        self.assertEqual(r["mx"], ["mx.example.com"])
+
+    def test_deliverable_via_implicit_a(self):
+        self.dc.resolve_mx = lambda d, timeout=5.0: []
+        self.dc._has_address = lambda d, timeout: True
+        r = self.dc.check_email("a@example.com")
+        self.assertEqual(r["status"], "deliverable")
+        self.assertEqual(r["reason"], "implicit_mx_a_record")
+
+    def test_undeliverable_no_mx_no_a(self):
+        self.dc.resolve_mx = lambda d, timeout=5.0: []
+        self.dc._has_address = lambda d, timeout: False
+        r = self.dc.check_email("a@example.com")
+        self.assertEqual(r["status"], "undeliverable")
+
+    def test_undeliverable_nxdomain(self):
+        def boom(d, timeout=5.0):
+            raise self.dc.DnsError("domain does not exist")
+        self.dc.resolve_mx = boom
+        r = self.dc.check_email("a@nope.example")
+        self.assertEqual(r["status"], "undeliverable")
+        self.assertEqual(r["reason"], "nxdomain")
+
+    def test_unknown_on_transient_failure(self):
+        def boom(d, timeout=5.0):
+            raise self.dc.DnsError("DNS lookup timed out")
+        self.dc.resolve_mx = boom
+        r = self.dc.check_email("a@example.com")
+        self.assertEqual(r["status"], "unknown")
+
+    def test_domain_health_reports_published_records(self):
+        self.dc.resolve_mx = lambda d, timeout=5.0: [(10, "mx.example.com")]
+        self.dc.resolve_txt = lambda name, timeout=5.0: (
+            ["v=spf1 include:_spf.google.com -all"] if name == "example.com"
+            else ["v=DMARC1; p=quarantine; rua=mailto:r@example.com"])
+        h = self.dc.domain_health("example.com")
+        self.assertTrue(h["checked"])
+        self.assertTrue(h["mx"]["found"])
+        self.assertTrue(h["spf"]["found"] and h["spf"]["ok"])
+        self.assertTrue(h["dmarc"]["found"])
+        self.assertEqual(h["dmarc"]["policy"], "quarantine")
 
 
 class SchedulerTest(unittest.TestCase):

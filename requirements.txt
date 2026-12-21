@@ -14,3 +14,8 @@ psycopg[binary]
 # it, mailbox connect is disabled (the endpoint returns 503); nothing else is
 # affected.
 cryptography
+#
+# dnspython: ONLY for real email verification (MX) and live sending-domain
+# health (SPF/DMARC/MX lookups) — outreach/dns_checks.py. Without it those
+# checks fall back to syntax-only / guidance-only; nothing else is affected.
+dnspython
