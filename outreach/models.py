@@ -853,9 +853,13 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             # done under the pass's write lock; acceptable at low volume, and
             # a background worker will later move sending off this path.)
             if send_fn is not None:
+                from . import unsubscribe
+                # Every live email carries a one-click opt-out link (compliance).
+                body = (m.get("body") or "") + unsubscribe.footer_text(
+                    m["approved_recipient"])
                 try:
                     send_fn(m["approved_recipient"], m.get("subject") or "",
-                            m.get("body") or "",
+                            body,
                             campaign.get("from_email"), campaign.get("from_name"))
                 except Exception as e:  # mailer raises MailerError; stay defensive
                     held["send_error"] = held.get("send_error", 0) + 1

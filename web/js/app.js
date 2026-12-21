@@ -611,6 +611,7 @@ views.campaigns = async (el) => {
       <td class="num">
         <button class="btn sm" data-gen="${c.id}">Generate drafts</button>
         <button class="btn sm" data-sim="${c.id}" title="Simulated dispatch — approved messages are marked sent locally. Nothing is emailed.">Simulate send*</button>
+        <button class="btn sm danger" data-live="${c.id}" title="LIVE send — actually emails approved, eligible messages over SMTP. Disabled unless live sending is configured and enabled on the server.">Send (live)</button>
       </td>
     </tr>`).join("") || '<tr><td colspan="4" class="empty">No campaigns yet. Create one to start drafting.</td></tr>';
 
@@ -639,6 +640,17 @@ views.campaigns = async (el) => {
       const r = await api(`/api/campaigns/${b.dataset.sim}/simulate-send`, {body: {}});
       const held = Object.entries(r.held).map(([k, v]) => `${k}: ${v}`).join(", ") || "none";
       toast(`SIMULATION ONLY — ${r.sent} marked sent. Held: ${held}`, "ok");
+      navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  }));
+  $$("[data-live]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("LIVE SEND\n\nThis actually emails every approved, eligible message "
+                 + "in this campaign over SMTP. Suppressed, unapproved, quiet-hours and "
+                 + "over-limit messages are still held.\n\nContinue?")) return;
+    try {
+      const r = await api(`/api/campaigns/${b.dataset.live}/send`, {body: {}});
+      const held = Object.entries(r.held).map(([k, v]) => `${k}: ${v}`).join(", ") || "none";
+      toast(`LIVE — ${r.sent} sent. Held: ${held}`, "ok");
       navigate();
     } catch (e) { toast(e.message, "bad"); }
   }));

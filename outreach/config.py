@@ -67,6 +67,17 @@ SMTP_SECURITY = (os.environ.get("OUTREACH_SMTP_SECURITY", "starttls").strip().lo
 SMTP_TIMEOUT = int(os.environ.get("OUTREACH_SMTP_TIMEOUT", "30") or "30")
 SEND_LIVE = os.environ.get("OUTREACH_SEND_LIVE", "").strip() not in ("", "0", "false", "no")
 
+# Absolute base URL of this deployment (e.g. https://app.example.com), used to
+# build one-click unsubscribe links in sent mail. Set this before live sending
+# so recipients receive a working opt-out link.
+PUBLIC_URL = os.environ.get("OUTREACH_PUBLIC_URL", "").strip().rstrip("/")
+
+# Secret used to sign unsubscribe tokens (HMAC-SHA256). Set OUTREACH_SECRET_KEY
+# in any hosted / multi-instance deployment so links stay valid across restarts
+# and across instances. The insecure default is for local use and tests only.
+SECRET_KEY = (os.environ.get("OUTREACH_SECRET_KEY", "").strip()
+              or "outreach-dev-insecure-key")
+
 # Safety defaults applied to new campaigns. These are enforced by the
 # scheduler simulation; no messages are ever actually sent by this app.
 DEFAULTS = {

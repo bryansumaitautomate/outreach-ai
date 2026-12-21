@@ -812,5 +812,34 @@ class PublicModeTest(ServerTestBase):
         self.assertEqual(status, 200, body)
 
 
+class UnsubscribeEndpointTest(ServerTestBase):
+    """The public one-click unsubscribe landing: a valid signed token opts the
+    address out (adds an opt_out suppression); a bad token is refused; no login
+    is required."""
+
+    def test_valid_token_suppresses(self):
+        from outreach import unsubscribe
+        tok = unsubscribe.make_token("bob@target.example")
+        status, raw, _, ctype = self.get(f"/api/unsubscribe?u={tok}", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn(b"unsubscribed", raw.lower())
+        status, sups, _, _ = self.get("/api/suppressions")
+        self.assertEqual(status, 200)
+        rows = [s for s in sups["suppressions"] if s.get("email") == "bob@target.example"]
+        self.assertTrue(rows and rows[0]["reason"] == "opt_out")
+
+    def test_invalid_token_rejected(self):
+        status, raw, _, _ = self.get("/api/unsubscribe?u=garbage", want_raw=True)
+        self.assertEqual(status, 400)
+
+    def test_public_no_auth_required(self):
+        from outreach import unsubscribe
+        tok = unsubscribe.make_token("nocookie@target.example")
+        self.cookie = None  # drop the session — endpoint must still work
+        status, raw, _, _ = self.get(f"/api/unsubscribe?u={tok}", want_raw=True)
+        self.assertEqual(status, 200)
+
+
 if __name__ == "__main__":
     unittest.main()

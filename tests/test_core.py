@@ -851,6 +851,30 @@ class LiveSendTest(unittest.TestCase):
             self.assertFalse(mailer.is_live())
 
 
+class UnsubscribeTokenTest(unittest.TestCase):
+    """Signed opt-out tokens round-trip and reject tampering."""
+
+    def test_round_trip(self):
+        from outreach import unsubscribe, verify
+        want = verify.normalize("Alice@Example.com")
+        tok = unsubscribe.make_token("Alice@Example.com")
+        self.assertEqual(unsubscribe.verify_token(tok), want)
+
+    def test_tampered_email_rejected(self):
+        import base64
+        from outreach import unsubscribe
+        tok = unsubscribe.make_token("a@x.example")
+        _, sig = tok.rsplit(".", 1)
+        forged = (base64.urlsafe_b64encode(b"evil@x.example").decode().rstrip("=")
+                  + "." + sig)
+        self.assertIsNone(unsubscribe.verify_token(forged))
+
+    def test_garbage_rejected(self):
+        from outreach import unsubscribe
+        for bad in (None, "", "nope", "a.b.c"):
+            self.assertIsNone(unsubscribe.verify_token(bad))
+
+
 class SimulationConcurrencyTest(unittest.TestCase):
     def test_config_change_blocked_during_pass(self):
         """The simulation holds the write lock: a concurrent configuration

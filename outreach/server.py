@@ -78,7 +78,7 @@ ROUTES = [
 ]
 
 # API paths reachable without a session. Everything else requires login.
-PUBLIC_API = ("/api/auth/", "/api/meta")
+PUBLIC_API = ("/api/auth/", "/api/meta", "/api/unsubscribe")
 
 SESSION_COOKIE = "outreach_session"
 _SESSION_MAX_AGE = 7 * 24 * 3600  # 7 days, matches auth.SESSION_DAYS
@@ -113,6 +113,36 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, obj) -> None:
         self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8")
+
+    def _html(self, status: int, html: str) -> None:
+        self._send(status, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _handle_unsubscribe(self, params: dict) -> None:
+        """Public opt-out landing. A valid signed token adds the address to the
+        suppression list (reason 'opt_out'); dispatch then skips it forever.
+        No login — recipients are not members."""
+        from . import unsubscribe, models
+        import html as _h
+        email = unsubscribe.verify_token(params.get("u"))
+        if not email:
+            self._html(400,
+                "<!doctype html><meta charset=utf-8><title>Unsubscribe</title>"
+                "<body style='font:16px system-ui;max-width:34rem;margin:4rem auto;padding:0 1rem'>"
+                "<h1>Link not valid</h1><p>This unsubscribe link is invalid or "
+                "incomplete. If you keep receiving unwanted email, reply to the "
+                "message and ask to be removed.</p>")
+            return
+        try:
+            models.add_suppression(self.conn, email=email, reason="opt_out",
+                                   note="one-click unsubscribe")
+        except Exception:
+            pass  # already suppressed or storage hiccup — still confirm to the user
+        self._html(200,
+            "<!doctype html><meta charset=utf-8><title>Unsubscribed</title>"
+            "<body style='font:16px system-ui;max-width:34rem;margin:4rem auto;padding:0 1rem'>"
+            "<h1>You're unsubscribed</h1><p><strong>" + _h.escape(email) +
+            "</strong> has been removed. You will not receive further emails "
+            "from this sender.</p>")
 
     def _loopback_hosts(self) -> set[str]:
         """The only acceptable Host headers: loopback names at the port this
@@ -348,6 +378,10 @@ class Handler(BaseHTTPRequestHandler):
             if self._handle_auth(path, body):
                 return
             self._json(404, {"error": f"no route for {self.command} {path}"})
+            return
+        # Public opt-out landing — no session required (recipients aren't members).
+        if path == "/api/unsubscribe" and self.command == "GET":
+            self._handle_unsubscribe(params)
             return
         if not path.startswith(PUBLIC_API):
             from . import auth
