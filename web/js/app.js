@@ -1830,6 +1830,14 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
   try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
   try { const meta = await api("/api/meta"); AI_DRAFTING = !!meta.ai_drafting; LIVE = !!meta.send_live; }
   catch { AI_DRAFTING = false; LIVE = false; }
+  // A member with a verified mailbox can really send, regardless of the env
+  // switch — so drop the "simulation" labels for them too.
+  if (ME) {
+    try {
+      const mbx = (await api("/api/mailboxes")).mailboxes || [];
+      if (mbx.some((m) => m.smtp_verified_at)) LIVE = true;
+    } catch { /* ignore */ }
+  }
   syncModeChip();
   syncUserChip();
   navigate();

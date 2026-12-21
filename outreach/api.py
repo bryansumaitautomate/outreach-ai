@@ -376,26 +376,48 @@ def campaign_simulate_send(conn, params, body, campaign_id: int):
 def campaign_send(conn, params, body, campaign_id: int):
     """Live send: actually transmits approved messages over SMTP.
 
-    Refused with a clear error unless live sending is BOTH configured (SMTP
-    host + from address) AND explicitly enabled (OUTREACH_SEND_LIVE). Every
-    other safeguard — approval evidence, recipient binding, suppression,
-    daily limit, quiet hours — is enforced by the same dispatch pass as the
-    simulation; only messages that pass all of them are sent.
+    Sends from the acting member's OWN connected + SMTP-verified mailbox (My
+    Mailbox) — no deployment env switch needed. If the member has no verified
+    mailbox, it falls back to the env main mailbox only when that is configured
+    AND OUTREACH_SEND_LIVE is on; otherwise it refuses with a clear message.
+    Every other safeguard — approval evidence, recipient binding, suppression,
+    daily limit, quiet hours — is enforced by the same dispatch pass; only
+    messages that pass all of them are sent.
     """
-    from . import mailer
-    if not mailer.is_configured():
-        raise ApiError(400, "live sending is not configured — set OUTREACH_SMTP_HOST "
-                            "and OUTREACH_SMTP_FROM (and credentials) first")
-    if not mailer.is_live():
-        raise ApiError(400, "live sending is configured but OFF — set "
-                            "OUTREACH_SEND_LIVE=1 to enable real sending")
+    from . import mailer, mailboxes
+    owner = models.current_actor()
+    sender = None          # a verified member mailbox, if any
+    if owner:
+        for mb in mailboxes.list_for(conn, owner):
+            if mb.get("smtp_verified_at") and mb.get("status") == "active":
+                sender = mb
+                break
+
+    if sender is not None:
+        st = mailboxes.smtp_settings(conn, owner, sender["id"])
+
+        def send_fn(to_email, subject, body_text, from_email=None,
+                    from_name=None, message_id=None):
+            mailer.send(to_email, subject, body_text, from_email=from_email,
+                        from_name=from_name, message_id=message_id, settings=st)
+        via = sender["from_email"]
+    else:
+        if not mailer.is_live():
+            raise ApiError(400, "Connect and verify your mailbox under "
+                                "\u201cMy Mailbox\u201d before sending live.")
+        send_fn = mailer.send
+        via = "the configured mailbox"
+
     try:
-        result = models.run_send_simulation(conn, campaign_id, send_fn=mailer.send)
+        result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
     except KeyError:
         raise ApiError(404, "campaign not found")
-    result["note"] = (f"LIVE — {result['sent']} message(s) were actually sent over SMTP.")
+    except mailer.MailerError as e:
+        raise ApiError(502, str(e))
+    result["note"] = (f"LIVE — {result['sent']} message(s) were actually sent "
+                      f"over SMTP from {via}.")
     models.log_event(conn, "send_live",
-                     f"campaign {campaign_id}: {result['sent']} live send(s)",
+                     f"campaign {campaign_id}: {result['sent']} live send(s) via {via}",
                      entity=f"campaign:{campaign_id}", meta={"simulated": False})
     return 200, result
 

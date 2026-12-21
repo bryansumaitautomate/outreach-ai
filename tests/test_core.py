@@ -851,6 +851,76 @@ class LiveSendTest(unittest.TestCase):
             self.assertFalse(mailer.is_live())
 
 
+class CampaignSendViaMailboxTest(unittest.TestCase):
+    """campaign_send transmits from the acting member's own verified mailbox,
+    with no env live switch; refuses when the member has no verified mailbox."""
+
+    OWNER = "owner@acme.test"
+
+    def setUp(self):
+        from outreach import mailboxes, mailer, api
+        self.conn = make_conn()
+        self.mailboxes = mailboxes
+        self.mailer = mailer
+        self.api = api
+        models.set_actor(self.OWNER)
+        self.addCleanup(lambda: models.set_actor(None))
+
+    def _approved_campaign(self):
+        cid = models.upsert_company(self.conn, {"name": "A", "domain": "a.example"})
+        models.upsert_contact(self.conn, {"company_id": cid, "first_name": "One",
+                                          "email": "one@a.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": "C", "quiet_start": "00:00", "quiet_end": "00:00",
+            "from_name": "Owner", "from_email": "owner@acme.test"})
+        models.set_steps(self.conn, camp, [{"subject": "Hi", "body": "Body"}])
+        models.generate_messages(self.conn, camp)
+        mid = models.list_messages(self.conn, campaign_id=camp)[0]["id"]
+        models.approve_message(self.conn, mid, 1, "one@a.example")
+        return camp, mid
+
+    def _verified_mailbox(self):
+        mb = self.mailboxes.create(self.conn, self.OWNER, dict(
+            from_email="owner@acme.test", from_name="Owner", smtp_host="smtp.test",
+            smtp_user="owner@acme.test", smtp_password="pw", imap_host="imap.test"))
+        orig = self.mailer.verify_connection
+        self.mailer.verify_connection = lambda st=None: None
+        try:
+            self.mailboxes.verify_smtp(self.conn, self.OWNER, mb["id"])
+        finally:
+            self.mailer.verify_connection = orig
+        return mb
+
+    def test_send_uses_members_verified_mailbox(self):
+        camp, mid = self._approved_campaign()
+        self._verified_mailbox()
+        sent = {}
+        orig = self.mailer.send
+
+        def fake_send(to, subject, body, from_email=None, from_name=None,
+                      message_id=None, settings=None):
+            sent.update(to=to, from_email=from_email,
+                        host=getattr(settings, "host", None))
+
+        self.mailer.send = fake_send
+        try:
+            status, result = self.api.campaign_send(self.conn, {}, {}, camp)
+        finally:
+            self.mailer.send = orig
+        self.assertEqual(status, 200)
+        self.assertEqual(result["sent"], 1)
+        self.assertEqual(sent["to"], "one@a.example")
+        self.assertEqual(sent["host"], "smtp.test")      # via the member's SMTP
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+
+    def test_send_without_verified_mailbox_refuses(self):
+        camp, mid = self._approved_campaign()   # no mailbox connected, env not live
+        with self.assertRaises(self.api.ApiError) as cm:
+            self.api.campaign_send(self.conn, {}, {}, camp)
+        self.assertEqual(cm.exception.status, 400)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+
+
 class ReadinessTest(unittest.TestCase):
     """Live-readiness check: three states per capability, no network — the
     SMTP probe is injected as a mock and never over-reports."""
