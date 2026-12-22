@@ -799,6 +799,24 @@ def ai_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
+def ai_models(conn, params, body):
+    """List the REAL models the provider offers for a key, so the picker never
+    shows a model that gets rejected. Uses a just-entered key if given, else the
+    member's saved key. The key is used only for this call and never returned."""
+    from . import drafter
+    owner = models.current_actor()
+    saved_key, _model, saved_provider = drafter._key_and_model(conn, owner)
+    provider = opt_str(body, "provider") or saved_provider
+    key = (opt_str(body, "api_key") or "").strip() or saved_key
+    if not key:
+        raise ApiError(400, "enter or save an API key to load its models")
+    try:
+        got = drafter.list_models(provider, key)
+    except drafter.DraftError as e:
+        raise ApiError(502, str(e))
+    return 200, {"provider": provider, "models": got}
+
+
 def enrich_key_get(conn, params, body):
     """Display-safe status of the acting member's people-enrichment provider
     key — never the plaintext."""

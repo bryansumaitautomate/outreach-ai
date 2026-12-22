@@ -56,6 +56,49 @@ def _norm_provider(provider: str | None) -> str:
     return p if p in _PROVIDERS else "anthropic"
 
 
+_UA = "outreach-ai/1.0 (+https://outreach-ai.vercel.app)"
+
+
+def list_models(provider: str | None, api_key: str) -> list[str]:
+    """Fetch the REAL model ids available on the provider for this key, so the
+    UI never offers a model the provider will reject ("model not found"). Only
+    the key leaves the app — never member identity. Returns sorted model ids.
+    Raises DraftError with a clean message on auth/network failure."""
+    provider = _norm_provider(provider)
+    api_key = (api_key or "").strip()
+    if not api_key:
+        raise DraftError("enter or save an API key first")
+    if provider == "anthropic":
+        url = "https://api.anthropic.com/v1/models?limit=1000"
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    else:
+        endpoint = _OPENAI_COMPAT[provider][0]
+        url = endpoint.replace("/chat/completions", "/models")
+        headers = {"authorization": f"Bearer {api_key}"}
+    req = urllib.request.Request(url, headers={
+        "accept": "application/json", "user-agent": _UA, **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=config.AI_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise DraftError("the provider rejected the API key")
+        raise DraftError(f"could not list models (HTTP {e.code})")
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        raise DraftError(f"could not reach the provider: {e}")
+    items = data.get("data") or data.get("models") or []
+    ids = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        mid = str(it.get("id") or it.get("name") or "").strip()
+        if mid.startswith("models/"):      # Google returns "models/gemini-…"
+            mid = mid[len("models/"):]
+        if mid:
+            ids.append(mid)
+    return sorted(set(ids))
+
+
 def _default_model(provider: str) -> str:
     return _DEFAULT_MODEL.get(provider) or config.AI_MODEL
 

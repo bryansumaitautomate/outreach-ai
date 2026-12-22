@@ -661,6 +661,60 @@ class PeopleFinderTest(unittest.TestCase):
         self.assertEqual(meta["apollo"]["label"], "Apollo.io")
 
 
+class ListModelsTest(unittest.TestCase):
+    """drafter.list_models fetches REAL provider models so the picker never
+    offers a model the provider rejects. Network is mocked."""
+
+    def setUp(self):
+        from outreach import drafter
+        self.d = drafter
+
+    def _mock(self, body):
+        import urllib.request as u
+        seen = {}
+        class R:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return body
+        orig = u.urlopen
+        u.urlopen = lambda req, timeout=None: (
+            seen.update(url=req.full_url,
+                        auth=req.get_header("Authorization"),
+                        xkey=req.get_header("X-api-key")), R())[1]
+        self.addCleanup(lambda: setattr(u, "urlopen", orig))
+        return seen
+
+    def test_openai_compat_shape(self):
+        seen = self._mock(b'{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}')
+        got = self.d.list_models("openai", "sk-abc123456789")
+        self.assertIn("api.openai.com/v1/models", seen["url"])
+        self.assertEqual(seen["auth"], "Bearer sk-abc123456789")
+        self.assertEqual(got, ["gpt-4o", "gpt-4o-mini"])
+
+    def test_anthropic_shape_and_header(self):
+        seen = self._mock(b'{"data":[{"id":"claude-sonnet-5-6"},{"id":"claude-opus-5-6"}]}')
+        got = self.d.list_models("anthropic", "sk-ant-123456789")
+        self.assertIn("api.anthropic.com/v1/models", seen["url"])
+        self.assertEqual(seen["xkey"], "sk-ant-123456789")
+        self.assertEqual(got, ["claude-opus-5-6", "claude-sonnet-5-6"])  # sorted
+
+    def test_google_strips_models_prefix(self):
+        seen = self._mock(b'{"models":[{"name":"models/gemini-2.0-flash"}]}')
+        got = self.d.list_models("google", "key-123456789")
+        self.assertEqual(got, ["gemini-2.0-flash"])
+
+    def test_auth_error_is_clean(self):
+        import urllib.request as u
+        import urllib.error
+        orig = u.urlopen
+        u.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
+            urllib.error.HTTPError(req.full_url, 401, "no", {}, None))
+        self.addCleanup(lambda: setattr(u, "urlopen", orig))
+        with self.assertRaises(self.d.DraftError):
+            self.d.list_models("openai", "bad-key-123456")
+
+
 class AssistantTest(unittest.TestCase):
     """Nova: BYOK chat that PROPOSES validated actions. The model client and
     workspace snapshot are injected, so these run offline and deterministically."""

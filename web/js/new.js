@@ -38,9 +38,14 @@
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2zM9 17l2 2 4-4"/></svg>
       Review <span class="nav-count" id="nvReviewCount" hidden>0</span>
     </a>
+    <div class="nav-section">AI</div>
     <a href="#/assistant" class="nav-item" data-view="assistant">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>
-      Assistant <span class="nav-beta">Beta</span>
+      Nova assistant <span class="nav-beta">Beta</span>
+    </a>
+    <a href="#/ai" class="nav-item" data-view="ai">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6l2.1 2.1m0-12.8l-2.1 2.1m-8.6 8.6l-2.1 2.1"/></svg>
+      AI setup
     </a>
     <div class="nav-section">Your list</div>
     <a href="#/contacts" class="nav-item" data-view="contacts">
@@ -73,8 +78,8 @@
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 13a1.7 1.7 0 00.4 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.4 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.4l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.4-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.4-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.4H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.4l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.4 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
       Settings
     </a>
-    <button class="nav-collapse" id="navCollapse" type="button" aria-label="Collapse sidebar">
-      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+    <button class="nav-collapse" id="navCollapse" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9.5" y1="4" x2="9.5" y2="20"/></svg>
       <span class="nav-collapse-lbl">Collapse</span>
     </button>`;
 
@@ -258,7 +263,7 @@ function folderSvg(variant) {
 }
 
 // Routes that have their own sidebar entry — these need no back button.
-const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "assistant", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings"];
+const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "assistant", "ai", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings"];
 // For pages reached from Settings / deep links, where "back" should go.
 const NV_PARENT = {
   guide: "settings", suppressions: "settings", domain: "settings", data: "settings", members: "settings",
@@ -526,7 +531,9 @@ NV.assistant = async (el) => {
       <div class="nova-stream" id="novaStream">${_novaMsgs.length ? "" : intro}</div>
       <form class="nova-input" id="novaForm" autocomplete="off">
         <input type="text" id="novaText" placeholder="Message Nova…" aria-label="Message Nova">
-        <button class="btn primary" type="submit" id="novaSend">Send</button>
+        <button class="nova-send" type="submit" id="novaSend" aria-label="Send">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
       </form>
       <p class="nova-foot">Nova can read your workspace and propose actions. Every send still goes through Review — nothing is emailed without your approval.</p>
     </div>`);
@@ -556,7 +563,6 @@ NV.assistant = async (el) => {
         <ol class="nova-steps-list" hidden>${steps.map((s) => `<li>${fmtNova(s)}</li>`).join("")}</ol>
       </div>` : "";
     return `<div class="nova-msg ${who}">
-      ${who === "nova" ? `<div class="nova-ava sm">${wic("spark")}</div>` : ""}
       <div class="nova-body">${intentHtml}${stepsHtml}<div class="nova-text">${fmtNova(m.content)}</div>${acts}</div>
     </div>`;
   };
@@ -587,7 +593,7 @@ NV.assistant = async (el) => {
   const think = () => {
     const d = document.createElement("div");
     d.className = "nova-msg nova";
-    d.innerHTML = `<div class="nova-ava sm">${wic("spark")}</div><div class="nova-body"><div class="nova-typing"><span></span><span></span><span></span></div></div>`;
+    d.innerHTML = `<div class="nova-body"><div class="nova-typing"><span></span><span></span><span></span></div></div>`;
     stream.appendChild(d); scroll();
     return d;
   };
@@ -695,6 +701,134 @@ function novaActLabel(a) {
 }
 
 /* =====================================================================
+   AI — the hub for everything AI: Nova, and your drafting key (BYOK).
+   ===================================================================== */
+NV.ai = async (el) => {
+  const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
+  const aiProv = ai.provider || "anthropic";
+  const aiProvs = ai.providers || ["anthropic", "openrouter"];
+  const aiModel = ai.model || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[aiProv] : "") || "";
+  const provLabel = (p) => (typeof AI_PROVIDER_LABEL !== "undefined" && AI_PROVIDER_LABEL[p]) || p;
+  const provOpts = aiProvs.map((p) => `<option value="${p}"${p === aiProv ? " selected" : ""}>${esc(provLabel(p))}</option>`).join("");
+  const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
+  const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
+
+  el.innerHTML = wrap(`
+    ${wHead("AI", "Your AI assistant and drafting — all powered by your own provider key.")}
+
+    <div class="w-hero2">
+      <div class="w-hero2-main">
+        <span class="w-hero2-eyebrow">Assistant</span>
+        <h2 class="w-hero2-title">Chat with Nova</h2>
+        <p class="w-hero2-desc">Ask about your workspace, plan campaigns, and let Nova propose actions you confirm. It never sends email on its own.</p>
+        <a class="btn primary w-hero2-cta" href="#/assistant">Open Nova →</a>
+      </div>
+      <span class="w-hero2-ic">${wic("spark")}</span>
+    </div>
+
+    <div class="w-panel">
+      <div class="w-panel-head"><h2>AI drafting &amp; model</h2>
+        <span class="w-faint">Your key powers Nova and AI email drafts</span></div>
+      <div class="w-panel-body">
+        <p class="w-muted" style="margin:0 0 14px">
+          Bring your own API key (a free provider works). It powers Nova and
+          first-draft emails. Drafts still go through review — AI never sends.</p>
+        ${!ai.available ? `
+          <div class="w-note warn">${wic("send")}<div>Key storage isn’t configured on this server yet.
+            Ask the operator to set an encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
+        : `
+          ${ai.configured ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>Configured —
+            <strong>${esc(provLabel(aiProv))}</strong>, key ending <code>…${esc(ai.hint || "")}</code>, model <code>${esc(aiModel)}</code>.</div></div>` : ""}
+          <div class="w-grid2">
+            <div class="w-field"><label class="w-label" for="ai_provider">Provider</label>
+              <select id="ai_provider">${provOpts}</select></div>
+            <div class="w-field"><label class="w-label" for="ai_model_select">Model</label>
+              <select id="ai_model_select">${modelOpts}</select>
+              <input type="text" id="ai_model_custom" placeholder="type a model id"
+                style="margin-top:6px;${inList ? "display:none" : ""}" value="${inList ? "" : esc(aiModel)}">
+              <div class="w-row" style="margin-top:6px;gap:8px;align-items:center">
+                <button type="button" class="w-link" id="ai_load_models">↻ Load available models</button>
+                <span class="w-faint" id="ai_models_msg"></span></div></div>
+          </div>
+          <div class="w-field"><label class="w-label" for="ai_key">${ai.configured ? "Replace API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
+            <input type="password" id="ai_key" autocomplete="new-password" placeholder="${ai.configured ? "leave blank to keep the current key" : "sk-… your provider key"}">
+            <p class="w-hint" id="ai_hint"></p></div>
+          <div class="w-row">
+            <button class="btn primary" id="ai_save">${ai.configured ? "Save changes" : "Save key"}</button>
+            ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
+          </div>`}
+      </div>
+    </div>
+  `);
+
+  const aiHintEl = $("#ai_hint", el);
+  const setHint = () => {
+    const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
+    if (aiHintEl) aiHintEl.innerHTML = (typeof AI_PROVIDER_HINT !== "undefined" && AI_PROVIDER_HINT[p]) || "Your key is encrypted and never shown again.";
+  };
+  const modelToggle = () => {
+    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
+    if (sel && custom) custom.style.display = sel.value === "__custom__" ? "" : "none";
+  };
+  const chosenModel = () => {
+    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
+    if (!sel) return "";
+    return sel.value === "__custom__" ? (custom ? custom.value.trim() : "") : sel.value;
+  };
+  if ($("#ai_model_select")) $("#ai_model_select").addEventListener("change", modelToggle);
+  if ($("#ai_provider")) $("#ai_provider").addEventListener("change", (e) => {
+    const sel = $("#ai_model_select");
+    if (sel && typeof aiModelOptions === "function") {
+      sel.innerHTML = aiModelOptions(e.target.value, (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[e.target.value] : "") || "");
+    }
+    modelToggle(); setHint();
+  });
+  setHint(); modelToggle();
+  async function loadModels(auto) {
+    const sel = $("#ai_model_select"); const msg = $("#ai_models_msg");
+    if (!sel) return;
+    const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
+    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
+    if (!key && !ai.configured) { if (!auto && msg) msg.textContent = "Enter your key first, then load."; return; }
+    if (msg) msg.textContent = "Loading…";
+    try {
+      const r = await api("/api/ai/models", { body: { provider, api_key: key || undefined } });
+      const list = (r.models || []);
+      if (!list.length) { if (msg) msg.textContent = "No models returned."; return; }
+      const cur = chosenModel() || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[provider] : "") || "";
+      sel.innerHTML = list.map((m) => `<option value="${esc(m)}"${m === cur ? " selected" : ""}>${esc(m)}</option>`).join("")
+        + `<option value="__custom__">Custom…</option>`;
+      modelToggle();
+      if (msg) msg.textContent = `${list.length} models loaded`;
+    } catch (e) { if (msg) msg.textContent = e.message; }
+  }
+  if ($("#ai_load_models")) $("#ai_load_models").addEventListener("click", () => loadModels(false));
+  if (ai.configured) loadModels(true);
+  if ($("#ai_save")) $("#ai_save").addEventListener("click", async () => {
+    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
+    const model = chosenModel();
+    const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
+    if (!key && !ai.configured) return toast("Enter your API key", "bad");
+    if ($("#ai_model_select") && $("#ai_model_select").value === "__custom__" && !model)
+      return toast("Type a model id, or pick one from the list", "bad");
+    try {
+      await api("/api/ai/key", { method: "PUT", body: { api_key: key || undefined, model: model || undefined, provider } });
+      if (typeof refreshAiStatus === "function") await refreshAiStatus();
+      toast("AI settings saved", "ok"); NV.ai(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
+    if (!(await confirmDialog("Remove your saved AI key? AI drafting and Nova turn off for your account; your campaigns and template drafts are unaffected.",
+      { title: "Remove AI key", confirmLabel: "Remove", danger: true }))) return;
+    try {
+      await api("/api/ai/key", { method: "DELETE" });
+      if (typeof refreshAiStatus === "function") await refreshAiStatus();
+      toast("AI key removed", "ok"); NV.ai(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+};
+
+/* =====================================================================
    Settings — appearance (view switch) + where other tools live
    ===================================================================== */
 NV.settings = async (el) => {
@@ -730,32 +864,14 @@ NV.settings = async (el) => {
     </div>
 
     <div class="w-panel">
-      <div class="w-panel-head"><h2>AI drafting</h2></div>
+      <div class="w-panel-head"><h2>AI</h2></div>
       <div class="w-panel-body">
-        <p class="w-muted" style="margin:0 0 14px">
-          Optionally let AI write first-draft emails using your own API key
-          (a free provider works). Drafts still go through review — AI never sends.</p>
-        ${!ai.available ? `
-          <div class="w-note warn">${wic("send")}<div>Key storage isn’t configured on this server yet.
-            Ask the operator to set an encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
-        : `
-          ${ai.configured ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>Configured —
-            <strong>${esc(provLabel(aiProv))}</strong>, key ending <code>…${esc(ai.hint || "")}</code>, model <code>${esc(aiModel)}</code>.</div></div>` : ""}
-          <div class="w-grid2">
-            <div class="w-field"><label class="w-label" for="ai_provider">Provider</label>
-              <select id="ai_provider">${provOpts}</select></div>
-            <div class="w-field"><label class="w-label" for="ai_model_select">Model</label>
-              <select id="ai_model_select">${modelOpts}</select>
-              <input type="text" id="ai_model_custom" placeholder="type a model id"
-                style="margin-top:6px;${inList ? "display:none" : ""}" value="${inList ? "" : esc(aiModel)}"></div>
-          </div>
-          <div class="w-field"><label class="w-label" for="ai_key">${ai.configured ? "Replace API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
-            <input type="password" id="ai_key" autocomplete="new-password" placeholder="${ai.configured ? "leave blank to keep the current key" : "sk-… your provider key"}">
-            <p class="w-hint" id="ai_hint"></p></div>
-          <div class="w-row">
-            <button class="btn primary" id="ai_save">${ai.configured ? "Save changes" : "Save key"}</button>
-            ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
-          </div>`}
+        <div class="w-tools">
+          <a class="w-tool" href="#/ai">${wic("spark", "w-tool-ic")}
+            <span class="w-tool-txt"><span class="w-tool-t">AI assistant &amp; drafting</span>
+              <span class="w-tool-s">${ai.configured ? "Configured — manage Nova and your drafting model" : "Set up your own AI key to power Nova and email drafts"}</span></span>
+            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
+        </div>
       </div>
     </div>
 
@@ -824,53 +940,6 @@ NV.settings = async (el) => {
     window.OutreachUI.setTheme(b.dataset.themeSet); paint();
   }));
   paint();
-
-  // AI drafting: provider hint, model dropdown (+ custom), save / remove.
-  const aiHintEl = $("#ai_hint", el);
-  const setHint = () => {
-    const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
-    if (aiHintEl) aiHintEl.innerHTML = (typeof AI_PROVIDER_HINT !== "undefined" && AI_PROVIDER_HINT[p]) || "Your key is encrypted and never shown again.";
-  };
-  const modelToggle = () => {
-    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
-    if (sel && custom) custom.style.display = sel.value === "__custom__" ? "" : "none";
-  };
-  const chosenModel = () => {
-    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
-    if (!sel) return "";
-    return sel.value === "__custom__" ? (custom ? custom.value.trim() : "") : sel.value;
-  };
-  if ($("#ai_model_select")) $("#ai_model_select").addEventListener("change", modelToggle);
-  if ($("#ai_provider")) $("#ai_provider").addEventListener("change", (e) => {
-    const sel = $("#ai_model_select");
-    if (sel && typeof aiModelOptions === "function") {
-      sel.innerHTML = aiModelOptions(e.target.value, (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[e.target.value] : "") || "");
-    }
-    modelToggle(); setHint();
-  });
-  setHint(); modelToggle();
-  if ($("#ai_save")) $("#ai_save").addEventListener("click", async () => {
-    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
-    const model = chosenModel();
-    const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
-    if (!key && !ai.configured) return toast("Enter your API key", "bad");
-    if ($("#ai_model_select") && $("#ai_model_select").value === "__custom__" && !model)
-      return toast("Type a model id, or pick one from the list", "bad");
-    try {
-      await api("/api/ai/key", { method: "PUT", body: { api_key: key || undefined, model: model || undefined, provider } });
-      if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI drafting settings saved", "ok"); NV.settings(el);
-    } catch (e) { toast(e.message, "bad"); }
-  });
-  if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
-    if (!(await confirmDialog("Remove your saved AI key? AI drafting turns off for your account; your campaigns and template drafts are unaffected.",
-      { title: "Remove AI key", confirmLabel: "Remove", danger: true }))) return;
-    try {
-      await api("/api/ai/key", { method: "DELETE" });
-      if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI key removed", "ok"); NV.settings(el);
-    } catch (e) { toast(e.message, "bad"); }
-  });
 
   // People enrichment provider key (BYOK)
   if ($("#enr_provider")) $("#enr_provider").addEventListener("change", (e) => {

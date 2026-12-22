@@ -76,6 +76,7 @@ ROUTES = [
     ("GET",    r"^/api/ai/key$", api.ai_key_get),
     ("PUT",    r"^/api/ai/key$", api.ai_key_set),
     ("DELETE", r"^/api/ai/key$", api.ai_key_delete),
+    ("POST",   r"^/api/ai/models$", api.ai_models),
     ("GET",    r"^/api/enrich/key$", api.enrich_key_get),
     ("PUT",    r"^/api/enrich/key$", api.enrich_key_set),
     ("DELETE", r"^/api/enrich/key$", api.enrich_key_delete),

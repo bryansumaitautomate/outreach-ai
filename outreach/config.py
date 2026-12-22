@@ -126,7 +126,7 @@ IMAP_SECURITY = os.environ.get("OUTREACH_IMAP_SECURITY", "ssl").strip() or "ssl"
 # deployment API key or on/off env flag; a member has AI drafting exactly when
 # they have saved a key. See outreach/drafter.py. The settings below are only
 # operational defaults for the request, not secrets.
-AI_MODEL = os.environ.get("OUTREACH_AI_MODEL", "").strip() or "claude-sonnet-5-5"
+AI_MODEL = os.environ.get("OUTREACH_AI_MODEL", "").strip() or "claude-sonnet-5-6"
 AI_MAX_TOKENS = int(os.environ.get("OUTREACH_AI_MAX_TOKENS", "1024") or "1024")
 AI_TIMEOUT = int(os.environ.get("OUTREACH_AI_TIMEOUT", "30") or "30")
 

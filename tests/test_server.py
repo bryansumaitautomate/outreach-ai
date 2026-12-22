@@ -1480,5 +1480,28 @@ class AssistantApiTest(ServerTestBase):
         self.assertEqual(body["actions"][0]["type"], "navigate")
 
 
+class AiModelsApiTest(ServerTestBase):
+    """POST /api/ai/models: lists real provider models with an entered/saved
+    key. The provider call is mocked; no key leaks back."""
+
+    def test_requires_a_key(self):
+        status, body, _, _ = self.post("/api/ai/models", {"provider": "openai"})
+        self.assertEqual(status, 400)
+
+    def test_lists_models_with_supplied_key(self):
+        from outreach import drafter
+        orig = drafter.list_models
+        drafter.list_models = lambda provider, key: ["gpt-4o", "gpt-4o-mini"]
+        try:
+            status, body, _, _ = self.post(
+                "/api/ai/models",
+                {"provider": "openai", "api_key": "sk-entered-123456"})
+        finally:
+            drafter.list_models = orig
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["models"], ["gpt-4o", "gpt-4o-mini"])
+        self.assertNotIn("sk-entered-123456", json.dumps(body))
+
+
 if __name__ == "__main__":
     unittest.main()

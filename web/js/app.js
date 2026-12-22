@@ -68,7 +68,7 @@ let ME = null;
 let AI_DRAFTING = false;  // true when THIS member has saved their own API key
 let AI_AVAILABLE = false; // server can store keys (encryption configured)
 const AI_DEFAULT_MODEL = {
-  anthropic: "claude-sonnet-5-5",
+  anthropic: "claude-sonnet-5-6",
   openrouter: "meta-llama/llama-3.3-70b-instruct:free",
   openai: "gpt-4o-mini",
   groq: "llama-3.3-70b-versatile",
@@ -88,7 +88,7 @@ const AI_PROVIDER_LABEL = {
 // Common models per provider for the dropdown (first = default). Editable via
 // the "Custom…" option, since model ids change over time.
 const AI_MODELS = {
-  anthropic: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+  anthropic: ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"],
   openrouter: ["meta-llama/llama-3.3-70b-instruct:free",
                "google/gemini-2.0-flash-exp:free",
                "deepseek/deepseek-chat:free"],
