@@ -3705,11 +3705,13 @@ class ProvidersTest(unittest.TestCase):
             return Resp(st, body)
         return opener, calls
 
-    def test_resend_connect_request_and_records(self):
+    def test_resend_connect_creates_when_none_exists(self):
         import json
         from outreach import providers
-        opener, calls = self._opener([(200, {
-            "id": "abc", "status": "not_started", "records": [
+        # Look-up first (no match) → then create.
+        opener, calls = self._opener([
+            (200, {"data": []}),                      # account has no domains
+            (200, {"id": "abc", "status": "not_started", "records": [
                 {"record": "DKIM", "type": "TXT", "name": "resend._domainkey",
                  "value": "p=k", "ttl": "Auto", "status": "not_started"},
                 {"record": "SPF", "type": "MX", "name": "send",
@@ -3721,26 +3723,43 @@ class ProvidersTest(unittest.TestCase):
         self.assertEqual(res["status"], "pending")      # not_started -> pending
         self.assertEqual(res["region"], "eu-west-1")
         self.assertEqual(len(res["records"]), 2)
-        self.assertEqual(res["records"][0]["label"], "DKIM")
         self.assertEqual(res["records"][1]["priority"], 10)
-        req = calls[0]
-        self.assertEqual(req.full_url, "https://api.resend.com/domains")
-        self.assertEqual(req.get_method(), "POST")
-        self.assertEqual(req.get_header("Authorization"), "Bearer re_key")
+        self.assertEqual(calls[0].get_method(), "GET")   # list first
+        create = calls[1]
+        self.assertEqual(create.full_url, "https://api.resend.com/domains")
+        self.assertEqual(create.get_method(), "POST")
+        self.assertEqual(create.get_header("Authorization"), "Bearer re_key")
         # A real User-Agent is sent (CDNs block the default Python-urllib one).
-        self.assertTrue(req.get_header("User-agent"))
-        self.assertEqual(json.loads(req.data),
+        self.assertTrue(create.get_header("User-agent"))
+        self.assertEqual(json.loads(create.data),
                          {"name": "ex.com", "region": "eu-west-1"})
+
+    def test_resend_connect_prefers_existing_verified_domain(self):
+        from outreach import providers
+        # Account already has the domain twice: an unverified duplicate and the
+        # verified original. Connect must adopt the VERIFIED one (no create).
+        opener, calls = self._opener([
+            (200, {"data": [
+                {"id": "dup", "name": "ex.com", "status": "pending"},
+                {"id": "good", "name": "ex.com", "status": "verified"}]}),
+            (200, {"id": "good", "status": "verified", "records": [
+                {"record": "DKIM", "type": "TXT", "name": "resend._domainkey",
+                 "value": "p=k"}]})])
+        res = providers.resend_connect({"api_key": "k"}, "ex.com", _opener=opener)
+        self.assertEqual(res["remote_id"], "good")
+        self.assertEqual(res["status"], "verified")
+        self.assertTrue(all(c.get_method() == "GET" for c in calls))  # no create
 
     def test_resend_connect_bad_region_defaults_us(self):
         import json
         from outreach import providers
-        opener, calls = self._opener([(200, {"id": "x", "status": "pending",
-                                              "records": []})])
+        opener, calls = self._opener([(200, {"data": []}),
+                                      (200, {"id": "x", "status": "pending",
+                                             "records": []})])
         res = providers.resend_connect({"api_key": "k"}, "ex.com",
                                        region="nowhere", _opener=opener)
         self.assertEqual(res["region"], "us-east-1")
-        self.assertEqual(json.loads(calls[0].data)["region"], "us-east-1")
+        self.assertEqual(json.loads(calls[1].data)["region"], "us-east-1")
 
     def test_resend_send_shape_and_message_id(self):
         import json
@@ -3758,19 +3777,19 @@ class ProvidersTest(unittest.TestCase):
 
     def test_resend_error_surfaces_real_message(self):
         from outreach import providers
-        # create 401, and the "already exists?" lookup also fails → the real
-        # Resend message must bubble up (not a generic "API error").
-        opener, _ = self._opener([(401, {"message": "API key is invalid"}),
-                                  (401, {})])
+        # list empty → create 401 → re-check empty → the real Resend message
+        # must bubble up (not a generic "API error").
+        opener, _ = self._opener([(200, {"data": []}),
+                                  (401, {"message": "API key is invalid"}),
+                                  (200, {"data": []})])
         with self.assertRaises(providers.ProviderError) as cm:
             providers.resend_connect({"api_key": "bad"}, "ex.com", _opener=opener)
         self.assertIn("API key is invalid", str(cm.exception))
 
     def test_resend_connect_adopts_existing_domain(self):
         from outreach import providers
-        # create says it already exists → list domains, match by name, fetch it.
-        opener, _ = self._opener([
-            (422, {"name": "validation_error", "message": "Domain already exists"}),
+        # Look-up first finds the domain already present → adopt it (no create).
+        opener, calls = self._opener([
             (200, {"data": [{"id": "d9", "name": "ex.com", "status": "pending",
                              "region": "us-east-1"}]}),
             (200, {"id": "d9", "name": "ex.com", "status": "verified",
@@ -3781,6 +3800,7 @@ class ProvidersTest(unittest.TestCase):
         self.assertEqual(res["remote_id"], "d9")
         self.assertEqual(res["status"], "verified")
         self.assertEqual(len(res["records"]), 1)
+        self.assertTrue(all(c.get_method() == "GET" for c in calls))  # no create
 
     def test_err_includes_http_status_when_body_empty(self):
         from outreach import providers

@@ -1241,6 +1241,12 @@ def domain_provider_connect(conn, params, body, domain_id: int):
          res.get("return_path_domain"), from_email, from_name,
          _now_stamp() if res.get("status") == "verified" else None, domain_id))
     dbmod.safe_commit(conn)
+    try:
+        print(f"[provider] connect domain={d.get('domain')} provider={provider} "
+              f"remote_id={res.get('remote_id')} status={res.get('status')}",
+              flush=True)
+    except Exception:
+        pass
     models.log_event(conn, "domain_provider_connected",
                      f"{d['domain']} connected via {provider}",
                      entity=f"domain:{domain_id}")

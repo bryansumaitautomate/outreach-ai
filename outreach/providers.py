@@ -137,40 +137,58 @@ def _resend_records(records) -> list[dict]:
     return out
 
 
-def _resend_find_domain(creds: dict, domain: str, _opener=None) -> "dict | None":
-    """Look up a domain already present in the Resend account by name, and
-    return it in connect() shape (with its records). Used to recover when
-    create reports the domain already exists."""
+def resend_account_domains(creds: dict, _opener=None) -> list[dict]:
+    """Every domain in the Resend account (empty list if the lookup fails)."""
     st, p = _http("GET", f"{_RESEND_BASE}/domains", _resend_headers(creds),
                   _opener=_opener)
     if st >= 400:
+        return []
+    return p.get("data") or p.get("domains") or []
+
+
+def _resend_pick(items: list, domain: str) -> "dict | None":
+    """The best existing match for `domain`: a verified one if any, else the
+    first. Resend can hold more than one object for the same name (e.g. a stray
+    duplicate from an earlier connect), so a verified match must win."""
+    matches = [d for d in items
+               if (d.get("name") or "").lower() == domain.lower()]
+    if not matches:
         return None
-    items = p.get("data") or p.get("domains") or []
-    match = next((d for d in items
-                  if (d.get("name") or "").lower() == domain.lower()), None)
-    if not match:
-        return None
-    did = match.get("id")
-    st2, full = _http("GET", f"{_RESEND_BASE}/domains/{did}",
-                      _resend_headers(creds), _opener=_opener)
-    if st2 >= 400:
-        full = match
-    return {"remote_id": did, "status": _resend_status(full.get("status")),
+    return next((d for d in matches
+                 if (d.get("status") or "").lower() == "verified"), matches[0])
+
+
+def _resend_get(creds: dict, did: str, _opener=None) -> "dict | None":
+    st, p = _http("GET", f"{_RESEND_BASE}/domains/{did}", _resend_headers(creds),
+                  _opener=_opener)
+    return p if st < 400 else None
+
+
+def _resend_adopt(creds: dict, match: dict, region: str, _opener=None) -> dict:
+    full = _resend_get(creds, match.get("id"), _opener=_opener) or match
+    return {"remote_id": match.get("id"),
+            "status": _resend_status(full.get("status")),
             "records": _resend_records(full.get("records")),
-            "region": full.get("region") or "us-east-1"}
+            "region": full.get("region") or region}
 
 
 def resend_connect(creds: dict, domain: str, region: str | None = None,
                    _opener=None) -> dict:
     region = region if region in RESEND_REGIONS else "us-east-1"
+    # Look up FIRST and adopt an existing domain (preferring a verified one):
+    # Resend will happily create a second object for a name it already has, so
+    # creating blindly can strand us on an unverified duplicate.
+    items = resend_account_domains(creds, _opener=_opener)
+    match = _resend_pick(items, domain)
+    if match:
+        return _resend_adopt(creds, match, region, _opener=_opener)
     st, p = _http("POST", f"{_RESEND_BASE}/domains", _resend_headers(creds),
                   {"name": domain, "region": region}, _opener=_opener)
     if st >= 400:
-        # Already added in this Resend account? Adopt the existing domain
-        # instead of failing — makes connect idempotent and recovers the id.
-        existing = _resend_find_domain(creds, domain, _opener=_opener)
-        if existing:
-            return existing
+        # Race or the list call failed: re-check before giving up.
+        match = _resend_pick(resend_account_domains(creds, _opener=_opener), domain)
+        if match:
+            return _resend_adopt(creds, match, region, _opener=_opener)
         raise ProviderError(_err("Resend", p, st))
     return {"remote_id": p.get("id"), "status": _resend_status(p.get("status")),
             "records": _resend_records(p.get("records")), "region": region}
