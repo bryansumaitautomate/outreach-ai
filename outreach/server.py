@@ -377,8 +377,13 @@ class Handler(BaseHTTPRequestHandler):
             if user is None:
                 self._json(401, {"error": "not signed in"})
             else:
-                self._json(200, {"user": {"email": user["email"],
-                                          "display_name": user["display_name"]}})
+                active = auth.active_workspace_for(self.conn, user)
+                self._json(200, {"user": {
+                    "email": user["email"],
+                    "display_name": user["display_name"],
+                    "workspace": active,
+                    "workspace_name": auth._workspace_name(self.conn, active),
+                    "workspace_owned": active == user["email"]}})
             return True
         if path == "/api/auth/register" and self.command == "POST":
             try:
@@ -493,8 +498,68 @@ class Handler(BaseHTTPRequestHandler):
             if user is None:
                 self._json(401, {"error": "authentication required"})
                 return
-            # Attribute every event this request logs to the acting member.
-            models.set_actor(user["email"])
+            # Act in the member's CURRENTLY-SELECTED workspace (their own unless
+            # they switched to one they were added to). Scoping keys on this
+            # owner_email, so reads/writes and event attribution all follow the
+            # active workspace. Falls back to the member's own if access lapsed.
+            models.set_actor(auth.active_workspace_for(self.conn, user))
+
+        # ---- workspaces (own workspace + any you were added to) ----
+        if path == "/api/workspaces" and self.command == "GET":
+            from . import auth
+            self._json(200, {
+                "workspaces": auth.list_workspaces(self.conn, user["email"]),
+                "active": auth.active_workspace_for(self.conn, user),
+                "me": user["email"],
+            })
+            return
+        if path == "/api/workspace/switch" and self.command == "POST":
+            from . import auth
+            try:
+                active = auth.set_active_workspace(
+                    self.conn, user["id"], user["email"], body.get("workspace") or "")
+            except auth.AuthError as e:
+                self._json(400, {"error": str(e)})
+                return
+            self._json(200, {"active": active})
+            return
+        if path == "/api/workspace/members" and self.command == "GET":
+            from . import auth
+            active = auth.active_workspace_for(self.conn, user)
+            self._json(200, {
+                "members": auth.list_workspace_members(self.conn, active),
+                "workspace": active,
+                "is_owner": active == user["email"],
+            })
+            return
+        if path == "/api/workspace/members" and self.command == "POST":
+            from . import auth
+            active = auth.active_workspace_for(self.conn, user)
+            if active != user["email"]:
+                self._json(403, {"error": "only the workspace owner can add members"})
+                return
+            try:
+                auth.add_workspace_member(self.conn, active,
+                                          body.get("email") or "",
+                                          body.get("role") or "member")
+            except auth.AuthError as e:
+                self._json(400, {"error": str(e)})
+                return
+            self._json(200, {"ok": True})
+            return
+        if path == "/api/workspace/members/remove" and self.command == "POST":
+            from . import auth
+            active = auth.active_workspace_for(self.conn, user)
+            target = body.get("email") or ""
+            # Owner removes anyone; a plain member may remove only themselves
+            # (leave the workspace).
+            if (active != user["email"]
+                    and auth.verify.normalize(target) != auth.verify.normalize(user["email"])):
+                self._json(403, {"error": "only the workspace owner can remove members"})
+                return
+            auth.remove_workspace_member(self.conn, active, target)
+            self._json(200, {"ok": True})
+            return
 
         # Special-cased routes that need extra path parts.
         m = re.match(r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$", path)
@@ -521,7 +586,13 @@ class Handler(BaseHTTPRequestHandler):
         # Member management (session already validated by the gate above).
         if path == "/api/members" and self.command == "GET":
             from . import auth
-            self._json(200, {"members": auth.list_users(self.conn)})
+            # Per-account isolation: each member sees ONLY their own account,
+            # never other registrants. Registration is self-serve (open signup),
+            # so there is no shared team roster.
+            me = auth.validate_session(self.conn, self._session_token())
+            mine = [u for u in auth.list_users(self.conn)
+                    if me and u["id"] == me["id"]]
+            self._json(200, {"members": mine})
             return
         if path == "/api/members" and self.command == "POST":
             # Add a member WITHOUT changing the caller's session (unlike
@@ -541,6 +612,9 @@ class Handler(BaseHTTPRequestHandler):
         if m and self.command == "DELETE":
             from . import auth
             me = auth.validate_session(self.conn, self._session_token())
+            if not me or int(m["id"]) != me["id"]:
+                self._json(404, {"error": "member not found"})
+                return
             try:
                 auth.delete_user(self.conn, int(m["id"]),
                                  acting_user_id=me["id"] if me else None)
@@ -551,6 +625,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if m and self.command == "GET":
             from . import auth
+            me = auth.validate_session(self.conn, self._session_token())
+            if not me or int(m["id"]) != me["id"]:
+                self._json(404, {"error": "member not found"})
+                return
             u = auth.get_user(self.conn, int(m["id"]))
             if not u:
                 self._json(404, {"error": "member not found"})
@@ -559,6 +637,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if m and self.command == "PUT":
             from . import auth
+            me = auth.validate_session(self.conn, self._session_token())
+            if not me or int(m["id"]) != me["id"]:
+                self._json(404, {"error": "member not found"})
+                return
             kwargs = {}
             if "display_name" in body:
                 kwargs["display_name"] = body.get("display_name")
@@ -574,6 +656,10 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/members/(?P<id>\d+)/unlock$", path)
         if m and self.command == "POST":
             from . import auth
+            me = auth.validate_session(self.conn, self._session_token())
+            if not me or int(m["id"]) != me["id"]:
+                self._json(404, {"error": "member not found"})
+                return
             try:
                 auth.unlock_user(self.conn, int(m["id"]))
             except auth.AuthError as e:

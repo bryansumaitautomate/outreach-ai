@@ -190,6 +190,145 @@ def register(conn: sqlite3.Connection, email: str, password: str,
     return int(cur.lastrowid)
 
 
+# ---- workspaces ----------------------------------------------------------
+# A workspace is identified by its OWNER's email — the same owner_email already
+# stamped on every data row — so acting "in a workspace" just means scoping
+# reads/writes to that owner_email (models.set_actor). Each user owns their own
+# workspace implicitly; workspace_members grants access to others' workspaces.
+
+def is_workspace_member(conn, workspace_owner: str, email: str) -> bool:
+    """True if `email` may act in the workspace owned by `workspace_owner`
+    (always true for the owner themselves)."""
+    workspace_owner = verify.normalize(workspace_owner or "")
+    email = verify.normalize(email or "")
+    if not workspace_owner or not email:
+        return False
+    if workspace_owner == email:
+        return True
+    row = conn.execute(
+        "SELECT 1 FROM workspace_members WHERE workspace_owner=? AND member_email=?",
+        (workspace_owner, email)).fetchone()
+    return row is not None
+
+
+def active_workspace_for(conn, user) -> str:
+    """The workspace (owner_email) this signed-in user should act in: their
+    saved selection if they still have access, else their own workspace. Falls
+    back safely so a revoked membership can never keep leaking another's data."""
+    email = verify.normalize(user["email"])
+    try:
+        chosen = user["active_workspace"]
+    except (KeyError, IndexError, TypeError):
+        chosen = None
+    chosen = verify.normalize(chosen) if chosen else ""
+    if chosen and chosen != email and is_workspace_member(conn, chosen, email):
+        return chosen
+    return email
+
+
+def _workspace_name(conn, owner_email: str) -> str:
+    r = conn.execute("SELECT display_name, email FROM users WHERE email=?",
+                     (owner_email,)).fetchone()
+    if r is None:
+        return owner_email
+    d = dict(r)
+    return (d.get("display_name") or d.get("email") or owner_email)
+
+
+def list_workspaces(conn, email: str) -> list[dict]:
+    """Workspaces this user can act in: their own first, then any they were
+    added to. Each: {owner, name, role, owned}."""
+    email = verify.normalize(email or "")
+    out = [{"owner": email, "name": _workspace_name(conn, email),
+            "role": "owner", "owned": True}]
+    rows = conn.execute(
+        "SELECT workspace_owner, role FROM workspace_members "
+        "WHERE member_email=? ORDER BY created_at, workspace_owner",
+        (email,)).fetchall()
+    for r in rows:
+        d = dict(r)
+        owner = d["workspace_owner"]
+        if owner == email:
+            continue
+        out.append({"owner": owner, "name": _workspace_name(conn, owner),
+                    "role": d.get("role") or "member", "owned": False})
+    return out
+
+
+def set_active_workspace(conn, user_id: int, email: str, workspace_owner: str) -> str:
+    """Switch the user's active workspace. Rejects a workspace they can't
+    access. Returns the workspace actually set (normalized)."""
+    workspace_owner = verify.normalize(workspace_owner or "")
+    email = verify.normalize(email or "")
+    if not workspace_owner:
+        raise AuthError("a workspace is required")
+    if not is_workspace_member(conn, workspace_owner, email):
+        raise AuthError("you don't have access to that workspace")
+    # Store NULL for the member's own workspace so a future rename/email change
+    # never strands them on a stale value.
+    stored = None if workspace_owner == email else workspace_owner
+    conn.execute("UPDATE users SET active_workspace=? WHERE id=?",
+                 (stored, int(user_id)))
+    dbmod.safe_commit(conn)
+    return workspace_owner
+
+
+def list_workspace_members(conn, workspace_owner: str) -> list[dict]:
+    """Everyone who can act in a workspace: the owner (role 'owner') plus added
+    members. Each: {email, name, role, owner (bool)}."""
+    workspace_owner = verify.normalize(workspace_owner or "")
+    out = [{"email": workspace_owner, "name": _workspace_name(conn, workspace_owner),
+            "role": "owner", "owner": True}]
+    rows = conn.execute(
+        "SELECT member_email, role FROM workspace_members "
+        "WHERE workspace_owner=? ORDER BY created_at, member_email",
+        (workspace_owner,)).fetchall()
+    for r in rows:
+        d = dict(r)
+        if d["member_email"] == workspace_owner:
+            continue
+        out.append({"email": d["member_email"],
+                    "name": _workspace_name(conn, d["member_email"]),
+                    "role": d.get("role") or "member", "owner": False})
+    return out
+
+
+def add_workspace_member(conn, workspace_owner: str, member_email: str,
+                         role: str = "member") -> None:
+    """Add a registered user to a workspace. The user must already have an
+    account (we add existing users, we don't create them here)."""
+    workspace_owner = verify.normalize(workspace_owner or "")
+    member_email = verify.normalize(member_email or "")
+    if "@" not in member_email:
+        raise AuthError("a valid email address is required")
+    if member_email == workspace_owner:
+        raise AuthError("you already own this workspace")
+    if get_user_by_email(conn, member_email) is None:
+        raise AuthError("that person doesn't have an account yet — they need to "
+                        "sign up first, then you can add them")
+    role = (role or "member").strip().lower()
+    if role not in ("member", "admin"):
+        role = "member"
+    try:
+        conn.execute(
+            "INSERT INTO workspace_members (workspace_owner, member_email, role) "
+            "VALUES (?,?,?)", (workspace_owner, member_email, role))
+    except sqlite3.IntegrityError:
+        raise AuthError("that person is already in this workspace")
+    dbmod.safe_commit(conn)
+
+
+def remove_workspace_member(conn, workspace_owner: str, member_email: str) -> None:
+    """Remove a member from a workspace. The owner can't be removed; any member
+    whose active workspace was this one is reset to their own on next request."""
+    workspace_owner = verify.normalize(workspace_owner or "")
+    member_email = verify.normalize(member_email or "")
+    conn.execute(
+        "DELETE FROM workspace_members WHERE workspace_owner=? AND member_email=?",
+        (workspace_owner, member_email))
+    dbmod.safe_commit(conn)
+
+
 # ---- sessions ------------------------------------------------------------
 
 def _now() -> datetime:
@@ -218,7 +357,7 @@ def validate_session(conn: sqlite3.Connection, token: str | None) -> sqlite3.Row
         return None
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     row = conn.execute(
-        "SELECT u.id, u.email, u.display_name FROM sessions s "
+        "SELECT u.id, u.email, u.display_name, u.active_workspace FROM sessions s "
         "JOIN users u ON u.id = s.user_id "
         "WHERE s.token_hash=? AND s.expires_at >= ?",
         (token_hash, _now().replace(microsecond=0).isoformat()),

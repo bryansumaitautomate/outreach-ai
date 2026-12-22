@@ -251,6 +251,24 @@ def _m13_contact_lists(conn: sqlite3.Connection) -> None:
         "PRIMARY KEY (list_id, contact_id))")
 
 
+def _m14_workspaces(conn: sqlite3.Connection) -> None:
+    """Supabase-style workspaces. Each user owns a workspace keyed by their own
+    email — the SAME owner_email already stamped on every data row — so no data
+    re-scoping is needed. workspace_members maps a workspace (its owner's email)
+    to the users allowed to act in it; users.active_workspace remembers the
+    currently-selected workspace (NULL = the member's own). Additive."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS workspace_members ("
+        "workspace_owner TEXT NOT NULL, member_email TEXT NOT NULL, "
+        "role TEXT NOT NULL DEFAULT 'member', "
+        "created_at TEXT NOT NULL DEFAULT (datetime('now')), "
+        "PRIMARY KEY (workspace_owner, member_email))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_wsm_member "
+                 "ON workspace_members(member_email)")
+    if "active_workspace" not in _table_columns(conn, "users"):
+        conn.execute("ALTER TABLE users ADD COLUMN active_workspace TEXT")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -265,6 +283,7 @@ MIGRATIONS = [
     (11, "ai_keys.provider", _m11_ai_keys_provider),
     (12, "enrich_keys", _m12_enrich_keys),
     (13, "contact_lists", _m13_contact_lists),
+    (14, "workspaces", _m14_workspaces),
 ]
 
 

@@ -157,6 +157,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at  TEXT NOT NULL
 );
 
+-- Workspaces (Supabase-style): a workspace is keyed by its owner's email (the
+-- same owner_email stamped on every data row). users.active_workspace holds
+-- the currently-selected workspace (NULL = the member's own).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS active_workspace TEXT;
+CREATE TABLE IF NOT EXISTS workspace_members (
+    workspace_owner TEXT NOT NULL,
+    member_email    TEXT NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'member',
+    created_at      TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'),
+    PRIMARY KEY (workspace_owner, member_email)
+);
+CREATE INDEX IF NOT EXISTS idx_wsm_member ON workspace_members(member_email);
+
 -- Encrypted secret store (credential ciphertext; see outreach/secrets.py).
 CREATE TABLE IF NOT EXISTS secrets (
     ref         TEXT PRIMARY KEY,

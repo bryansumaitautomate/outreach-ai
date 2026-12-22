@@ -181,8 +181,22 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash   TEXT NOT NULL,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
     locked_until    TEXT,
+    active_workspace TEXT,
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Workspaces (Supabase-style): a workspace is keyed by its owner's email (the
+-- same owner_email stamped on every data row). This table lists the users
+-- allowed to act in a workspace they do not own. An owner implicitly has
+-- access to their own workspace without a row here.
+CREATE TABLE IF NOT EXISTS workspace_members (
+    workspace_owner TEXT NOT NULL,
+    member_email    TEXT NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'member',
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (workspace_owner, member_email)
+);
+CREATE INDEX IF NOT EXISTS idx_wsm_member ON workspace_members(member_email);
 
 -- Sessions: the bearer token lives only in an HttpOnly cookie; the DB
 -- stores its SHA-256 so a DB leak cannot be replayed as logins.

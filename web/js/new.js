@@ -532,8 +532,8 @@ NV.settings = async (el) => {
               <span class="w-tool-s">Bulk-load or export contacts &amp; companies by CSV</span></span>
             <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
           <a class="w-tool" href="#/members">${wic("users", "w-tool-ic")}
-            <span class="w-tool-txt"><span class="w-tool-t">Members</span>
-              <span class="w-tool-s">People with access to this workspace</span></span>
+            <span class="w-tool-txt"><span class="w-tool-t">Workspace</span>
+              <span class="w-tool-s">Switch workspace, add people, your account</span></span>
             <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
           <a class="w-tool" href="#/guide">${wic("review", "w-tool-ic")}
             <span class="w-tool-txt"><span class="w-tool-t">Guide</span>
@@ -1941,57 +1941,90 @@ NV.data = async (el) => {
 
 /* ---- Members ---- */
 NV.members = async (el) => {
-  const data = await api("/api/members").catch(() => ({ members: [] }));
-  const members = data.members || [];
-  const total = members.length;
-  const rows = members.map((u) => {
-    const self = (typeof ME !== "undefined" && ME && ME.email === u.email);
-    const actions = [
-      `<button class="btn sm" data-view="${u.id}">View</button>`,
-      `<button class="btn sm" data-edit="${u.id}">Edit</button>`,
-      u.locked ? `<button class="btn sm" data-unlock="${u.id}">Unlock</button>` : "",
-      (self || total <= 1) ? "" : `<button class="btn sm danger" data-remove="${u.id}" data-email="${esc(u.email)}">Remove</button>`,
-    ].filter(Boolean).join(" ");
-    return `<tr><td><span class="w-li-main">${esc(u.display_name || "—")}</span>${self ? ' <span class="w-faint">(you)</span>' : ""}
-        <div class="w-li-sub">${esc(u.email)}</div></td>
-      <td>${u.locked ? '<span class="w-status paused">locked</span>' : '<span class="w-status sent">active</span>'}</td>
-      <td class="w-muted">${esc(fmtWhen(u.created_at))}</td><td>${actions}</td></tr>`;
-  }).join("") || `<tr><td colspan="4" class="w-muted" style="padding:20px">No members yet.</td></tr>`;
-  el.innerHTML = wrap(`
-    <div class="w-row"><div class="w-grow">${wHead("Members", "Accounts that can sign in to this workspace. Every data endpoint requires a signed-in member.")}</div>
-      <button class="btn primary" id="mbAdd">Add member</button></div>
-    <div class="w-panel w-panel-body flush"><table class="w-table">
-      <thead><tr><th>Member</th><th>Status</th><th>Added</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
-    <p class="w-hint">You can’t remove your own account or the last member. A locked member hit the login throttle (5 fails → 15-min lock); Unlock clears it.</p>`);
-  $("#mbAdd").addEventListener("click", memberAddForm);
-  $$("[data-view]", el).forEach((b) => b.hasAttribute("href") || b.addEventListener("click", () => memberViewModal(b.dataset.view)));
-  $$("[data-edit]", el).forEach((b) => b.addEventListener("click", () => memberEditForm(b.dataset.edit)));
-  $$("[data-unlock]", el).forEach((b) => b.addEventListener("click", async () => {
-    try { await api(`/api/members/${b.dataset.unlock}/unlock`, { body: {} }); toast("Unlocked", "ok"); navigate(); }
+  const [wsData, wm, acct] = await Promise.all([
+    api("/api/workspaces").catch(() => ({ workspaces: [], active: "", me: "" })),
+    api("/api/workspace/members").catch(() => ({ members: [], workspace: "", is_owner: false })),
+    api("/api/members").catch(() => ({ members: [] })),   // your own account (id for edit)
+  ]);
+  const workspaces = wsData.workspaces || [];
+  const active = wsData.active || wm.workspace || "";
+  const isOwner = !!wm.is_owner;
+  const members = wm.members || [];
+  const me = (acct.members || [])[0] || null;
+  const activeWs = workspaces.find((w) => w.owner === active)
+    || { name: active, owned: isOwner, role: isOwner ? "owner" : "member" };
+
+  const banner = `<div class="w-actbar w-panel w-act-active" style="padding:16px 20px;margin-bottom:4px">
+      <span class="w-act-ic">${wic(activeWs.owned ? "home" : "users")}</span>
+      <span class="w-grow"><span class="w-li-main" style="font-size:15px">${esc(activeWs.name || active)}</span>
+        <div class="w-li-sub">${activeWs.owned ? "Your workspace" : "Shared with you"} · you’re the ${esc(activeWs.role || (isOwner ? "owner" : "member"))}</div></span>
+    </div>`;
+
+  const switcher = workspaces.length > 1 ? `<div class="w-sec"><h2>Switch workspace</h2>
+      <div class="w-panel w-panel-body flush"><ul class="w-list">
+      ${workspaces.map((w) => `<li class="w-li"><span class="w-act-ic" style="width:32px;height:32px">${wic(w.owned ? "home" : "users")}</span>
+        <span class="w-grow"><span class="w-li-main">${esc(w.name)}</span>
+          <span class="w-li-sub">${w.owned ? "Your workspace" : "Shared · " + esc(w.role)}</span></span>
+        ${w.owner === active ? `<span class="w-status sent">active</span>`
+          : `<button class="btn sm" data-ws="${esc(w.owner)}">Open</button>`}</li>`).join("")}
+      </ul></div></div>` : "";
+
+  const mRows = members.map((m) => `<tr>
+      <td><div class="ct-name">${avatarFor({ first_name: m.name, email: m.email })}<span class="w-li-main">${esc(m.name || m.email)}</span></div>
+        <div class="w-li-sub" style="margin-left:39px">${esc(m.email)}</div></td>
+      <td>${m.owner ? '<span class="w-status sent">owner</span>' : esc(m.role || "member")}</td>
+      <td style="text-align:right">${(isOwner && !m.owner) ? `<button class="btn sm ghost danger ct-rm" data-rm="${esc(m.email)}">Remove</button>` : ""}</td></tr>`).join("");
+  const peoplePanel = `<div class="w-sec">
+      <div class="w-row"><div class="w-grow"><h2 style="margin:0">People in this workspace</h2></div>
+        ${isOwner ? `<button class="btn primary" id="wsAdd">Add user</button>` : ""}</div>
+      <div class="w-panel w-panel-body flush" style="margin-top:10px"><table class="w-table">
+        <thead><tr><th>Person</th><th>Role</th><th></th></tr></thead><tbody>${mRows}</tbody></table></div>
+      ${isOwner ? `<p class="w-hint">Add anyone who already has an Outreach account — they’ll see this workspace in their switcher and share its contacts, companies and campaigns.</p>`
+        : `<p class="w-hint">You were added to this workspace. <a href="#" id="wsLeave">Leave this workspace</a> to stop seeing its data.</p>`}</div>`;
+
+  const acctPanel = me ? `<div class="w-sec"><h2>Your account</h2>
+      <div class="w-panel w-panel-body flush"><table class="w-table"><tbody>
+        <tr><td><span class="w-li-main">${esc(me.display_name || "—")}</span><div class="w-li-sub">${esc(me.email)}</div></td>
+          <td style="text-align:right"><button class="btn sm" id="acctEdit">Edit name / password</button></td></tr>
+      </tbody></table></div></div>` : "";
+
+  el.innerHTML = wrap(wHead("Workspace", "Your workspace, the people in it, and any others you’ve been added to.")
+    + banner + switcher + peoplePanel + acctPanel);
+
+  $$("[data-ws]", el).forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await api("/api/workspace/switch", { body: { workspace: b.dataset.ws } });
+      toast("Switched workspace", "ok"); location.reload(); }
+    catch (e) { b.disabled = false; toast(e.message, "bad"); }
+  }));
+  if ($("#wsAdd")) $("#wsAdd").addEventListener("click", workspaceAddForm);
+  $$(".ct-rm", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!(await confirmDialog(`Remove ${b.dataset.rm} from this workspace? They’ll lose access to its data.`,
+      { title: "Remove from workspace", confirmLabel: "Remove", danger: true }))) return;
+    try { await api("/api/workspace/members/remove", { body: { email: b.dataset.rm } }); toast("Removed", "ok"); navigate(); }
     catch (e) { toast(e.message, "bad"); }
   }));
-  $$("[data-remove]", el).forEach((b) => b.addEventListener("click", async () => {
-    if (!(await confirmDialog(`Remove ${b.dataset.email}? Their sessions end immediately.`,
-      { title: "Remove member", confirmLabel: "Remove", danger: true }))) return;
-    try { await api(`/api/members/${b.dataset.remove}`, { method: "DELETE" }); toast("Removed", "ok"); navigate(); }
-    catch (e) { toast(e.message, "bad"); }
-  }));
+  if ($("#wsLeave")) $("#wsLeave").addEventListener("click", async (e) => {
+    e.preventDefault();
+    if (!(await confirmDialog("Leave this workspace? You’ll go back to your own.",
+      { title: "Leave workspace", confirmLabel: "Leave", danger: true }))) return;
+    try { await api("/api/workspace/members/remove", { body: { email: (ME && ME.email) || "" } });
+      toast("Left workspace", "ok"); location.reload(); }
+    catch (err) { toast(err.message, "bad"); }
+  });
+  if ($("#acctEdit") && me) $("#acctEdit").addEventListener("click", () => memberEditForm(me.id, me));
 };
-function memberAddForm() {
-  openModal("Add member", `
-    <div class="w-field"><label class="w-label">Email</label><input type="email" id="mb_email"></div>
-    <div class="w-field"><label class="w-label">Display name <span class="w-faint">optional</span></label><input type="text" id="mb_name"></div>
-    <div class="w-field"><label class="w-label">Password</label><input type="password" id="mb_pass" autocomplete="new-password"><p class="w-hint">At least 10 characters.</p></div>
-    <div class="w-field"><label class="w-label">Confirm password</label><input type="password" id="mb_confirm" autocomplete="new-password"></div>
-    <div class="modal-actions"><button class="btn" id="mb_cancel">Cancel</button><button class="btn primary" id="mb_save">Add member</button></div>`);
-  $("#mb_cancel").addEventListener("click", closeModal);
-  $("#mb_save").addEventListener("click", async () => {
-    const email = $("#mb_email").value.trim(), password = $("#mb_pass").value;
+function workspaceAddForm() {
+  openModal("Add someone to your workspace", `
+    <p class="w-muted" style="margin:0 0 12px">They need an Outreach account already. Enter the email they signed up with — it’ll appear in their workspace switcher and they’ll share this workspace’s data.</p>
+    <div class="w-field"><label class="w-label">Their email</label><input type="email" id="ws_email" autocomplete="off"></div>
+    <div class="modal-actions"><button class="btn" id="ws_cancel">Cancel</button><button class="btn primary" id="ws_save">Add to workspace</button></div>`);
+  $("#ws_cancel").addEventListener("click", closeModal);
+  $("#ws_save").addEventListener("click", async () => {
+    const email = $("#ws_email").value.trim();
     if (!email) return toast("Enter an email", "bad");
-    if (password.length < 10) return toast("Password must be at least 10 characters", "bad");
-    if (password !== $("#mb_confirm").value) return toast("Passwords do not match", "bad");
-    try { await api("/api/members", { body: { email, password, display_name: $("#mb_name").value.trim() } });
-      closeModal(); toast("Member added", "ok"); navigate(); }
+    try { await api("/api/workspace/members", { body: { email } });
+      closeModal(); toast("Added to workspace", "ok"); navigate(); }
     catch (e) { toast(e.message, "bad"); }
   });
 }

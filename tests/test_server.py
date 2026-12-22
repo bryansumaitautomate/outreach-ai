@@ -781,39 +781,127 @@ class PreviewAndAttributionApiTest(ServerTestBase):
 
 
 class MembersApiTest(ServerTestBase):
-    """Member-management endpoints: list, add (no session switch), delete
-    with self/last-member guards, and the membership gate."""
+    """Per-account isolation: each signed-in account sees and acts on ONLY
+    itself. The roster never exposes other registrants, and another account's
+    id is not readable/editable/deletable. Plus self-delete and the gate."""
 
-    def test_list_add_delete_and_gate(self):
+    def test_isolation_and_gate(self):
         status, body, _, _ = self.get("/api/members")
         self.assertEqual(status, 200)
         self.assertEqual(len(body["members"]), 1)
         me = body["members"][0]
         self.assertEqual(me["email"], "member@example.com")
 
-        # Adding a member must NOT re-cookie the caller as the new user.
+        # A second account comes into existence (self-registration happens
+        # out-of-band in production; the add endpoint stands in here). It must
+        # NOT re-cookie the caller as the new user.
         status, _, headers, _ = self.post("/api/members", body={
             "email": "second@example.com", "password": "another-pass-123",
             "display_name": "Second"})
         self.assertEqual(status, 200)
         self.assertNotIn("Set-Cookie", headers)
-        status, body, _, _ = self.get("/api/members")
-        self.assertEqual(len(body["members"]), 2)
-        second = [m for m in body["members"] if m["email"] == "second@example.com"][0]
 
-        # Self-delete refused; deleting another member works.
-        status, _, _, _ = self.request("DELETE", f"/api/members/{me['id']}")
-        self.assertEqual(status, 400)
-        status, _, _, _ = self.request("DELETE", f"/api/members/{second['id']}")
-        self.assertEqual(status, 200)
+        # Isolation: the roster STILL shows only you — never the other account.
         status, body, _, _ = self.get("/api/members")
         self.assertEqual(len(body["members"]), 1)
+        self.assertEqual(body["members"][0]["email"], "member@example.com")
+
+        # The other account's id is opaque to you: read/edit/delete all 404.
+        from outreach import auth
+        conn = self.httpd.RequestHandlerClass.conn
+        second = [u for u in auth.list_users(conn)
+                  if u["email"] == "second@example.com"][0]
+        for method in ("GET", "PUT", "DELETE"):
+            status, _, _, _ = self.request(method, f"/api/members/{second['id']}")
+            self.assertEqual(status, 404, method)
+        # The second account still exists — you simply can't touch it.
+        self.assertTrue(any(u["email"] == "second@example.com"
+                            for u in auth.list_users(conn)))
+
+        # Self-delete is still refused (self / last-member guard → 400).
+        status, _, _, _ = self.request("DELETE", f"/api/members/{me['id']}")
+        self.assertEqual(status, 400)
 
         # Gate: without a session cookie the endpoint is 401.
         saved, self.cookie = self.cookie, None
         status, _, _, _ = self.get("/api/members")
         self.assertEqual(status, 401)
         self.cookie = saved
+
+
+class WorkspacesApiTest(ServerTestBase):
+    """Supabase-style workspaces: each user owns one; an owner adds others; an
+    added user switches into it and shares its data; non-members can't."""
+
+    def _register_second(self):
+        # Create a second account without disturbing the owner's session.
+        status, _, _, _ = self.post("/api/members", body={
+            "email": "second@example.com", "password": "another-pass-123",
+            "display_name": "Second"})
+        self.assertEqual(status, 200)
+
+    def test_add_switch_share_and_access_control(self):
+        owner_email = "member@example.com"
+        owner_cookie = self.cookie
+        self._register_second()
+
+        # Owner's own contact, created in the owner's workspace.
+        status, _, _, _ = self.post("/api/contacts", body={
+            "first_name": "Owned", "email": "owned@target.example"})
+        self.assertEqual(status, 200)
+
+        # Owner adds the second user to their workspace.
+        status, body, _, _ = self.post("/api/workspace/members",
+                                       body={"email": "second@example.com"})
+        self.assertEqual(status, 200, body)
+
+        # Owner still sees only their own workspace in the switcher.
+        status, body, _, _ = self.get("/api/workspaces")
+        self.assertEqual({w["owner"] for w in body["workspaces"]}, {owner_email})
+
+        # Sign in as the second user (separate cookie).
+        status, _, headers, _ = self.post("/api/auth/login", body={
+            "email": "second@example.com", "password": "another-pass-123"})
+        self.assertEqual(status, 200)
+        self.cookie = self._cookie_from(headers)
+
+        # They see TWO workspaces: their own + the one they were added to.
+        status, body, _, _ = self.get("/api/workspaces")
+        owners = {w["owner"] for w in body["workspaces"]}
+        self.assertEqual(owners, {"second@example.com", owner_email})
+        self.assertEqual(body["active"], "second@example.com")  # own by default
+
+        # Their own workspace does NOT contain the owner's contact.
+        status, body, _, _ = self.get("/api/contacts")
+        self.assertNotIn("owned@target.example", [c["email"] for c in body["contacts"]])
+
+        # Switch into the owner's workspace; now they share its data.
+        status, _, _, _ = self.post("/api/workspace/switch",
+                                    body={"workspace": owner_email})
+        self.assertEqual(status, 200)
+        status, body, _, _ = self.get("/api/contacts")
+        self.assertIn("owned@target.example", [c["email"] for c in body["contacts"]])
+
+        # A non-owner cannot add members to the active (owner's) workspace.
+        status, _, _, _ = self.post("/api/workspace/members",
+                                    body={"email": "x@y.co"})
+        self.assertEqual(status, 403)
+
+        # Cannot switch into a workspace they don't belong to.
+        status, _, _, _ = self.post("/api/workspace/switch",
+                                    body={"workspace": "stranger@nowhere.example"})
+        self.assertEqual(status, 400)
+
+        # Owner removes them; their next request falls back to their own data.
+        self.cookie = owner_cookie
+        status, _, _, _ = self.post("/api/workspace/members/remove",
+                                    body={"email": "second@example.com"})
+        self.assertEqual(status, 200)
+        status, _, headers, _ = self.post("/api/auth/login", body={
+            "email": "second@example.com", "password": "another-pass-123"})
+        self.cookie = self._cookie_from(headers)
+        status, body, _, _ = self.get("/api/contacts")
+        self.assertNotIn("owned@target.example", [c["email"] for c in body["contacts"]])
 
 
 class PublicModeTest(ServerTestBase):
