@@ -180,6 +180,7 @@ const CAMPAIGN_CHIP = {
 const views = {};
 const NAV_ALIAS = {company: "companies", contact: "contacts", campaign: "campaigns"};
 window.__navigate = navigate;
+let NAV_SEQ = 0;  // bumped on every navigate(); guards against stale async paints
 function navigate() {
   const storedMode = (window.OutreachUI && window.OutreachUI.mode)
     ? window.OutreachUI.mode() : "legacy";
@@ -220,10 +221,21 @@ function navigate() {
   closeModal();
   const activeName = NAV_ALIAS[name] || name;
   $$(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.view === activeName));
-  $("#main").innerHTML = '<div class="empty">Loading…</div>';
-  view($("#main"), arg).catch((e) => {
-    $("#main").innerHTML = `<div class="notice warn"><div><strong>Could not load view.</strong><br>${esc(e.message)}</div></div>`;
-  });
+  // Navigation token: each navigate() bumps it. A view renderer is async
+  // (it awaits the API), so if you click several sidebar items quickly, a
+  // slower earlier page can resolve AFTER a newer one and paint over it —
+  // leaving you on the wrong page. When a render finishes and its token is no
+  // longer the current one, we re-dispatch the route that is actually current
+  // instead of leaving the stale paint on screen.
+  const myNav = ++NAV_SEQ;
+  const main = $("#main");
+  main.innerHTML = '<div class="empty">Loading…</div>';
+  Promise.resolve(view(main, arg)).then(
+    () => { if (myNav !== NAV_SEQ) navigate(); },
+    (e) => {
+      if (myNav !== NAV_SEQ) { navigate(); return; }
+      main.innerHTML = `<div class="notice warn"><div><strong>Could not load view.</strong><br>${esc(e.message)}</div></div>`;
+    });
   if (window.innerWidth <= 760) {
     $("#sidenav").classList.remove("open");
     $("#navToggle").setAttribute("aria-expanded", "false");

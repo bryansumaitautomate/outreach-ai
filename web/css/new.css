@@ -106,9 +106,9 @@ body[data-ui="new"] .w-chip.on .w-chip-n { background: rgba(255,255,255,.25); co
 /* Contact folders — a big blue folder SHAPE per item (GNOME Files style), with
    the name beneath it. The tile is just a holder for the folder SVG. */
 body[data-ui="new"] .w-folder-defs { position: absolute; width: 0; height: 0; }
-body[data-ui="new"] .w-folders { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 16px; }
+body[data-ui="new"] .w-folders { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 20px; }
 body[data-ui="new"] .w-folder { display: inline-flex; flex-direction: column; align-items: center;
-  gap: 6px; width: 128px; padding: 14px 8px 11px; border: 0; border-radius: 14px;
+  gap: 8px; width: 134px; padding: 16px 10px 13px; border: 0; border-radius: 14px;
   background: transparent; color: var(--w-ink); text-decoration: none; cursor: pointer;
   font: inherit; transition: background .12s; }
 body[data-ui="new"] .w-folder:hover { background: var(--w-hover); }
@@ -189,6 +189,11 @@ body[data-ui="new"] .nav-count {
   padding: 1px 6px; border-radius: 99px;
 }
 body[data-ui="new"] .nav-item.active .nav-count { background: var(--w-accent); }
+body[data-ui="new"] .nav-beta {
+  margin-left: 6px; font-size: 9.5px; font-weight: 800; letter-spacing: .05em;
+  text-transform: uppercase; padding: 2px 6px; border-radius: 99px;
+  background: var(--w-warn-soft); color: var(--w-warn); vertical-align: middle;
+}
 
 body[data-ui="new"] .main { background: var(--w-bg); }
 
@@ -217,16 +222,16 @@ body[data-ui="new"] .w-panel {
 body[data-ui="new"] .w-panel + .w-panel { margin-top: 14px; }
 body[data-ui="new"] .w-panel-head {
   display: flex; align-items: center; gap: 12px;
-  padding: 13px 16px; border-bottom: 1px solid var(--w-line);
+  padding: 15px 20px; border-bottom: 1px solid var(--w-line);
 }
 body[data-ui="new"] .w-panel-head h2 { font-size: 15px; font-weight: 640; margin: 0; }
-body[data-ui="new"] .w-panel-body { padding: 16px; }
+body[data-ui="new"] .w-panel-body { padding: 20px; }
 body[data-ui="new"] .w-panel-body.flush { padding: 0; }
 
 body[data-ui="new"] .w-list { list-style: none; margin: 0; padding: 0; }
 body[data-ui="new"] .w-li {
   display: flex; align-items: center; gap: 12px;
-  padding: 12px 16px; border-bottom: 1px solid var(--w-line-2);
+  padding: 14px 20px; border-bottom: 1px solid var(--w-line-2);
   transition: background .1s ease;
 }
 body[data-ui="new"] .w-li:last-child { border-bottom: 0; }
@@ -238,10 +243,10 @@ body[data-ui="new"] .w-li .w-li-sub { color: var(--w-ink-2); font-size: 12.5px; 
 body[data-ui="new"] table.w-table { width: 100%; border-collapse: collapse; }
 body[data-ui="new"] .w-table th {
   text-align: left; font-size: 11.5px; letter-spacing: .04em; text-transform: uppercase;
-  color: var(--w-ink-3); font-weight: 700; padding: 10px 16px;
+  color: var(--w-ink-3); font-weight: 700; padding: 12px 20px;
   border-bottom: 1px solid var(--w-line); background: var(--w-th);
 }
-body[data-ui="new"] .w-table td { padding: 11px 16px; border-bottom: 1px solid var(--w-line-2); vertical-align: top; }
+body[data-ui="new"] .w-table td { padding: 14px 20px; border-bottom: 1px solid var(--w-line-2); vertical-align: top; }
 body[data-ui="new"] .w-table tr:last-child td { border-bottom: 0; }
 body[data-ui="new"] .w-table tbody tr { transition: background .1s ease; }
 body[data-ui="new"] .w-table tbody tr:hover { background: var(--w-subtle); }
@@ -344,7 +349,7 @@ body[data-ui="new"] .w-metrics {
 body[data-ui="new"] .w-metric {
   display: flex; flex-direction: column; gap: 2px;
   background: var(--w-panel); border: 1px solid var(--w-line); border-radius: var(--w-radius);
-  padding: 15px 16px; text-decoration: none; color: inherit;
+  padding: 17px 18px; text-decoration: none; color: inherit;
   transition: border-color .12s ease, transform .12s ease, box-shadow .12s ease;
 }
 body[data-ui="new"] .w-metric:hover {
@@ -378,7 +383,7 @@ body[data-ui="new"] .w-funnelstats strong { color: var(--w-ink); font-weight: 68
 /* Campaigns at a glance. */
 body[data-ui="new"] .w-camplist { display: flex; flex-direction: column; }
 body[data-ui="new"] .w-camprow {
-  display: flex; align-items: center; gap: 12px; padding: 13px 16px;
+  display: flex; align-items: center; gap: 12px; padding: 15px 20px;
   text-decoration: none; color: inherit; border-bottom: 1px solid var(--w-line-2);
 }
 body[data-ui="new"] .w-camprow:last-child { border-bottom: 0; }
@@ -580,7 +585,7 @@ body[data-ui="new"] .toast.warn { border-left-color: var(--w-warn); }
 body[data-ui="new"] .w-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 body[data-ui="new"] .w-tool {
   display: flex; align-items: center; gap: 13px;
-  padding: 14px 14px; border: 1px solid var(--w-line); border-radius: var(--w-radius);
+  padding: 16px 16px; border: 1px solid var(--w-line); border-radius: var(--w-radius);
   background: var(--w-panel); text-decoration: none; color: var(--w-ink);
   cursor: pointer; transition: border-color .12s ease, box-shadow .12s ease, transform .12s ease, background .12s ease;
 }
@@ -612,3 +617,47 @@ body[data-ui="new"] .w-back-ic { width: 16px; height: 16px; }
 /* Sequence editor steps */
 body[data-ui="new"] .w-seqstep { padding: 14px 0; border-top: 1px solid var(--w-line); }
 body[data-ui="new"] .w-seqstep:first-child { padding-top: 2px; border-top: 0; }
+
+/* =====================================================================
+   Phone layout — keep everything inside the viewport (no horizontal
+   page scroll), let wide tables scroll on their own, stack hero/metrics,
+   and let action rows wrap instead of overflowing.
+   ===================================================================== */
+@media (max-width: 640px) {
+  body[data-ui="new"] .w-wrap { padding: 16px 13px 56px; }
+  body[data-ui="new"] .w-head h1 { font-size: 19px; }
+  body[data-ui="new"] .w-head { margin-bottom: 16px; }
+
+  /* Action/header rows: wrap buttons under the title instead of overflowing. */
+  body[data-ui="new"] .w-row { flex-wrap: wrap; }
+  body[data-ui="new"] .w-row > .btn { flex: 1 1 auto; }
+
+  /* Wide tables scroll horizontally within their panel rather than squishing
+     or pushing the page sideways. */
+  body[data-ui="new"] .w-panel-body.flush { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  body[data-ui="new"] .w-table { min-width: 540px; }
+  body[data-ui="new"] .w-table th,
+  body[data-ui="new"] .w-table td { padding: 12px 14px; }
+
+  /* Home. */
+  body[data-ui="new"] .w-hero { flex-direction: column; align-items: flex-start; gap: 14px; padding: 18px; }
+  body[data-ui="new"] .w-hero-cta { width: 100%; }
+  body[data-ui="new"] .w-hero-cta .btn { width: 100%; }
+  body[data-ui="new"] .w-metrics { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  body[data-ui="new"] .w-metric { padding: 14px 15px; }
+  body[data-ui="new"] .w-metric-n { font-size: 21px; }
+
+  /* Folders: smaller tiles so a few fit per row and still tap cleanly. */
+  body[data-ui="new"] .w-folders { gap: 6px; }
+  body[data-ui="new"] .w-folder { width: 104px; padding: 12px 6px 9px; }
+  body[data-ui="new"] .w-folder-tile { width: 82px; height: 68px; }
+
+  /* Stat strip + tool tiles stack. */
+  body[data-ui="new"] .w-stats { flex-wrap: wrap; }
+  body[data-ui="new"] .w-stat { flex: 1 0 50%; border-right: 0; border-bottom: 1px solid var(--w-line-2); }
+  body[data-ui="new"] .w-tools { grid-template-columns: 1fr; }
+
+  /* Modal footers: stack the buttons full width so they're easy to hit. */
+  body[data-ui="new"] .modal-actions { flex-wrap: wrap; }
+  body[data-ui="new"] .modal-actions .btn { flex: 1 1 auto; }
+}
