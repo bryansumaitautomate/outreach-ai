@@ -146,6 +146,7 @@ const WICN = {
   back: '<path d="M15 6l-6 6 6 6"/>',
   folder: '<path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>',
   grip: '<circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
 };
 function wic(name, cls = "ic") {
   return `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${WICN[name] || ""}</svg>`;
@@ -153,17 +154,61 @@ function wic(name, cls = "ic") {
 
 function wrap(html) { return `<div class="w-wrap">${html}</div>`; }
 
-// A big blue folder glyph (GNOME Files / Adwaita style): a back panel with a
-// tab plus a lighter front flap with a top highlight. One shared gradient def
-// (FOLDER_DEFS) is emitted once; muted=true renders the grey "new list" folder.
+// Client-side pagination. Keeps every <tr> in the DOM (so per-row handlers set
+// elsewhere stay bound) and just shows one page at a time, driven by a pager
+// bar. Pass the <tbody>, the per-page size, and the pager container element.
+function pageTableRows(tbody, per, pager) {
+  if (!tbody || !pager) return;
+  const rows = Array.prototype.slice.call(tbody.querySelectorAll("tr")).filter((r) => !r.dataset.noPage);
+  const n = rows.length;
+  if (n <= per) { pager.hidden = true; return; }
+  pager.hidden = false;
+  const pages = Math.ceil(n / per);
+  let page = 0;
+  const draw = () => {
+    page = Math.max(0, Math.min(page, pages - 1));
+    const a = page * per, b = a + per;
+    rows.forEach((r, i) => { r.style.display = (i >= a && i < b) ? "" : "none"; });
+    pager.innerHTML = `<span class="w-faint">${a + 1}–${Math.min(b, n)} of ${n}</span>
+      <span class="w-grow"></span>
+      <button class="btn sm" data-pg="prev" ${page === 0 ? "disabled" : ""}>← Prev</button>
+      <button class="btn sm" data-pg="next" ${page >= pages - 1 ? "disabled" : ""}>Next →</button>`;
+    const prev = pager.querySelector('[data-pg="prev"]'); if (prev) prev.onclick = () => { page--; draw(); };
+    const next = pager.querySelector('[data-pg="next"]'); if (next) next.onclick = () => { page++; draw(); };
+  };
+  draw();
+}
+
+// Make whole table rows clickable. Each <tr data-href="..."> navigates on
+// click, EXCEPT when the click lands on an interactive child (a link, button,
+// input, or the drag grip) so checkboxes / buttons still work on their own.
+function wireRowLinks(container) {
+  if (!container) return;
+  container.querySelectorAll("tr[data-href]").forEach((tr) => {
+    tr.classList.add("w-rowlink");
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest("a, button, input, label, .w-grip")) return;
+      location.hash = tr.dataset.href;
+    });
+  });
+}
+
+// A big folder glyph (GNOME Files / Adwaita style): a back panel with a tab
+// plus a lighter front flap with a top highlight. One shared gradient def
+// (FOLDER_DEFS) is emitted once. variant: "blue" (lists, default), "yellow"
+// (the fixed All-contacts folder), or "muted" (grey).
 const FOLDER_DEFS = `<svg width="0" height="0" class="w-folder-defs" aria-hidden="true"><defs>
   <linearGradient id="wFolderGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#63a0f1"/><stop offset="1" stop-color="#3877cf"/></linearGradient>
+  <linearGradient id="wFolderGradYel" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6c653"/><stop offset="1" stop-color="#e0a93a"/></linearGradient>
   <linearGradient id="wFolderGradMut" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#cbd3df"/><stop offset="1" stop-color="#aeb8c7"/></linearGradient>
 </defs></svg>`;
-function folderSvg(muted) {
-  const front = muted ? "url(#wFolderGradMut)" : "url(#wFolderGrad)";
-  const back = muted ? "#9aa5b6" : "#3569bd";
-  const top = muted ? "#e2e7ef" : "#8fbaf8";
+function folderSvg(variant) {
+  const V = {
+    blue: ["url(#wFolderGrad)", "#3569bd", "#8fbaf8"],
+    yellow: ["url(#wFolderGradYel)", "#bf8a1c", "#fbe3a0"],
+    muted: ["url(#wFolderGradMut)", "#9aa5b6", "#e2e7ef"],
+  };
+  const [front, back, top] = V[variant] || V.blue;
   return `<svg class="w-foldericon" viewBox="0 0 64 54" aria-hidden="true">
     <path d="M6 9a4 4 0 014-4h13.4a4 4 0 012.8 1.2L31 10h23a4 4 0 014 4v30a4 4 0 01-4 4H10a4 4 0 01-4-4z" fill="${back}"/>
     <path d="M3 19a4 4 0 014-4h50a4 4 0 014 4v25a4 4 0 01-4 4H7a4 4 0 01-4-4z" fill="${front}"/>
@@ -886,19 +931,22 @@ NV.campaigns = async (el) => {
       '<button class="btn primary" id="cNew2">Create your first campaign</button>')}</div>`;
   } else {
     const rows = camps.map((c) => `
-      <tr>
-        <td><a class="w-link" href="#/campaign/${c.id}">${esc(c.name)}</a>
+      <tr data-href="#/campaign/${c.id}">
+        <td><span class="w-li-main">${esc(c.name)}</span>
           <div class="w-li-sub">${esc(c.from_email || "no sender set")}</div></td>
         <td>${campaignStatusPill(c.status)}</td>
         <td>${c.message_count || 0}</td>
-        <td><a class="w-link" href="#/campaign/${c.id}">${(c.message_count || 0) === 0 ? "Create drafts →" : "Open →"}</a></td>
+        <td style="text-align:right;color:var(--w-accent)">${(c.message_count || 0) === 0 ? "Create drafts →" : "Open →"}</td>
       </tr>`).join("");
     body = `<div class="w-panel w-panel-body flush"><table class="w-table">
       <thead><tr><th>Campaign</th><th>Status</th><th>Drafts</th><th></th></tr></thead>
-      <tbody>${rows}</tbody></table></div>`;
+      <tbody>${rows}</tbody></table></div>
+      <div class="w-pager" id="campPager" hidden></div>`;
   }
 
   el.innerHTML = wrap(head + body);
+  wireRowLinks(el);
+  pageTableRows(el.querySelector("tbody"), 25, $("#campPager"));
   const open = () => openNewCampaign(mbx);
   if ($("#cNew")) $("#cNew").addEventListener("click", open);
   if ($("#cNew2")) $("#cNew2").addEventListener("click", open);
@@ -999,9 +1047,10 @@ NV.campaign = async (el, id) => {
         <td>${msgChip(best.status)}</td></tr>`;
     }).join("");
     return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
-      <div class="w-panel w-panel-body flush"><table class="w-table">
+      <div class="w-panel w-panel-body flush"><table class="w-table" id="cgPeople">
         <thead><tr><th>Contact</th><th>Company</th><th>Email</th><th>Status</th></tr></thead>
-        <tbody>${rows}</tbody></table></div></div>`;
+        <tbody>${rows}</tbody></table></div>
+      <div class="w-pager" id="cgPeoplePager" hidden></div></div>`;
   })();
 
   const results = total === 0 ? "" : `
@@ -1120,6 +1169,10 @@ NV.campaign = async (el, id) => {
     });
   };
   renderSeq();
+
+  // Paginate the "People in this campaign" table.
+  const peopleTable = $("#cgPeople");
+  if (peopleTable) pageTableRows(peopleTable.querySelector("tbody"), 25, $("#cgPeoplePager"));
 
   // Activate / pause the campaign. Active campaigns are the only ones the
   // sending worker will send approved emails for.
@@ -1328,60 +1381,51 @@ NV.contacts = async (el) => {
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const q = params.get("q") || "";
   const listId = params.get("list_id") || "";
-  const showAll = params.get("all") === "1";
-  // A folder is "open" when we're inside All contacts, inside a list, or
-  // searching. Otherwise the page shows ONLY the folders (contacts live inside).
-  const inside = showAll || !!listId || !!q;
-
-  // Lists always; contacts only when a folder is open (+ a count for the All
-  // tile). The All-tile count comes from a lightweight unfiltered fetch.
+  // Everyone shows by default. A list_id (or a search) filters the table; the
+  // folders stay visible as filters you can also drag people into.
   const qs = [];
   if (q) qs.push("q=" + encodeURIComponent(q));
   if (listId) qs.push("list_id=" + encodeURIComponent(listId));
-  const [listData, countData, data] = await Promise.all([
+  const filtered = qs.length > 0;
+  const [listData, countData, filtData] = await Promise.all([
     api("/api/lists").catch(() => ({ lists: [] })),
-    api("/api/contacts").catch(() => ({ contacts: [] })),               // total → All badge
-    inside ? api("/api/contacts" + (qs.length ? "?" + qs.join("&") : "")).catch(() => ({ contacts: [] }))
-           : Promise.resolve({ contacts: [] }),
+    api("/api/contacts").catch(() => ({ contacts: [] })),            // everyone (+ All badge)
+    filtered ? api("/api/contacts?" + qs.join("&")).catch(() => ({ contacts: [] }))
+             : Promise.resolve(null),
   ]);
-  const rows = data.contacts || [];
   const lists = listData.lists || [];
-  const allCount = (countData.contacts || []).length;
+  const allContacts = countData.contacts || [];
+  const allCount = allContacts.length;
+  const rows = filtered ? (filtData.contacts || []) : allContacts;
   const activeList = lists.find((l) => String(l.id) === String(listId));
 
-  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "The people you’ll reach, in folders. Open a folder to see who’s inside; target a campaign at a list.")}</div>
+  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "Everyone you’ll reach. Click a folder to filter, or drag people into one. Target a campaign at a list.")}</div>
     <button class="btn" id="ctListNew">New list</button>
     <button class="btn" data-legacy="#/data">Import CSV</button>
     <button class="btn primary" id="ctNew">Add contact</button></div>`;
 
-  // Folder tiles (All + each list) — each is a big blue folder shape (GNOME
-  // Files style). Clicking opens it; a list folder is also a drop target.
-  const folder = (href, label, count, on, drop, add) =>
-    `<a class="w-folder${on ? " on" : ""}" href="${href}"${drop ? ` data-drop="${drop}"` : ""} title="${esc(label)}">
-      <span class="w-folder-tile">${folderSvg(add)}${add ? '<span class="w-folder-plus">+</span>' : ""}${count != null ? `<span class="w-folder-badge">${count}</span>` : ""}</span>
+  // Folder tiles stay visible as filters. All contacts is the fixed, yellow
+  // folder (locked — can't be deleted); user lists are blue drop targets.
+  const folder = (href, label, count, on, drop, variant, fixed) =>
+    `<a class="w-folder${on ? " on" : ""}" href="${href}"${drop ? ` data-drop="${drop}"` : ""} title="${esc(label)}${fixed ? " (fixed)" : ""}">
+      <span class="w-folder-tile">${folderSvg(variant)}${fixed ? `<span class="w-folder-lock" title="Fixed — can’t be deleted">${wic("lock")}</span>` : ""}${count != null ? `<span class="w-folder-badge">${count}</span>` : ""}</span>
       <span class="w-folder-name">${esc(label)}</span></a>`;
   const foldersBar = `${FOLDER_DEFS}<div class="w-folders">
-      ${folder("#/contacts?all=1", "All contacts", allCount, showAll, "", false)}
-      ${lists.map((l) => folder("#/contacts?list_id=" + l.id, l.name, l.member_count, String(l.id) === String(listId), String(l.id), false)).join("")}
+      ${folder("#/contacts", "All contacts", allCount, !listId, "", "yellow", true)}
+      ${lists.map((l) => folder("#/contacts?list_id=" + l.id, l.name, l.member_count, String(l.id) === String(listId), String(l.id), "blue", false)).join("")}
     </div>`;
 
-  let body = "";
-  if (!inside) {
-    // Folder home — no contacts shown here.
-    body = lists.length
-      ? `<p class="w-hint" style="margin:-2px 0 0">Open a folder to see its contacts. Inside <strong>All contacts</strong>, select people and “Add to list” to sort them.</p>`
-      : (allCount === 0
-          ? `<div class="w-panel" style="margin-top:4px">${emptyState("users", "No contacts yet",
-              "Add the people you want to email — one at a time, by importing a spreadsheet, or by finding companies.",
-              '<button class="btn primary" id="ctNew2">Add your first contact</button> <a class="btn" href="#/prospect">Find prospects</a>')}</div>`
-          : `<p class="w-hint" style="margin:-2px 0 0">Open <strong>All contacts</strong> to see everyone, or make a list to group people.</p>`);
+  let body;
+  if (!filtered && allCount === 0) {
+    body = `<div class="w-panel">${emptyState("users", "No contacts yet",
+      "Add the people you want to email — one at a time, by importing a spreadsheet, or by finding companies.",
+      '<button class="btn primary" id="ctNew2">Add your first contact</button> <a class="btn" href="#/prospect">Find prospects</a>')}</div>`;
   } else {
-    const title = showAll ? "All contacts" : (activeList ? activeList.name : (q ? `Search: “${esc(q)}”` : "Contacts"));
-    const sub = showAll ? `${allCount}` : (activeList ? `${activeList.member_count}` : `${rows.length}`);
-    const openHead = `<div class="w-row" style="align-items:center;margin:2px 0 14px;gap:14px">
-        <a class="w-backbtn" href="#/contacts">${wic("back")}<span>All folders</span></a>
-        <span class="w-grow" style="font-weight:700;font-size:16px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
-        ${activeList ? `<button class="btn sm ghost" id="ctListDel">Delete list</button>` : ""}
+    const title = activeList ? activeList.name : (q ? `Search: “${esc(q)}”` : "All contacts");
+    const sub = activeList ? activeList.member_count : rows.length;
+    const subHead = `<div class="w-row" style="align-items:center;margin:2px 0 12px;gap:12px">
+        <span class="w-grow" style="font-weight:700;font-size:15px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
+        ${activeList ? `<button class="btn sm ghost danger" id="ctListDel">Delete list</button>` : ""}
       </div>`;
     const trs = rows.map((c) => `
       <tr class="ct-row" draggable="true" data-i="${c.id}" data-name="${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}">
@@ -1390,21 +1434,19 @@ NV.contacts = async (el) => {
         <td>${esc(c.email || "—")} ${c.email ? emailChip(c.email_status) : ""}</td>
         <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td>
         <td style="text-align:right;white-space:nowrap"><button class="btn sm ghost ct-edit" data-i="${c.id}">Edit</button>${activeList ? ` <button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button>` : ""}</td></tr>`).join("");
-    const emptyMsg = activeList ? "This list has no contacts yet. Open “All contacts” and drag people here (or use Add to list)."
+    const emptyMsg = activeList ? "This list has no contacts yet. Drag people from All contacts, or select some and “Add to list”."
       : (q ? `No contacts match “${esc(q)}”.` : "No contacts yet.");
-    const cols = 6;
-    body = openHead + `<div class="w-panel"><div class="w-panel-body" style="padding-bottom:0">
+    body = subHead + `<div class="w-panel"><div class="w-panel-body" style="padding-bottom:0">
         <div class="w-row wrap" id="ctBulk" hidden>
           <span class="w-grow"><strong id="ctSelN">0</strong> selected</span>
           <button class="btn sm" id="ctAddToList">Add to list…</button></div>
       </div>
       <div class="w-panel-body flush"><table class="w-table">
       <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th><th></th></tr></thead>
-      <tbody>${trs || `<tr><td colspan="${cols}" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div></div>`;
+      <tbody>${trs || `<tr data-no-page><td colspan="6" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div>
+      <div class="w-pager" id="ctPager" hidden></div></div>`;
   }
-  // Folders show only at the folder home — inside a folder you see just its
-  // contents, not the other folders.
-  el.innerHTML = wrap(head + (inside ? "" : foldersBar) + body);
+  el.innerHTML = wrap(head + foldersBar + body);
   const open = () => openAddContact();
   if ($("#ctNew")) $("#ctNew").addEventListener("click", open);
   if ($("#ctNew2")) $("#ctNew2").addEventListener("click", open);
@@ -1427,6 +1469,12 @@ NV.contacts = async (el) => {
       } catch (_) { /* older browsers */ }
     });
     tr.addEventListener("dragend", () => { tr.classList.remove("dragging"); });
+    // Click anywhere on the row (not a control) to edit the contact.
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest("input, button, a, label, .w-grip")) return;
+      const c = byId[tr.dataset.i];
+      if (c) openContactForm(c);
+    });
   });
   $$('[data-drop]', el).forEach((f) => {
     f.addEventListener("dragover", (e) => { e.preventDefault(); f.classList.add("drag-over");
@@ -1442,7 +1490,8 @@ NV.contacts = async (el) => {
       if (!ids.length) return;
       try {
         const r = await api(`/api/lists/${f.dataset.drop}/contacts`, { body: { contact_ids: ids } });
-        toast(`Added ${r.added} to the list`, r.added ? "ok" : "");
+        const skip = ids.length - (r.added || 0);
+        toast(`Added ${r.added || 0}${skip > 0 ? `, ${skip} already in the list` : ""}`, r.added ? "ok" : "");
         navigate();
       } catch (err) { toast(err.message, "bad"); }
     });
@@ -1481,6 +1530,9 @@ NV.contacts = async (el) => {
       toast("List deleted", "ok"); location.hash = "#/contacts";
     } catch (e) { toast(e.message, "bad"); }
   });
+
+  // Paginate the (possibly long) contact table.
+  pageTableRows(el.querySelector("tbody"), 50, $("#ctPager"));
 };
 
 function openNewList(existing) {
@@ -1525,7 +1577,8 @@ function openAddToList(ids, lists) {
       lid = $("#al_list").value;
       if (!lid) return toast("Pick a list or name a new one", "bad");
       const r = await api(`/api/lists/${lid}/contacts`, { body: { contact_ids: ids } });
-      closeModal(); toast(`Added ${r.added} to the list`, "ok"); navigate();
+      const skip = ids.length - (r.added || 0);
+      closeModal(); toast(`Added ${r.added || 0}${skip > 0 ? `, ${skip} already in the list` : ""}`, "ok"); navigate();
     } catch (e) { toast(e.message, "bad"); }
   });
 }
@@ -1573,9 +1626,9 @@ function openContactForm(contact) {
       } else {
         await api("/api/contacts", { body });
         closeModal(); toast("Contact added", "ok");
-        // Land on the All contacts folder so the new person is visible.
-        if (location.hash === "#/contacts?all=1") navigate();
-        else location.hash = "#/contacts?all=1";
+        // Land on All contacts (the default Contacts view) so it's visible.
+        if (location.hash === "#/contacts" || location.hash === "#/contact") navigate();
+        else location.hash = "#/contacts";
       }
     } catch (e) { toast(e.message, "bad"); }
   });
@@ -1602,10 +1655,12 @@ NV.companies = async (el) => {
         <td><button class="btn sm" data-enrich="${c.id}" data-name="${esc(c.name)}" ${c.domain || c.website ? "" : "disabled title='Add a website/domain to enrich'"}>Find contacts</button></td></tr>`).join("");
     body = `<div class="w-panel w-panel-body flush"><table class="w-table">
       <thead><tr><th>Company</th><th>Industry</th><th>Location</th><th></th></tr></thead>
-      <tbody>${trs}</tbody></table></div>`;
+      <tbody>${trs}</tbody></table></div>
+      <div class="w-pager" id="coPager" hidden></div>`;
   }
   el.innerHTML = wrap(head + body);
   $$("[data-enrich]", el).forEach((b) => b.addEventListener("click", () => enrichCompany(parseInt(b.dataset.enrich, 10), b.dataset.name)));
+  pageTableRows(el.querySelector("tbody"), 50, $("#coPager"));
 };
 
 async function enrichCompany(id, name) {

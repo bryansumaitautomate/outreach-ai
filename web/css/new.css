@@ -411,6 +411,21 @@ body[data-ui="new"] .w-avatar {
   font-size: 12px; font-weight: 650; letter-spacing: .02em;
 }
 body[data-ui="new"] .ct-name { display: flex; align-items: center; gap: 9px; }
+body[data-ui="new"] tr.ct-row { cursor: pointer; }
+
+/* ---- table pagination bar ---- */
+body[data-ui="new"] .w-pager { display: flex; align-items: center; gap: 10px;
+  padding: 12px 4px 2px; font-size: 13px; }
+
+/* ---- whole-row link (click anywhere on the row) ---- */
+body[data-ui="new"] tr.w-rowlink { cursor: pointer; }
+
+/* ---- fixed-folder lock badge (All contacts) ---- */
+body[data-ui="new"] .w-folder-lock { position: absolute; top: 2px; left: 10px;
+  width: 18px; height: 18px; border-radius: 99px; background: rgba(255,255,255,.92);
+  color: var(--w-ink-2); display: grid; place-items: center;
+  box-shadow: 0 1px 2px rgba(0,0,0,.22); }
+body[data-ui="new"] .w-folder-lock .ic { width: 11px; height: 11px; stroke-width: 2.4; }
 /* red-text ghost (e.g. Delete in a modal footer) */
 body[data-ui="new"] .btn.ghost.danger { background: transparent; border-color: transparent; color: var(--w-bad); }
 body[data-ui="new"] .btn.ghost.danger:hover { background: var(--w-bad-soft); }
