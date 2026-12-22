@@ -50,12 +50,14 @@ NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 # we fall back to it. Open, no API key.
 PHOTON_URL = "https://photon.komoot.io/api/"
 # Several Overpass mirrors: the main instance is often at capacity (502/429) or
-# blocks cloud IPs, so we try them in order and fall back to the next.
+# blocks cloud IPs, so we try them in order and fall back to the next. Order is
+# by observed reliability from the hosted (Vercel) region — kumi.systems and
+# private.coffee return non-JSON error pages to datacenter IPs, so they go last.
 OVERPASS_ENDPOINTS = (
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
     "https://overpass.osm.ch/api/interpreter",
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
 )
 OVERPASS_URL = OVERPASS_ENDPOINTS[0]  # kept for reference/back-compat
 # Generic UA (required by Nominatim/Overpass policy); no personal/account info.
