@@ -2107,7 +2107,9 @@ NV.domain = async (el) => {
           <option value="microsoft_365">Microsoft 365</option><option value="sendgrid">SendGrid</option>
           <option value="mailgun">Mailgun</option><option value="zoho">Zoho</option></select>
         <button class="btn primary sm" id="dr_go">Generate records</button></div>
+      ${dnsHostGuideHtml("dr", "")}
       <div id="dr_out"></div></div></div>`);
+  wireDnsHostGuide("dr", "");
   $("#dm_add").addEventListener("click", async () => {
     try { await api("/api/domains", { body: { domain: $("#dm_domain").value.trim(), role: $("#dm_role").value,
         dkim_selector: $("#dm_selector").value.trim() || undefined } });
@@ -2212,17 +2214,15 @@ function domainProviderModal(dom, catalog, secretsOk) {
       <label class="w-label">DNS records to publish${cur.return_path_domain ? ` (Return-Path: ${esc(cur.return_path_domain)})` : ""}</label>
       ${recRows(cur.provider_records)}
       ${(!verified && cur.provider_records && cur.provider_records.length) ? `
-        <div class="w-note" style="margin-top:12px"><div>
-          <strong>Adding these at GoDaddy (or most DNS hosts):</strong> enter only the <em>host</em> part of each Name
-          (e.g. <code>resend._domainkey</code>, <code>send</code>) — the host automatically appends your domain, so don’t type the full <code>…${esc(dom.domain)}</code>.
-          DNS changes take a few minutes to a couple of hours; click Re-check until it verifies.
-          ${p.verify_note ? `<br><span class="w-muted">${esc(p.verify_note)}</span>` : ""}
-        </div></div>` : ""}
+        <label class="w-label" style="margin-top:14px">Where to add these</label>
+        ${dnsHostGuideHtml("prov", dom.domain)}
+        <p class="w-hint">DNS changes take a few minutes to a couple of hours; click Re-check until it verifies.${p.verify_note ? " " + esc(p.verify_note) : ""}</p>` : ""}
       <p class="w-hint" style="margin-top:12px">From address for this domain: <code>${esc(cur.from_email || "—")}</code>${cur.from_name ? ` (${esc(cur.from_name)})` : ""}</p>
       <div class="modal-actions">
         <button class="btn" id="prov_disc">Disconnect</button>
         <button class="btn primary" id="prov_recheck">Re-check verification</button>
       </div>`;
+    wireDnsHostGuide("prov", dom.domain);
     $("#prov_recheck").addEventListener("click", async (e) => {
       const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Checking…";
       try {
@@ -2343,4 +2343,84 @@ function domainProviderModal(dom, catalog, secretsOk) {
 function provLabelOf(catalog, id) {
   const p = (catalog || []).find((c) => c.id === id);
   return p ? p.label : id;
+}
+
+/* Per-registrar DNS guidance. The record VALUES come from the provider / the
+   generator; this just tells you how THIS host wants the Name/host entered,
+   where the record editor lives, and its gotchas. `tips` are static authored
+   HTML; only {d} (the domain) is interpolated and escaped. */
+const DNS_HOSTS = [
+  { id: "godaddy", label: "GoDaddy",
+    where: "Domain Portfolio → your domain → DNS → Manage DNS (Add New Record).",
+    tips: [
+      "In <b>Name</b>, enter only the host part (e.g. <code>resend._domainkey</code>, <code>send</code>) — GoDaddy appends your domain. Use <code>@</code> for the root.",
+      "Paste TXT values as-is, no surrounding quotes. TTL: 1 hour / default is fine."] },
+  { id: "cloudflare", label: "Cloudflare",
+    where: "Pick your domain → DNS → Records → Add record.",
+    tips: [
+      "In <b>Name</b>, enter the host (or <code>@</code> for the root); Cloudflare shows the full name but stores just the host.",
+      "For any CNAME/MX used for email auth, set <b>Proxy status to “DNS only” (grey cloud)</b> — an orange cloud breaks verification.",
+      "Paste the value exactly; TTL Auto is fine."] },
+  { id: "namecheap", label: "Namecheap",
+    where: "Domain List → Manage → Advanced DNS → Add New Record.",
+    tips: [
+      "In <b>Host</b>, enter the subdomain (e.g. <code>resend._domainkey</code>) or <code>@</code> for the root — don’t include your domain.",
+      "Put the record value in <b>Value</b>; TTL Automatic."] },
+  { id: "porkbun", label: "Porkbun",
+    where: "Domain → Details → DNS Records.",
+    tips: [
+      "In <b>Host</b>, enter the subdomain, or leave it blank for the root.",
+      "Set Type, then paste the value in <b>Answer/Value</b>; default TTL."] },
+  { id: "hostinger", label: "Hostinger",
+    where: "hPanel → Domains → DNS / Nameservers → Manage DNS records.",
+    tips: [
+      "In <b>Name</b>, enter the host, or <code>@</code> for the root.",
+      "Paste the value in <b>Points to / Content</b>; leave TTL default."] },
+  { id: "squarespace", label: "Google Domains / Squarespace",
+    where: "Domains → your domain → DNS → Custom records.",
+    tips: [
+      "Enter the host in <b>Host</b> (or <code>@</code> for the root) and the value under <b>Data</b>.",
+      "Google Domains moved to Squarespace — the fields are the same."] },
+  { id: "route53", label: "AWS Route 53",
+    where: "Hosted zones → your zone → Create record.",
+    tips: [
+      "Record name takes the <b>full</b> name (e.g. <code>resend._domainkey.{d}</code>) — Route 53 does <b>not</b> auto-append your domain.",
+      "For TXT, wrap the value in quotes exactly as the console shows."] },
+  { id: "other", label: "Other / generic",
+    where: "Open your DNS host’s record editor and add each record by type.",
+    tips: [
+      "Most hosts want only the host/subdomain in the Name field and append your domain automatically; use <code>@</code> for the root.",
+      "If a record won’t verify, try the fully-qualified name (<code>…{d}</code>) instead, and paste TXT values exactly."] },
+];
+
+function dnsHostGuideHtml(prefix, domain) {
+  let saved = "godaddy";
+  try { saved = localStorage.getItem("dns_host") || "godaddy"; } catch (e) { /* ignore */ }
+  const opts = DNS_HOSTS.map((h) =>
+    `<option value="${h.id}"${h.id === saved ? " selected" : ""}>${esc(h.label)}</option>`).join("");
+  return `<div class="w-dnsguide">
+    <div class="w-row" style="align-items:center;gap:8px;margin-bottom:6px">
+      <span class="w-label" style="margin:0">Your DNS host</span>
+      <select id="${prefix}_dnshost" style="width:auto">${opts}</select>
+    </div>
+    <div id="${prefix}_dnstip"></div></div>`;
+}
+
+function dnsHostTipHtml(hostId, domain) {
+  const h = DNS_HOSTS.find((x) => x.id === hostId) || DNS_HOSTS[0];
+  const d = esc(domain || "yourdomain.com");
+  const tips = h.tips.map((t) => `<li>${t.replace(/\{d\}/g, d)}</li>`).join("");
+  return `<div class="w-note"><div><strong>${esc(h.label)}:</strong> ${esc(h.where)}
+    <ul class="w-steps" style="margin:6px 0 0">${tips}</ul></div></div>`;
+}
+
+function wireDnsHostGuide(prefix, domain) {
+  const sel = $(`#${prefix}_dnshost`), tip = $(`#${prefix}_dnstip`);
+  if (!sel || !tip) return;
+  const paint = () => { tip.innerHTML = dnsHostTipHtml(sel.value, domain); };
+  sel.addEventListener("change", () => {
+    try { localStorage.setItem("dns_host", sel.value); } catch (e) { /* ignore */ }
+    paint();
+  });
+  paint();
 }
