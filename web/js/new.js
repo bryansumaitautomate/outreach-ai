@@ -169,6 +169,10 @@ const WICN = {
   building: '<path d="M4 21V5a2 2 0 012-2h8a2 2 0 012 2v16M4 21h16M16 9h4v12M8 7h2m-2 4h2m-2 4h2"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
   chart: '<path d="M4 6h16M4 6v12h5l3-3v3h8V6"/>',
+  shield: '<path d="M12 3l8 3v5c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/>',
+  download: '<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/>',
+  block: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
+  chevron: '<path d="M9 6l6 6-6 6"/>',
 };
 function wic(name, cls = "ic") {
   return `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${WICN[name] || ""}</svg>`;
@@ -375,19 +379,32 @@ NV.settings = async (el) => {
     </div>
 
     <div class="w-panel">
-      <div class="w-panel-head"><h2>More tools</h2></div>
-      <ul class="w-list">
-        <li class="w-li"><span class="w-grow"><a class="w-link" href="#/guide">Guide</a>
-          <div class="w-li-sub">How the workspace works, start to finish</div></span></li>
-        <li class="w-li"><span class="w-grow"><a class="w-link" href="#/domain">Sending domain</a>
-          <div class="w-li-sub">SPF, DKIM and DMARC for better deliverability</div></span></li>
-        <li class="w-li"><span class="w-grow"><a class="w-link" href="#/suppressions">Suppression list</a>
-          <div class="w-li-sub">Addresses and domains that will never be emailed</div></span></li>
-        <li class="w-li"><span class="w-grow"><a class="w-link" href="#/data">Import / Export</a>
-          <div class="w-li-sub">Bulk-load or export contacts and companies by CSV</div></span></li>
-        <li class="w-li"><span class="w-grow"><a class="w-link" href="#/members">Members</a>
-          <div class="w-li-sub">People with access to this workspace</div></span></li>
-      </ul>
+      <div class="w-panel-head"><h2>More tools</h2>
+        <span class="w-faint">Deliverability, safety and your team — worth setting up</span></div>
+      <div class="w-panel-body">
+        <div class="w-tools">
+          <a class="w-tool" href="#/domain">${wic("shield", "w-tool-ic")}
+            <span class="w-tool-txt"><span class="w-tool-t">Sending domain</span>
+              <span class="w-tool-s">SPF, DKIM &amp; DMARC — land in the inbox, not spam</span></span>
+            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
+          <a class="w-tool" href="#/suppressions">${wic("block", "w-tool-ic")}
+            <span class="w-tool-txt"><span class="w-tool-t">Suppression list</span>
+              <span class="w-tool-s">Addresses &amp; domains that are never emailed</span></span>
+            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
+          <a class="w-tool" href="#/data">${wic("download", "w-tool-ic")}
+            <span class="w-tool-txt"><span class="w-tool-t">Import / Export</span>
+              <span class="w-tool-s">Bulk-load or export contacts &amp; companies by CSV</span></span>
+            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
+          <a class="w-tool" href="#/members">${wic("users", "w-tool-ic")}
+            <span class="w-tool-txt"><span class="w-tool-t">Members</span>
+              <span class="w-tool-s">People with access to this workspace</span></span>
+            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
+          <a class="w-tool" href="#/guide">${wic("review", "w-tool-ic")}
+            <span class="w-tool-txt"><span class="w-tool-t">Guide</span>
+              <span class="w-tool-s">How the workspace works, start to finish</span></span>
+            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
+        </div>
+      </div>
     </div>
   `);
   $("#setLegacy").addEventListener("click", () => window.OutreachUI.switchTo("legacy"));

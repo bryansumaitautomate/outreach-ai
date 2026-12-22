@@ -389,3 +389,28 @@ body[data-ui="new"] .toast {
 body[data-ui="new"] .toast.ok { border-left-color: var(--w-ok); }
 body[data-ui="new"] .toast.bad { border-left-color: var(--w-bad); }
 body[data-ui="new"] .toast.warn { border-left-color: var(--w-warn); }
+
+/* "More tools" — prominent, obviously-clickable tiles */
+body[data-ui="new"] .w-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+body[data-ui="new"] .w-tool {
+  display: flex; align-items: center; gap: 13px;
+  padding: 14px 14px; border: 1px solid var(--w-line); border-radius: var(--w-radius);
+  background: var(--w-panel); text-decoration: none; color: var(--w-ink);
+  cursor: pointer; transition: border-color .12s ease, box-shadow .12s ease, transform .12s ease, background .12s ease;
+}
+body[data-ui="new"] .w-tool:hover {
+  border-color: var(--w-accent); background: var(--w-accent-soft);
+  box-shadow: 0 4px 16px rgba(16, 24, 40, .10); transform: translateY(-1px);
+}
+body[data-ui="new"] .w-tool:focus-visible { outline: 2px solid var(--w-accent); outline-offset: 2px; }
+body[data-ui="new"] .w-tool-ic {
+  flex: 0 0 auto; width: 38px; height: 38px; padding: 8px; border-radius: 9px;
+  background: var(--w-accent-soft); color: var(--w-accent); box-sizing: border-box;
+}
+body[data-ui="new"] .w-tool-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+body[data-ui="new"] .w-tool-t { font-weight: 650; font-size: 14.5px; color: var(--w-ink); }
+body[data-ui="new"] .w-tool-s { font-size: 12.5px; color: var(--w-ink-2); line-height: 1.35; }
+body[data-ui="new"] .w-tool-go { flex: 0 0 auto; display: flex; color: var(--w-ink-3); transition: color .12s ease, transform .12s ease; }
+body[data-ui="new"] .w-tool-arrow { width: 18px; height: 18px; }
+body[data-ui="new"] .w-tool:hover .w-tool-go { color: var(--w-accent); transform: translateX(2px); }
+@media (max-width: 720px) { body[data-ui="new"] .w-tools { grid-template-columns: 1fr; } }
