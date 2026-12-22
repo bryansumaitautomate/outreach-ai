@@ -1334,8 +1334,16 @@ async function enrichCompany(id, name) {
    Find prospects (OpenStreetMap) — light-theme mirror of the legacy flow
    ===================================================================== */
 NV.prospect = async (el) => {
+  const aiBox = AI_DRAFTING ? `
+    <div class="w-panel"><div class="w-panel-body">
+      <label class="w-label" for="pr_desc">Describe your ideal customer <span class="w-faint">AI</span></label>
+      <textarea id="pr_desc" rows="2" placeholder="e.g. cosmetic dental clinics in Austin, Texas"></textarea>
+      <div class="w-row" style="margin-top:10px"><button class="btn sm" id="pr_plan">Plan with AI</button>
+        <span class="w-faint" id="pr_plan_note">AI fills the search below and can pick the best matches after you search.</span></div>
+    </div></div>` : "";
   el.innerHTML = wrap(`
     ${wHead("Find prospects", "Search OpenStreetMap for companies by what they do and where they are, then add the ones you want. Free, no API key.")}
+    ${aiBox}
     <div class="w-panel"><div class="w-panel-body">
       <div class="w-grid2">
         <div class="w-field"><label class="w-label">What (keyword)</label><input type="text" id="pr_kw" placeholder="e.g. dentist, law firm, agency"></div>
@@ -1346,6 +1354,23 @@ NV.prospect = async (el) => {
     </div></div>
     <div id="pr_out"></div>`);
   const out = $("#pr_out");
+  let currentCands = [];
+  const describe = () => ($("#pr_desc") && $("#pr_desc").value.trim()) || "";
+
+  if ($("#pr_plan")) $("#pr_plan").addEventListener("click", async () => {
+    const description = describe();
+    if (!description) return toast("Describe who you want to find first", "bad");
+    const b = $("#pr_plan"); b.disabled = true; const l = b.textContent; b.textContent = "Thinking…";
+    try {
+      const r = await api("/api/prospect/ai-plan", { body: { description } });
+      if (r.keyword) $("#pr_kw").value = r.keyword;
+      if (r.location) $("#pr_loc").value = r.location;
+      if (r.note) $("#pr_plan_note").textContent = r.note;
+      toast("AI filled the search — review and search", "ok");
+    } catch (e) { toast(e.message, "bad"); }
+    finally { b.disabled = false; b.textContent = l; }
+  });
+
   $("#pr_go").addEventListener("click", async () => {
     const keyword = $("#pr_kw").value.trim();
     const location = $("#pr_loc").value.trim();
@@ -1354,21 +1379,50 @@ NV.prospect = async (el) => {
     out.innerHTML = `<div class="w-sec"><div class="w-note">${wic("search")}<div>Searching OpenStreetMap…</div></div></div>`;
     try {
       const r = await api("/api/prospect/search", { body: { keyword, location, limit: 25 } });
-      renderProspects(r.candidates || []);
+      currentCands = r.candidates || [];
+      renderProspects(currentCands, {});
     } catch (e) { out.innerHTML = ""; toast(e.message, "bad"); }
     finally { btn.disabled = false; btn.textContent = lbl; }
   });
-  function renderProspects(cands) {
+
+  function renderProspects(cands, reasons) {
+    reasons = reasons || {};
     if (!cands.length) { out.innerHTML = `<div class="w-sec"><div class="w-panel">${emptyState("search", "No companies found", "Try a broader keyword or a different location.", "")}</div></div>`; return; }
-    const rows = cands.map((c, i) => `
-      <label class="w-li" style="cursor:pointer">
-        <input type="checkbox" class="w-ck pr-ck" data-i="${i}" checked>
-        <span class="w-grow"><span class="w-li-main">${esc(c.name)}</span>
-          <div class="w-li-sub">${c.domain ? `<span style="font-family:var(--w-mono)">${esc(c.domain)}</span> · ` : ""}${esc(c.industry || "—")}${c.location ? " · " + esc(c.location) : ""}</div></span></label>`).join("");
+    const anyPick = Object.keys(reasons).length > 0;
+    const rows = cands.map((c, i) => {
+      const reason = reasons[i];
+      const checked = anyPick ? (reason != null ? "checked" : "") : "checked";
+      return `<label class="w-li" style="cursor:pointer;align-items:flex-start">
+        <input type="checkbox" class="w-ck pr-ck" data-i="${i}" ${checked} style="margin-top:3px">
+        <span class="w-grow"><span class="w-li-main">${esc(c.name)}${reason != null ? ' <span class="w-status review" style="margin-left:6px">AI pick</span>' : ""}</span>
+          <div class="w-li-sub">${c.domain ? `<span style="font-family:var(--w-mono)">${esc(c.domain)}</span> · ` : ""}${esc(c.industry || "—")}${c.location ? " · " + esc(c.location) : ""}</div>
+          ${reason ? `<div class="w-li-sub" style="color:var(--w-accent)">${esc(reason)}</div>` : ""}</span></label>`;
+    }).join("");
+    const pickBtn = AI_DRAFTING ? `<button class="btn sm" id="pr_pick">Pick best with AI</button>` : "";
     out.innerHTML = `<div class="w-sec"><div class="w-panel">
-      <div class="w-panel-head"><div class="w-grow"><h2>${cands.length} found</h2></div>
-        <button class="btn primary sm" id="pr_add">Add selected to Companies</button></div>
+      <div class="w-panel-head"><div class="w-grow"><h2>${cands.length} found${anyPick ? ` · ${Object.keys(reasons).length} AI-picked` : ""}</h2></div>
+        ${pickBtn}<button class="btn primary sm" id="pr_add">Add selected to Companies</button></div>
       <div class="w-list">${rows}</div></div></div>`;
+    if ($("#pr_pick")) $("#pr_pick").addEventListener("click", async () => {
+      const description = describe();
+      if (!description) return toast("Describe your ideal customer (top of page) so AI can pick", "bad");
+      const b = $("#pr_pick"); b.disabled = true; const l = b.textContent; b.textContent = "Picking…";
+      try {
+        const r = await api("/api/prospect/ai-pick", { body: { description, candidates: cands } });
+        const picks = r.picks || [];
+        if (!picks.length) { toast("AI found no strong matches — select manually", "warn"); return; }
+        const rmap = {}; picks.forEach((p) => { rmap[p.index] = p.reason || "good fit"; });
+        // Picked first, in the AI's order, then the rest.
+        const order = picks.map((p) => p.index).concat(
+          cands.map((_, i) => i).filter((i) => rmap[i] == null));
+        const reordered = order.map((i) => cands[i]);
+        const remap = {}; order.forEach((orig, newIdx) => { if (rmap[orig] != null) remap[newIdx] = rmap[orig]; });
+        currentCands = reordered;
+        renderProspects(reordered, remap);
+        toast(`AI picked ${picks.length} of ${r.evaluated}`, "ok");
+      } catch (e) { toast(e.message, "bad"); }
+      finally { if ($("#pr_pick")) { b.disabled = false; b.textContent = l; } }
+    });
     $("#pr_add").addEventListener("click", async () => {
       const chosen = $$(".pr-ck", out).filter((c) => c.checked).map((c) => cands[parseInt(c.dataset.i, 10)]);
       if (!chosen.length) return toast("Select at least one", "bad");

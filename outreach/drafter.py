@@ -288,6 +288,41 @@ def _parse(text: str) -> tuple[str, str]:
     return subject, body
 
 
+def _extract_json(text: str):
+    """Parse a model reply as JSON (object or array), tolerating code fences
+    or a little surrounding prose."""
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = s.strip("`").strip()
+        nl = s.find("\n")
+        if nl != -1 and " " not in s[:nl]:   # drop a leading ```json language tag
+            s = s[nl + 1:]
+    try:
+        return json.loads(s)
+    except ValueError:
+        for oc, cc in (("{", "}"), ("[", "]")):
+            i, j = s.find(oc), s.rfind(cc)
+            if i != -1 and j != -1 and j > i:
+                try:
+                    return json.loads(s[i:j + 1])
+                except ValueError:
+                    pass
+        raise DraftError("could not parse the model output as JSON")
+
+
+def complete_json(conn, system: str, prompt: str, client=None):
+    """Call the acting member's model and parse the reply as JSON. Used for
+    AI helpers beyond email drafting (e.g. prospect planning). ``client`` is
+    injectable for tests; otherwise built from the member's own stored key.
+    Raises DraftError if no key is set or the output isn't JSON."""
+    if client is None:
+        key, model, provider = _key_and_model(conn, models.current_actor())
+        if not key:
+            raise DraftError("add your AI key in Settings to use this")
+        client = _make_client(key, model, provider)
+    return _extract_json(client(system, prompt))
+
+
 def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,
                  api_key: str | None = None, model: str | None = None,
                  provider: str | None = None, client=None) -> dict:

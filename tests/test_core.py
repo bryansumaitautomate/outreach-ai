@@ -707,6 +707,46 @@ class ProspectTest(unittest.TestCase):
         rows = models.list_companies(self.conn, limit=100)
         self.assertEqual([r["name"] for r in rows], ["Acme"])
 
+    def test_ai_plan_maps_description_to_search(self):
+        from outreach import drafter
+        orig = drafter.complete_json
+        drafter.complete_json = lambda conn, system, prompt, client=None: {
+            "keyword": "dentist", "location": "Austin", "note": "cosmetic focus"}
+        try:
+            status, body = self.api.prospect_ai_plan(
+                self.conn, {}, {"description": "cosmetic dentists in austin"})
+        finally:
+            drafter.complete_json = orig
+        self.assertEqual(status, 200)
+        self.assertEqual(body["keyword"], "dentist")
+        self.assertEqual(body["location"], "Austin")
+
+    def test_ai_plan_requires_description(self):
+        with self.assertRaises(self.api.ApiError):
+            self.api.prospect_ai_plan(self.conn, {}, {"description": "   "})
+
+    def test_ai_pick_filters_indices_and_dedupes(self):
+        from outreach import drafter
+        cands = [{"name": "A"}, {"name": "B"}, {"name": "C"}]
+        orig = drafter.complete_json
+        drafter.complete_json = lambda *a, **k: {"picks": [
+            {"index": 2, "reason": "great"}, {"index": 99, "reason": "oob"},
+            {"index": 0, "reason": "ok"}, {"index": 2, "reason": "dup"}]}
+        try:
+            status, body = self.api.prospect_ai_pick(
+                self.conn, {}, {"description": "x", "candidates": cands})
+        finally:
+            drafter.complete_json = orig
+        self.assertEqual(status, 200)
+        self.assertEqual([p["index"] for p in body["picks"]], [2, 0])
+        self.assertEqual(body["evaluated"], 3)
+
+    def test_complete_json_handles_fenced_output(self):
+        from outreach import drafter
+        client = lambda system, prompt: '```json\n{"keyword":"gym","location":"NYC"}\n```'
+        out = drafter.complete_json(self.conn, "s", "p", client=client)
+        self.assertEqual(out["keyword"], "gym")
+
 
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and

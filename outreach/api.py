@@ -793,6 +793,81 @@ def prospect_import(conn, params, body):
     return 200, {"imported": imported, "ids": ids, "skipped": skipped}
 
 
+_PLAN_SYSTEM = (
+    "You turn a plain description of an ideal customer into ONE OpenStreetMap "
+    "business search. Reply ONLY with JSON: {\"keyword\": str, \"location\": "
+    "str, \"note\": str}. keyword is a single business type/word people would "
+    "map-tag (e.g. 'dentist', 'law firm', 'gym'); location is a city/region/"
+    "country; note is one short sentence on your choice. No prose outside JSON."
+)
+_PICK_SYSTEM = (
+    "You help pick which company candidates best match an ideal-customer "
+    "description. Reply ONLY with JSON: {\"picks\": [{\"index\": int, "
+    "\"reason\": str}]}, where index refers to the numbered candidates and "
+    "reason is one short phrase. Include only genuinely good fits, best first. "
+    "No prose outside JSON."
+)
+
+
+def prospect_ai_plan(conn, params, body):
+    """Turn a free-text ideal-customer description into a keyword + location
+    for the OpenStreetMap search, using the member's own AI key. Suggests
+    only — the user still runs and reviews the search."""
+    from . import drafter
+    desc = (opt_str(body, "description") or "").strip()
+    if not desc:
+        raise ApiError(400, "describe the customers you want to find")
+    try:
+        out = drafter.complete_json(conn, _PLAN_SYSTEM, f"Ideal customer: {desc}")
+    except drafter.DraftError as e:
+        raise ApiError(400, str(e))
+    if not isinstance(out, dict):
+        raise ApiError(400, "the model did not return a usable plan")
+    return 200, {"keyword": str(out.get("keyword", "")).strip()[:80],
+                 "location": str(out.get("location", "")).strip()[:120],
+                 "note": str(out.get("note", "")).strip()[:300]}
+
+
+def prospect_ai_pick(conn, params, body):
+    """Rank/select which candidate companies fit the description, using the
+    member's own AI key. Returns picks (index + reason) for the user to review
+    before importing — nothing is saved here."""
+    from . import drafter
+    desc = (opt_str(body, "description") or "").strip()
+    cands = body.get("candidates")
+    if not desc:
+        raise ApiError(400, "describe the customers you want to find")
+    if not isinstance(cands, list) or not cands:
+        raise ApiError(400, "no candidates to evaluate")
+    cands = cands[:60]  # bound tokens
+    lines = []
+    for i, c in enumerate(cands):
+        if not isinstance(c, dict):
+            continue
+        lines.append(f"{i}. {c.get('name','')} — {c.get('industry','')} — "
+                     f"{c.get('location','')} — {c.get('website','') or c.get('domain','')}")
+    prompt = f"Ideal customer: {desc}\n\nCandidates:\n" + "\n".join(lines)
+    try:
+        out = drafter.complete_json(conn, _PICK_SYSTEM, prompt)
+    except drafter.DraftError as e:
+        raise ApiError(400, str(e))
+    raw = out.get("picks") if isinstance(out, dict) else out
+    picks = []
+    seen = set()
+    for p in (raw or []):
+        if not isinstance(p, dict):
+            continue
+        try:
+            idx = int(p.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if idx < 0 or idx >= len(cands) or idx in seen:
+            continue
+        seen.add(idx)
+        picks.append({"index": idx, "reason": str(p.get("reason", "")).strip()[:200]})
+    return 200, {"picks": picks, "evaluated": len(cands)}
+
+
 def message_draft(conn, params, body, message_id: int):
     """Suggest a subject/body for a draft with AI, using the acting member's own
     key. Returns the suggestion only — NOT saved and NOT approved. Saving is the
