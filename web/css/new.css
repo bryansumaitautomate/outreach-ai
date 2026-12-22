@@ -379,3 +379,13 @@ body[data-ui="new"] .w-theme button.on { background: var(--w-accent); color: var
 /* Visible sub-sections (replacing collapsed <details> — settings stay on screen) */
 body[data-ui="new"] .w-subhead { font-size: 12.5px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; color: var(--w-ink-2); margin: 20px 0 10px; }
 body[data-ui="new"] .w-server-fields { border: 1px solid var(--w-line); border-radius: var(--w-radius); padding: 14px 14px 2px; background: var(--w-subtle); }
+
+/* Toasts — match the active new-view theme (legacy styles them dark) */
+body[data-ui="new"] .toast {
+  background: var(--w-panel); color: var(--w-ink);
+  border: 1px solid var(--w-line); border-left: 3px solid var(--w-accent);
+  border-radius: var(--w-radius-sm); box-shadow: 0 8px 28px rgba(16, 24, 40, .14);
+}
+body[data-ui="new"] .toast.ok { border-left-color: var(--w-ok); }
+body[data-ui="new"] .toast.bad { border-left-color: var(--w-bad); }
+body[data-ui="new"] .toast.warn { border-left-color: var(--w-warn); }
