@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,24 +52,52 @@ class ProspectError(Exception):
     """Discovery could not proceed. Message is safe to show the user."""
 
 
-def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> object:
+# Transient upstream statuses worth a quick retry — the public OSM instances
+# (Overpass especially) routinely return these under load or for cloud IPs.
+_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+_TIMEOUT_MSG = ("the map service timed out — try a narrower location "
+                "(a city rather than a whole country or region)")
+
+
+def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT,
+                   retries: int = 1) -> object:
+    """GET JSON, retrying transient upstream errors (502/503/429/…) a few
+    times with a short backoff. Raises ProspectError with a safe message."""
     req = urllib.request.Request(url, method="GET",
                                  headers={"User-Agent": USER_AGENT,
                                           "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_BYTES + 1)
-    except (TimeoutError, socket.timeout) as e:
-        raise ProspectError(
-            "the map service timed out — try a narrower location "
-            "(a city rather than a whole country or region)") from e
-    except (urllib.error.URLError, OSError) as e:
-        reason = getattr(e, "reason", None)
-        if isinstance(reason, (TimeoutError, socket.timeout)):
+    raw = None
+    for attempt in range(retries + 1):
+        last = attempt == retries
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(MAX_BYTES + 1)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in _RETRY_STATUS and not last:
+                time.sleep(0.4 * (attempt + 1))
+                continue
             raise ProspectError(
-                "the map service timed out — try a narrower location "
-                "(a city rather than a whole country or region)") from e
-        raise ProspectError(f"could not reach the map service: {e}") from e
+                f"the map service is busy (HTTP {e.code}) — please try again "
+                "in a moment") from e
+        except (TimeoutError, socket.timeout) as e:
+            if not last:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise ProspectError(_TIMEOUT_MSG) from e
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", None)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                if not last:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise ProspectError(_TIMEOUT_MSG) from e
+            if not last:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise ProspectError(f"could not reach the map service: {e}") from e
+    if raw is None:
+        raise ProspectError("could not reach the map service")
     if len(raw) > MAX_BYTES:
         raise ProspectError("map service response too large")
     try:
@@ -83,7 +112,7 @@ def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
     place = (place or "").strip()
     if not place:
         raise ProspectError("a location is required (city, region or country)")
-    fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT))
+    fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT, retries=2))
     q = urllib.parse.urlencode({"q": place, "format": "jsonv2", "limit": "1"})
     data = fetch(f"{NOMINATIM_URL}?{q}")
     if not isinstance(data, list) or not data:
@@ -170,8 +199,10 @@ def discover(keyword: str, place: str, limit: int = 25, *,
     limit = max(1, min(int(limit or 25), 100))
     # Distinct client timeouts per service when none is injected (tests inject a
     # single fetch and it is used for both, unchanged).
-    geo_fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT))
-    over_fetch = fetch or (lambda u: _http_get_json(u, timeout=OVERPASS_TIMEOUT))
+    geo_fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT, retries=2))
+    # Overpass already alternates across mirrors below, so keep per-mirror
+    # retries low to bound total latency on a serverless timeout.
+    over_fetch = fetch or (lambda u: _http_get_json(u, timeout=OVERPASS_TIMEOUT, retries=1))
     bbox = (geocoder or geocode)(place, fetch=geo_fetch)
     cap = max(50, min(limit * 5, 200))
     query = _overpass_query(bbox, keyword, cap)

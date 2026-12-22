@@ -756,6 +756,45 @@ class ProspectTest(unittest.TestCase):
         self.assertIn("timed out", str(cm.exception))
         self.assertIn("narrower", str(cm.exception))
 
+    def test_http_get_json_retries_transient_502(self):
+        import urllib.error
+        import urllib.request as ur
+        orig_open, orig_sleep = ur.urlopen, self.prospect.time.sleep
+        self.prospect.time.sleep = lambda *_: None
+        calls = {"n": 0}
+
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return b'{"ok": 1}'
+        def fake(req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 502, "bad", {}, None)
+            return Resp()
+        ur.urlopen = fake
+        try:
+            out = self.prospect._http_get_json("https://x.example", retries=1)
+        finally:
+            ur.urlopen, self.prospect.time.sleep = orig_open, orig_sleep
+        self.assertEqual(out, {"ok": 1})
+        self.assertEqual(calls["n"], 2)   # retried once after the 502
+
+    def test_http_get_json_all_502_raises_busy(self):
+        import urllib.error
+        import urllib.request as ur
+        orig_open, orig_sleep = ur.urlopen, self.prospect.time.sleep
+        self.prospect.time.sleep = lambda *_: None
+        def fake(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 502, "bad", {}, None)
+        ur.urlopen = fake
+        try:
+            with self.assertRaises(self.prospect.ProspectError) as cm:
+                self.prospect._http_get_json("https://x.example", retries=1)
+        finally:
+            ur.urlopen, self.prospect.time.sleep = orig_open, orig_sleep
+        self.assertIn("busy", str(cm.exception))
+
     def test_overpass_client_timeout_exceeds_server_timeout(self):
         # The client must wait longer than Overpass spends server-side, or the
         # socket aborts before a result can arrive.
