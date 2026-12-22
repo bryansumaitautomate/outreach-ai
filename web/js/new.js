@@ -993,7 +993,7 @@ NV.campaign = async (el, id) => {
       const best = list.slice().sort((a, b) => (RANK[b.status] || 0) - (RANK[a.status] || 0))[0];
       const name = `${lead.first_name || ""} ${lead.last_name || ""}`.trim() || lead.email || "(no name)";
       const steps = list.length > 1 ? `<span class="w-faint"> · ${list.length} steps</span>` : "";
-      return `<tr><td><span class="w-li-main">${esc(name)}</span>${steps}</td>
+      return `<tr><td><div class="ct-name">${avatarFor(lead)}<span class="w-li-main">${esc(name)}</span>${steps}</div></td>
         <td>${esc(lead.company_name || "—")}</td>
         <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
         <td>${msgChip(best.status)}</td></tr>`;
@@ -1304,6 +1304,26 @@ function emailChip(status) {
   return `<span class="w-status ${cls}">${esc(lbl)}</span>`;
 }
 
+// Gmail-style avatar: initials on a deterministic color from the name/email.
+const AVATAR_COLORS = ["#4254c5", "#1f8a4c", "#b4690e", "#a3344f", "#6a3fb5",
+  "#0f7b8a", "#2563a8", "#8a3ab0", "#7a5c00", "#b03a5b", "#2b6d5f", "#5a4bd1"];
+function avatarFor(c) {
+  const name = `${(c.first_name || "").trim()} ${(c.last_name || "").trim()}`.trim();
+  const email = (c.email || "").trim();
+  let initials = "?";
+  if (name) {
+    const p = name.split(/\s+/);
+    initials = (p[0][0] + (p.length > 1 ? p[p.length - 1][0] : "")).toUpperCase();
+  } else if (email) {
+    initials = email.slice(0, 2).toUpperCase();
+  }
+  const key = (name || email || "?").toLowerCase();
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+  const color = AVATAR_COLORS[h % AVATAR_COLORS.length];
+  return `<span class="w-avatar" style="background:${color}" aria-hidden="true">${esc(initials)}</span>`;
+}
+
 NV.contacts = async (el) => {
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const q = params.get("q") || "";
@@ -1366,20 +1386,20 @@ NV.contacts = async (el) => {
     const trs = rows.map((c) => `
       <tr class="ct-row" draggable="true" data-i="${c.id}" data-name="${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}">
         <td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}"></td>
-        <td><span class="w-li-main"><span class="w-grip" title="Drag to a folder">${wic("grip")}</span>${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></td>
+        <td><div class="ct-name"><span class="w-grip" title="Drag to a folder">${wic("grip")}</span>${avatarFor(c)}<span class="w-li-main">${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></div></td>
         <td>${esc(c.email || "—")} ${c.email ? emailChip(c.email_status) : ""}</td>
         <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td>
-        ${activeList ? `<td style="text-align:right"><button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button></td>` : ""}</tr>`).join("");
+        <td style="text-align:right;white-space:nowrap"><button class="btn sm ghost ct-edit" data-i="${c.id}">Edit</button>${activeList ? ` <button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button>` : ""}</td></tr>`).join("");
     const emptyMsg = activeList ? "This list has no contacts yet. Open “All contacts” and drag people here (or use Add to list)."
       : (q ? `No contacts match “${esc(q)}”.` : "No contacts yet.");
-    const cols = activeList ? 6 : 5;
+    const cols = 6;
     body = openHead + `<div class="w-panel"><div class="w-panel-body" style="padding-bottom:0">
         <div class="w-row wrap" id="ctBulk" hidden>
           <span class="w-grow"><strong id="ctSelN">0</strong> selected</span>
           <button class="btn sm" id="ctAddToList">Add to list…</button></div>
       </div>
       <div class="w-panel-body flush"><table class="w-table">
-      <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th>${activeList ? "<th></th>" : ""}</tr></thead>
+      <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th><th></th></tr></thead>
       <tbody>${trs || `<tr><td colspan="${cols}" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div></div>`;
   }
   // Folders show only at the folder home — inside a folder you see just its
@@ -1437,6 +1457,13 @@ NV.contacts = async (el) => {
   };
   $$(".ct-ck", el).forEach((c) => c.addEventListener("change", syncBulk));
   if ($("#ctAddToList")) $("#ctAddToList").addEventListener("click", () => openAddToList(selIds(), lists));
+
+  // Edit a contact (reuses the contact form in edit mode).
+  const byId = {}; rows.forEach((c) => { byId[c.id] = c; });
+  $$(".ct-edit", el).forEach((b) => b.addEventListener("click", () => {
+    const c = byId[b.dataset.i];
+    if (c) openContactForm(c);
+  }));
 
   // Remove from the active list.
   $$(".ct-rm", el).forEach((b) => b.addEventListener("click", async () => {
@@ -1503,25 +1530,53 @@ function openAddToList(ids, lists) {
   });
 }
 
-function openAddContact() {
-  openModal("Add contact", `
+function openAddContact() { openContactForm(); }
+
+// Add or edit a contact. With a contact, it's edit mode (PUT + a Delete
+// option); without, it's add mode (POST, then land on All contacts).
+function openContactForm(contact) {
+  const editing = !!(contact && contact.id);
+  const c = contact || {};
+  const v = (x) => esc(x || "");
+  openModal(editing ? "Edit contact" : "Add contact", `
     <div class="w-grid2">
-      <div class="w-field"><label class="w-label">First name</label><input type="text" id="ac_first"></div>
-      <div class="w-field"><label class="w-label">Last name</label><input type="text" id="ac_last"></div>
+      <div class="w-field"><label class="w-label">First name</label><input type="text" id="ac_first" value="${v(c.first_name)}"></div>
+      <div class="w-field"><label class="w-label">Last name</label><input type="text" id="ac_last" value="${v(c.last_name)}"></div>
     </div>
-    <div class="w-field"><label class="w-label">Email</label><input type="email" id="ac_email"></div>
-    <div class="w-field"><label class="w-label">Title</label><input type="text" id="ac_title" placeholder="e.g. Head of Marketing"></div>
-    <div class="modal-actions"><button class="btn" id="ac_cancel">Cancel</button>
-      <button class="btn primary" id="ac_save">Add contact</button></div>`);
+    <div class="w-field"><label class="w-label">Email</label><input type="email" id="ac_email" value="${v(c.email)}"></div>
+    <div class="w-field"><label class="w-label">Title</label><input type="text" id="ac_title" placeholder="e.g. Head of Marketing" value="${v(c.title)}"></div>
+    <div class="modal-actions">
+      ${editing ? `<button class="btn ghost danger" id="ac_delete" style="margin-right:auto">Delete</button>` : ""}
+      <button class="btn" id="ac_cancel">Cancel</button>
+      <button class="btn primary" id="ac_save">${editing ? "Save changes" : "Add contact"}</button></div>`);
   $("#ac_cancel").addEventListener("click", closeModal);
+
+  if (editing) $("#ac_delete").addEventListener("click", async () => {
+    if (!(await confirmDialog(`Delete ${`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "this contact"}? This removes them from all lists and campaigns.`,
+      { title: "Delete contact", confirmLabel: "Delete", danger: true }))) return;
+    try {
+      await api(`/api/contacts/${c.id}`, { method: "DELETE" });
+      closeModal(); toast("Contact deleted", "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+
   $("#ac_save").addEventListener("click", async () => {
     const first = $("#ac_first").value.trim();
     if (!first) return toast("A first name is required", "bad");
+    const body = {
+      first_name: first, last_name: $("#ac_last").value.trim(),
+      email: $("#ac_email").value.trim(), title: $("#ac_title").value.trim() };
     try {
-      await api("/api/contacts", { body: {
-        first_name: first, last_name: $("#ac_last").value.trim(),
-        email: $("#ac_email").value.trim(), title: $("#ac_title").value.trim() } });
-      closeModal(); toast("Contact added", "ok"); navigate();
+      if (editing) {
+        await api(`/api/contacts/${c.id}`, { method: "PUT", body });
+        closeModal(); toast("Contact updated", "ok"); navigate();
+      } else {
+        await api("/api/contacts", { body });
+        closeModal(); toast("Contact added", "ok");
+        // Land on the All contacts folder so the new person is visible.
+        if (location.hash === "#/contacts?all=1") navigate();
+        else location.hash = "#/contacts?all=1";
+      }
     } catch (e) { toast(e.message, "bad"); }
   });
 }
