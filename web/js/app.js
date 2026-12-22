@@ -39,6 +39,26 @@ let AI_AVAILABLE = false; // server can store keys (encryption configured)
 const AI_DEFAULT_MODEL = {
   anthropic: "claude-sonnet-5-5",
   openrouter: "meta-llama/llama-3.3-70b-instruct:free",
+  openai: "gpt-4o-mini",
+  groq: "llama-3.3-70b-versatile",
+  google: "gemini-2.0-flash",
+  deepseek: "deepseek-chat",
+};
+const AI_PROVIDER_LABEL = {
+  anthropic: "Anthropic / Claude (pay per use)",
+  openrouter: "OpenRouter (free models available)",
+  openai: "OpenAI / ChatGPT (pay per use)",
+  groq: "Groq (free tier, fast)",
+  google: "Google Gemini (free tier)",
+  deepseek: "DeepSeek (low cost)",
+};
+const AI_PROVIDER_HINT = {
+  anthropic: `Get a key from the <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic Console ↗</a>. Billed by Anthropic.`,
+  openrouter: `Free key at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">OpenRouter ↗</a>; pick a model ending in <code>:free</code> (<a href="https://openrouter.ai/models?max_price=0" target="_blank" rel="noopener noreferrer">free models ↗</a>). No cost on free models.`,
+  openai: `Key from <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">OpenAI ↗</a>. Billed by OpenAI.`,
+  groq: `Free key at <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">Groq ↗</a> — generous free tier.`,
+  google: `Free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio ↗</a> — free tier for Gemini.`,
+  deepseek: `Key from <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer">DeepSeek ↗</a> — low cost.`,
 };
 let LIVE = false;         // set from /api/meta on boot; when true, drop "simulation" labels
 let MX_VERIFY = false;    // set from /api/meta on boot; true when DNS/MX checks are live
@@ -1504,8 +1524,7 @@ views.mailbox = async (el) => {
   const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
   const curProv = ai.provider || "anthropic";
   const provs = ai.providers || ["anthropic", "openrouter"];
-  const provLabel = (p) => p === "openrouter"
-    ? "OpenRouter (free models available)" : "Anthropic (pay per use)";
+  const provLabel = (p) => AI_PROVIDER_LABEL[p] || p;
   const provOpts = provs.map((p) =>
     `<option value="${p}"${p === curProv ? " selected" : ""}>${provLabel(p)}</option>`).join("");
   const aiModel = esc(ai.model || AI_DEFAULT_MODEL[curProv] || "");
@@ -1608,17 +1627,7 @@ views.mailbox = async (el) => {
   const aiHint = () => {
     const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
     const hintEl = $("#ai_hint");
-    if (hintEl) {
-      hintEl.innerHTML = p === "openrouter"
-        ? `Get a free key at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">OpenRouter \u2197</a>
-           and pick a model ending in <code>:free</code> (see the
-           <a href="https://openrouter.ai/models?max_price=0" target="_blank" rel="noopener noreferrer">free models \u2197</a>).
-           Free models cost nothing; you're never charged.`
-        : `Get a key from the <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic Console \u2197</a>.
-           You're billed by Anthropic for your own usage.`;
-    }
-    const keyEl = $("#ai_key");
-    if (keyEl && !ai.configured) keyEl.placeholder = p === "openrouter" ? "sk-or-…" : "sk-ant-…";
+    if (hintEl) hintEl.innerHTML = AI_PROVIDER_HINT[p] || "";
   };
   if ($("#ai_provider")) $("#ai_provider").addEventListener("change", (e) => {
     const p = e.target.value;

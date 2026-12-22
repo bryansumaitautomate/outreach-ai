@@ -26,15 +26,27 @@ from . import db as dbmod
 
 _REF_PREFIX = "ai"
 
-# Supported providers. OpenRouter (and any OpenAI-compatible endpoint) lets a
-# member use a FREE model with their own key; Anthropic is pay-per-use.
-_PROVIDERS = ("anthropic", "openrouter")
-_DEFAULT_MODEL = {
-    "anthropic": None,  # falls back to config.AI_MODEL
-    # A free OpenRouter model by default; the member can type any model id,
-    # e.g. another ":free" model from https://openrouter.ai/models.
-    "openrouter": "meta-llama/llama-3.3-70b-instruct:free",
+# Supported providers (bring-your-own-key). Anthropic uses its Messages API;
+# all the others speak the OpenAI /chat/completions shape, so one client covers
+# them — only the base URL and default model differ. Several have free tiers or
+# free models (OpenRouter, Groq, Google), which is the point: cheap/free AI with
+# the member's own key. Model ids change over time and are editable in the UI.
+_OPENAI_COMPAT = {
+    # provider: (endpoint, default_model, free_tier?)
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
+                   "meta-llama/llama-3.3-70b-instruct:free", True),
+    "openai":     ("https://api.openai.com/v1/chat/completions",
+                   "gpt-4o-mini", False),
+    "groq":       ("https://api.groq.com/openai/v1/chat/completions",
+                   "llama-3.3-70b-versatile", True),
+    "google":     ("https://generativelanguage.googleapis.com/v1beta/openai/"
+                   "chat/completions", "gemini-2.0-flash", True),
+    "deepseek":   ("https://api.deepseek.com/chat/completions",
+                   "deepseek-chat", False),
 }
+_PROVIDERS = ("anthropic",) + tuple(_OPENAI_COMPAT)
+_DEFAULT_MODEL = {"anthropic": None,  # falls back to config.AI_MODEL
+                  **{p: spec[1] for p, spec in _OPENAI_COMPAT.items()}}
 
 
 def _norm_provider(provider: str | None) -> str:
@@ -178,10 +190,9 @@ def _make_client(api_key: str, model: str | None, provider: str = "anthropic"):
     model = model or _default_model(provider)
 
     def client(system: str, prompt: str) -> str:
-        if provider == "openrouter":
-            return _openai_compatible_call(
-                "https://openrouter.ai/api/v1/chat/completions",
-                system, prompt, api_key, model)
+        spec = _OPENAI_COMPAT.get(provider)
+        if spec is not None:
+            return _openai_compatible_call(spec[0], system, prompt, api_key, model)
         return _anthropic_call(system, prompt, api_key, model)
     return client
 

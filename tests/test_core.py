@@ -492,6 +492,37 @@ class AiBulkDraftTest(unittest.TestCase):
         self.assertIn("openrouter.ai", captured["url"])
         self.assertEqual(captured["auth"], "Bearer sk-or-xyz")
 
+    def test_provider_registry_endpoints(self):
+        """Each OpenAI-compatible provider (incl. Google Gemini, Groq, OpenAI,
+        DeepSeek) routes to its own endpoint; unknown provider falls back to
+        Anthropic."""
+        import urllib.request as u
+        expect = {
+            "openai": "api.openai.com",
+            "groq": "api.groq.com",
+            "google": "generativelanguage.googleapis.com",
+            "deepseek": "api.deepseek.com",
+        }
+        body = (b'{"choices":[{"message":{"content":'
+                b'"{\\"subject\\":\\"S\\",\\"body\\":\\"B\\"}"}}]}')
+        class R:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return body
+        for prov, host in expect.items():
+            seen = {}
+            orig = u.urlopen
+            u.urlopen = lambda req, timeout=None: (seen.update(url=req.full_url), R())[1]
+            try:
+                client = self.drafter._make_client("k-123456789", None, prov)
+                self.drafter.draft_fields({}, {}, {}, client=client)
+            finally:
+                u.urlopen = orig
+            self.assertIn(host, seen["url"], prov)
+        # Gemini is a recognized provider with a model default.
+        self.assertIn("google", self.drafter._PROVIDERS)
+        self.assertEqual(self.drafter._norm_provider("nope"), "anthropic")
+
 
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
