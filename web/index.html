@@ -3,13 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="light dark">
 <title>Outreach — Local Sales Workspace</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233b82f6'/%3E%3Cpath d='M8 11l8 6 8-6M8 11v10h16V11' stroke='%23fff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/css/app.css">
 <link rel="stylesheet" href="/css/new.css">
 </head>
 <body class="auth-only">
+<script>
+  /* Boot: paint as the new view in the saved theme before any CSS paints, so
+     reloading never flashes the old dark legacy screen. */
+  (function () {
+    try {
+      document.body.dataset.ui = "new";
+      var t = localStorage.getItem("outreach.ui.lasttheme") || "light";
+      if (t === "system") {
+        t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+      }
+      if (t !== "light" && t !== "dark") t = "light";
+      document.body.dataset.theme = t;
+      document.documentElement.style.colorScheme = t;
+    } catch (e) {}
+  })();
+</script>
 <a class="skip-link" href="#main">Skip to content</a>
 
 <header class="topbar">
@@ -26,7 +42,6 @@
     <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
     <span id="modeChipText">Simulation mode — nothing is sent</span>
   </span>
-  <button class="btn sm" id="viewSwitch" hidden>Switch to new view</button>
   <span class="user-chip" id="userChip" hidden></span>
   <button class="btn sm" id="logoutBtn" hidden>Log out</button>
 </header>

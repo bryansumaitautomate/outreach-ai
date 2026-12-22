@@ -17,9 +17,13 @@
    View-mode machinery + Legacy/New toggle (remembered per member)
    ===================================================================== */
 (function () {
-  const MODES = ["new", "legacy"];
+  // The Legacy view has been retired — the workspace is new-view only now.
+  const MODES = ["new"];
   const sidenav = document.getElementById("sidenav");
-  const LEGACY_NAV = sidenav ? sidenav.innerHTML : "";   // capture once
+  // Paint as the new view from the very first frame (kills the flash of the
+  // old dark legacy screen on reload). A boot snippet in index.html also does
+  // this before any script, so CSS never paints the legacy look first.
+  document.body.dataset.ui = "new";
 
   const NEW_NAV = `
     <a href="#/home" class="nav-item" data-view="home">
@@ -57,27 +61,11 @@
       Settings
     </a>`;
 
-  function emailKey() { return "outreach.ui.mode::" + ((typeof ME !== "undefined" && ME && ME.email) || "__anon"); }
-  function readInitial() {
-    try { const l = localStorage.getItem("outreach.ui.lastmode"); if (MODES.includes(l)) return l; } catch (e) {}
-    return "new";
-  }
-  function readForUser() {
-    try { const v = localStorage.getItem(emailKey()); if (MODES.includes(v)) return v; } catch (e) {}
-    return "new";   // new is the default
-  }
-  let _mode = readInitial();
+  let _mode = "new";
   let _builtMode = null;
 
-  function mode() { return _mode; }
-  function setMode(m) {
-    if (!MODES.includes(m)) return;
-    _mode = m;
-    try {
-      localStorage.setItem(emailKey(), m);
-      localStorage.setItem("outreach.ui.lastmode", m);
-    } catch (e) {}
-  }
+  function mode() { return _mode; }     // always "new" now
+  function setMode() { _mode = "new"; }
   // --- theme (light / dark / system), remembered per member ---
   const THEMES = ["light", "dark", "system"];
   function themeKey() { return "outreach.ui.theme::" + ((typeof ME !== "undefined" && ME && ME.email) || "__anon"); }
@@ -95,9 +83,9 @@
     return _theme;
   }
   function applyTheme() {
-    // Theme only applies to the new view; Legacy keeps its own dark styling.
-    if (mode() === "new") document.body.dataset.theme = resolvedTheme();
-    else delete document.body.dataset.theme;
+    const t = resolvedTheme();
+    document.body.dataset.theme = t;
+    try { document.documentElement.style.colorScheme = t; } catch (e) {}
   }
   function setTheme(t) {
     if (!THEMES.includes(t)) return;
@@ -110,45 +98,27 @@
     try { window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (_theme === "system") applyTheme(); }); } catch (e) {}
   }
 
-  function refresh() { _mode = readForUser(); _theme = readTheme(); applyTheme(); }
+  function refresh() { _mode = "new"; _theme = readTheme(); applyTheme(); }
 
   function setReviewCount(n) {
     const el = document.getElementById("nvReviewCount");
     if (el) { el.hidden = !n; el.textContent = n; }
   }
 
-  // renderMode = what to paint now; storedMode = the saved preference.
-  function syncChrome(renderMode, storedMode) {
-    storedMode = storedMode || _mode;
+  // Always the new view now. Build the new sidebar once.
+  function syncChrome() {
     applyTheme();
-    if (_builtMode !== renderMode && sidenav) {
-      sidenav.innerHTML = (renderMode === "new") ? NEW_NAV : LEGACY_NAV;
-      _builtMode = renderMode;
-      if (renderMode === "new" && typeof ME !== "undefined" && ME && typeof refreshReviewBadge === "function") {
+    if (_builtMode !== "new" && sidenav) {
+      sidenav.innerHTML = NEW_NAV;
+      _builtMode = "new";
+      if (typeof ME !== "undefined" && ME && typeof refreshReviewBadge === "function") {
         refreshReviewBadge();   // repopulate the new sidebar's Review count
       }
     }
-    const vs = document.getElementById("viewSwitch");
-    if (vs) {
-      // A visible one-click switch in BOTH views. It preserves the current
-      // hash, so switching from a campaign returns to the same campaign.
-      // (The new view ALSO has a clearly-labeled "Switch to Legacy view" in
-      // Settings, as the primary place for it.)
-      const signedIn = (typeof ME !== "undefined" && !!ME);
-      vs.hidden = !signedIn;
-      vs.textContent = (storedMode === "legacy") ? "Switch to new view" : "Switch to Legacy view";
-    }
   }
 
-  function switchTo(m) {
-    setMode(m);
-    if (window.__navigate) window.__navigate();
-    toast(m === "new" ? "Switched to the new workspace" : "Switched to Legacy view");
-  }
-
-  // Topbar button toggles to the other view, preserving the current hash.
-  const vsBtn = document.getElementById("viewSwitch");
-  if (vsBtn) vsBtn.addEventListener("click", () => switchTo(mode() === "new" ? "legacy" : "new"));
+  // Kept as a no-op so any lingering caller stays on the new view.
+  function switchTo() { if (window.__navigate) window.__navigate(); }
 
   window.OutreachUI = { mode, setMode, refresh, syncChrome, setReviewCount, switchTo, theme, setTheme };
 })();
@@ -389,11 +359,7 @@ NV.settings = async (el) => {
           <button data-theme-set="dark">Dark</button>
           <button data-theme-set="system">System</button>
         </div>
-        <p class="w-hint" style="margin-bottom:18px">Choose light or dark, or follow your device. Remembered for your account.</p>
-        <label class="w-label">Legacy view</label>
-        <p class="w-hint" style="margin-top:4px">The original interface, kept available. It uses the same sign-in,
-          data and rules; the new workspace has everything it has. Switching keeps your current page.</p>
-        <button class="btn" id="setLegacy" style="margin-top:8px">Switch to Legacy view</button>
+        <p class="w-hint" style="margin-bottom:0">Choose light or dark, or follow your device. Remembered for your account.</p>
       </div>
     </div>
 
@@ -482,7 +448,6 @@ NV.settings = async (el) => {
       </div>
     </div>
   `);
-  $("#setLegacy").addEventListener("click", () => window.OutreachUI.switchTo("legacy"));
   $$('[data-legacy]', el).forEach((b) => b.addEventListener("click", () => {
     location.hash = b.dataset.legacy;
   }));
