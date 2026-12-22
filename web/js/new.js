@@ -183,6 +183,24 @@ function wic(name, cls = "ic") {
 
 function wrap(html) { return `<div class="w-wrap">${html}</div>`; }
 
+// A big blue folder glyph (GNOME Files / Adwaita style): a back panel with a
+// tab plus a lighter front flap with a top highlight. One shared gradient def
+// (FOLDER_DEFS) is emitted once; muted=true renders the grey "new list" folder.
+const FOLDER_DEFS = `<svg width="0" height="0" class="w-folder-defs" aria-hidden="true"><defs>
+  <linearGradient id="wFolderGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#63a0f1"/><stop offset="1" stop-color="#3877cf"/></linearGradient>
+  <linearGradient id="wFolderGradMut" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#cbd3df"/><stop offset="1" stop-color="#aeb8c7"/></linearGradient>
+</defs></svg>`;
+function folderSvg(muted) {
+  const front = muted ? "url(#wFolderGradMut)" : "url(#wFolderGrad)";
+  const back = muted ? "#9aa5b6" : "#3569bd";
+  const top = muted ? "#e2e7ef" : "#8fbaf8";
+  return `<svg class="w-foldericon" viewBox="0 0 64 54" aria-hidden="true">
+    <path d="M6 9a4 4 0 014-4h13.4a4 4 0 012.8 1.2L31 10h23a4 4 0 014 4v30a4 4 0 01-4 4H10a4 4 0 01-4-4z" fill="${back}"/>
+    <path d="M3 19a4 4 0 014-4h50a4 4 0 014 4v25a4 4 0 01-4 4H7a4 4 0 01-4-4z" fill="${front}"/>
+    <path d="M3 20a4 4 0 014-4h50a4 4 0 014 4v2.5H3z" fill="${top}" opacity=".6"/>
+  </svg>`;
+}
+
 // Routes that have their own sidebar entry — these need no back button.
 const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "contacts", "companies", "prospect", "mailbox", "settings"];
 // For pages reached from Settings / deep links, where "back" should go.
@@ -1253,17 +1271,17 @@ NV.contacts = async (el) => {
     <button class="btn" data-legacy="#/data">Import CSV</button>
     <button class="btn primary" id="ctNew">Add contact</button></div>`;
 
-  // Folder tiles (All + each list). Each list folder is a drop target — drag
-  // contacts onto it to add them. Clicking a folder opens it.
-  const folder = (href, label, count, on, drop, icon) =>
+  // Folder tiles (All + each list) — each is a big blue folder shape (GNOME
+  // Files style). Clicking opens it; a list folder is also a drop target.
+  const folder = (href, label, count, on, drop, add) =>
     `<a class="w-folder${on ? " on" : ""}" href="${href}"${drop ? ` data-drop="${drop}"` : ""} title="${esc(label)}">
-      <span class="w-folder-tile">${wic(icon || "folder")}${count != null ? `<span class="w-folder-badge">${count}</span>` : ""}</span>
+      <span class="w-folder-tile">${folderSvg(add)}${add ? '<span class="w-folder-plus">+</span>' : ""}${count != null ? `<span class="w-folder-badge">${count}</span>` : ""}</span>
       <span class="w-folder-name">${esc(label)}</span></a>`;
-  const foldersBar = `<div class="w-folders">
-      ${folder("#/contacts?all=1", "All contacts", allCount, showAll, "", "users")}
-      ${lists.map((l) => folder("#/contacts?list_id=" + l.id, l.name, l.member_count, String(l.id) === String(listId), String(l.id), "folder")).join("")}
+  const foldersBar = `${FOLDER_DEFS}<div class="w-folders">
+      ${folder("#/contacts?all=1", "All contacts", allCount, showAll, "", false)}
+      ${lists.map((l) => folder("#/contacts?list_id=" + l.id, l.name, l.member_count, String(l.id) === String(listId), String(l.id), false)).join("")}
       <button class="w-folder w-folder-add" id="ctFolderNew" title="Create a list">
-        <span class="w-folder-tile w-folder-tile-add">+</span>
+        <span class="w-folder-tile">${folderSvg(true)}<span class="w-folder-plus">+</span></span>
         <span class="w-folder-name">New list</span></button>
     </div>`;
 
