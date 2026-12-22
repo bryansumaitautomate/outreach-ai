@@ -1398,8 +1398,12 @@ NV.contacts = async (el) => {
   const allCount = allContacts.length;
   const rows = filtered ? (filtData.contacts || []) : allContacts;
   const activeList = lists.find((l) => String(l.id) === String(listId));
+  // Opening a list folder takes you INSIDE it: only that list's contents, with
+  // a back button, and the folder strip hidden. The default page (no list) shows
+  // everyone plus the folders.
+  const inside = !!listId;
 
-  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "Everyone you’ll reach. Click a folder to filter, or drag people into one. Target a campaign at a list.")}</div>
+  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "Everyone you’ll reach. Open a folder to work inside it, or drag people into one. Target a campaign at a list.")}</div>
     <button class="btn" id="ctListNew">New list</button>
     <button class="btn" data-legacy="#/data">Import CSV</button>
     <button class="btn primary" id="ctNew">Add contact</button></div>`;
@@ -1424,6 +1428,7 @@ NV.contacts = async (el) => {
     const title = activeList ? activeList.name : (q ? `Search: “${esc(q)}”` : "All contacts");
     const sub = activeList ? activeList.member_count : rows.length;
     const subHead = `<div class="w-row" style="align-items:center;margin:2px 0 12px;gap:12px">
+        ${inside ? `<a class="w-backbtn" href="#/contacts">${wic("back")}<span>All contacts</span></a>` : ""}
         <span class="w-grow" style="font-weight:700;font-size:15px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
         ${activeList ? `<button class="btn sm ghost danger" id="ctListDel">Delete list</button>` : ""}
       </div>`;
@@ -1446,7 +1451,7 @@ NV.contacts = async (el) => {
       <tbody>${trs || `<tr data-no-page><td colspan="6" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div>
       <div class="w-pager" id="ctPager" hidden></div></div>`;
   }
-  el.innerHTML = wrap(head + foldersBar + body);
+  el.innerHTML = wrap(head + (inside ? "" : foldersBar) + body);
   const open = () => openAddContact();
   if ($("#ctNew")) $("#ctNew").addEventListener("click", open);
   if ($("#ctNew2")) $("#ctNew2").addEventListener("click", open);
