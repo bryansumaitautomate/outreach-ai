@@ -103,24 +103,35 @@ body[data-ui="new"] .w-chip-n { font-size: 11.5px; padding: 1px 7px; border-radi
   background: var(--w-subtle); color: var(--w-ink-3); }
 body[data-ui="new"] .w-chip.on .w-chip-n { background: rgba(255,255,255,.25); color: #fff; }
 
-/* Contact folders (lists as drag-and-drop folders) */
-body[data-ui="new"] .w-folders { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 16px; }
-body[data-ui="new"] .w-folder { display: inline-flex; align-items: center; gap: 9px;
-  padding: 10px 14px; min-width: 150px; border-radius: 12px; border: 1px solid var(--w-line);
-  background: var(--w-panel); color: var(--w-ink); text-decoration: none; cursor: pointer;
-  font: inherit; transition: background .12s, border-color .12s, transform .08s, box-shadow .12s; }
+/* Contact folders — desktop-style icon tiles: a rounded-square gradient icon
+   with the glyph centred and the name beneath it (like an app/folder icon). */
+body[data-ui="new"] .w-folders { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 14px; }
+body[data-ui="new"] .w-folder { display: inline-flex; flex-direction: column; align-items: center;
+  gap: 7px; width: 92px; padding: 10px 6px 8px; border: 0; border-radius: 12px;
+  background: transparent; color: var(--w-ink); text-decoration: none; cursor: pointer;
+  font: inherit; transition: background .12s; }
 body[data-ui="new"] .w-folder:hover { background: var(--w-hover); }
-body[data-ui="new"] .w-folder.on { border-color: var(--w-accent); background: var(--w-accent-soft); }
-body[data-ui="new"] .w-folder-ic { display: inline-flex; width: 30px; height: 30px; flex: 0 0 auto;
-  align-items: center; justify-content: center; border-radius: 8px;
-  background: var(--w-accent-soft); color: var(--w-accent); font-size: 18px; font-weight: 600; }
-body[data-ui="new"] .w-folder-ic .ic { width: 18px; height: 18px; fill: currentColor; stroke: none; }
-body[data-ui="new"] .w-folder-name { font-size: 13.5px; font-weight: 600; white-space: nowrap; }
-body[data-ui="new"] .w-folder-n { margin-left: auto; font-size: 11.5px; padding: 1px 8px;
-  border-radius: 999px; background: var(--w-subtle); color: var(--w-ink-3); }
-body[data-ui="new"] .w-folder-add { border-style: dashed; color: var(--w-ink-3); }
-body[data-ui="new"] .w-folder.drag-over { border-color: var(--w-accent); background: var(--w-accent-soft);
-  transform: translateY(-1px); box-shadow: 0 0 0 3px var(--w-accent-soft); }
+body[data-ui="new"] .w-folder.on { background: var(--w-accent-soft); }
+body[data-ui="new"] .w-folder-tile { position: relative; display: inline-flex;
+  width: 54px; height: 54px; align-items: center; justify-content: center; flex: 0 0 auto;
+  border-radius: 15px; color: #fff; font-size: 26px; font-weight: 400; line-height: 1;
+  background: linear-gradient(160deg, #6aa6ff 0%, #3056d3 100%);
+  box-shadow: 0 3px 7px rgba(48,86,211,.32), inset 0 1px 0 rgba(255,255,255,.35);
+  transition: transform .09s, box-shadow .12s; }
+body[data-ui="new"] .w-folder:hover .w-folder-tile { transform: translateY(-1px); }
+body[data-ui="new"] .w-folder-tile .ic { width: 28px; height: 28px; fill: currentColor; stroke: none; }
+body[data-ui="new"] .w-folder-tile-add { background: var(--w-subtle); color: var(--w-ink-3);
+  border: 1.5px dashed var(--w-line); box-shadow: none; font-size: 28px; }
+body[data-ui="new"] .w-folder-badge { position: absolute; top: -6px; right: -6px; min-width: 20px;
+  height: 20px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; background: var(--w-panel); color: var(--w-ink-2); font-size: 11px;
+  font-weight: 700; border: 1px solid var(--w-line); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+body[data-ui="new"] .w-folder-name { font-size: 12px; font-weight: 500; line-height: 1.25;
+  text-align: center; max-width: 100%; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+body[data-ui="new"] .w-folder.on .w-folder-name { font-weight: 700; color: var(--w-accent); }
+body[data-ui="new"] .w-folder.drag-over .w-folder-tile { transform: translateY(-2px) scale(1.04);
+  box-shadow: 0 0 0 3px var(--w-accent-soft), 0 6px 14px rgba(48,86,211,.4); }
 
 /* Drag handle + dragging row */
 body[data-ui="new"] .w-grip { display: inline-flex; vertical-align: middle; margin-right: 7px;

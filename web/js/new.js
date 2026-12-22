@@ -1245,17 +1245,18 @@ NV.contacts = async (el) => {
 
   // Folder tiles (All + each list). Each list folder is a drop target — drag
   // contacts onto it to add them. Clicking a folder filters the table.
-  const folder = (id, label, count, on, drop) =>
-    `<a class="w-folder${on ? " on" : ""}" href="#/contacts${id ? "?list_id=" + id : ""}"${drop ? ` data-drop="${id}"` : ""}>
-      <span class="w-folder-ic">${wic("folder")}</span>
-      <span class="w-folder-name">${esc(label)}</span>
-      ${count != null ? `<span class="w-folder-n">${count}</span>` : ""}</a>`;
+  const folder = (id, label, count, on, drop, icon) =>
+    `<a class="w-folder${on ? " on" : ""}" href="#/contacts${id ? "?list_id=" + id : ""}"${drop ? ` data-drop="${id}"` : ""} title="${esc(label)}">
+      <span class="w-folder-tile">${wic(icon || "folder")}${count != null ? `<span class="w-folder-badge">${count}</span>` : ""}</span>
+      <span class="w-folder-name">${esc(label)}</span></a>`;
   const foldersBar = `<div class="w-folders">
-      ${folder("", "All contacts", null, !listId, false)}
-      ${lists.map((l) => folder(l.id, l.name, l.member_count, String(l.id) === String(listId), true)).join("")}
-      <button class="w-folder w-folder-add" id="ctFolderNew"><span class="w-folder-ic">+</span><span class="w-folder-name">New list</span></button>
+      ${folder("", "All contacts", null, !listId, false, "users")}
+      ${lists.map((l) => folder(l.id, l.name, l.member_count, String(l.id) === String(listId), true, "folder")).join("")}
+      <button class="w-folder w-folder-add" id="ctFolderNew" title="Create a list">
+        <span class="w-folder-tile w-folder-tile-add">+</span>
+        <span class="w-folder-name">New list</span></button>
     </div>
-    ${lists.length ? `<p class="w-hint" style="margin:-6px 0 16px">Tip: drag a contact onto a folder to add it to that list.</p>` : ""}`;
+    ${lists.length ? `<p class="w-hint" style="margin:-4px 0 18px">Tip: drag a contact onto a folder to add it to that list.</p>` : ""}`;
 
   let body;
   if (!rows.length && !q && !listId) {
