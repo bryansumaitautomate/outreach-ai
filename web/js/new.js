@@ -78,7 +78,39 @@
       localStorage.setItem("outreach.ui.lastmode", m);
     } catch (e) {}
   }
-  function refresh() { _mode = readForUser(); }
+  // --- theme (light / dark / system), remembered per member ---
+  const THEMES = ["light", "dark", "system"];
+  function themeKey() { return "outreach.ui.theme::" + ((typeof ME !== "undefined" && ME && ME.email) || "__anon"); }
+  function readTheme() {
+    try { const v = localStorage.getItem(themeKey()); if (THEMES.includes(v)) return v; } catch (e) {}
+    try { const l = localStorage.getItem("outreach.ui.lasttheme"); if (THEMES.includes(l)) return l; } catch (e) {}
+    return "light";
+  }
+  let _theme = readTheme();
+  function theme() { return _theme; }
+  function resolvedTheme() {
+    if (_theme === "system") {
+      return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+    }
+    return _theme;
+  }
+  function applyTheme() {
+    // Theme only applies to the new view; Legacy keeps its own dark styling.
+    if (mode() === "new") document.body.dataset.theme = resolvedTheme();
+    else delete document.body.dataset.theme;
+  }
+  function setTheme(t) {
+    if (!THEMES.includes(t)) return;
+    _theme = t;
+    try { localStorage.setItem(themeKey(), t); localStorage.setItem("outreach.ui.lasttheme", t); } catch (e) {}
+    applyTheme();
+  }
+  // Follow the OS when set to "system".
+  if (window.matchMedia) {
+    try { window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (_theme === "system") applyTheme(); }); } catch (e) {}
+  }
+
+  function refresh() { _mode = readForUser(); _theme = readTheme(); applyTheme(); }
 
   function setReviewCount(n) {
     const el = document.getElementById("nvReviewCount");
@@ -88,6 +120,7 @@
   // renderMode = what to paint now; storedMode = the saved preference.
   function syncChrome(renderMode, storedMode) {
     storedMode = storedMode || _mode;
+    applyTheme();
     if (_builtMode !== renderMode && sidenav) {
       sidenav.innerHTML = (renderMode === "new") ? NEW_NAV : LEGACY_NAV;
       _builtMode = renderMode;
@@ -117,7 +150,7 @@
   const vsBtn = document.getElementById("viewSwitch");
   if (vsBtn) vsBtn.addEventListener("click", () => switchTo(mode() === "new" ? "legacy" : "new"));
 
-  window.OutreachUI = { mode, setMode, refresh, syncChrome, setReviewCount, switchTo };
+  window.OutreachUI = { mode, setMode, refresh, syncChrome, setReviewCount, switchTo, theme, setTheme };
 })();
 
 /* =====================================================================
@@ -289,11 +322,17 @@ NV.settings = async (el) => {
     <div class="w-panel">
       <div class="w-panel-head"><h2>Appearance</h2></div>
       <div class="w-panel-body">
-        <p class="w-muted" style="margin:0 0 14px">
-          You’re using the <strong>new workspace</strong>. The Legacy view is the original
-          interface — it uses the same sign-in, the same data, and the same rules. You can
-          switch back any time; links to the same campaign keep working across both.</p>
-        <button class="btn" id="setLegacy">Switch to Legacy view</button>
+        <label class="w-label">Theme</label>
+        <div class="w-theme" id="themePick" role="group" aria-label="Theme">
+          <button data-theme-set="light">Light</button>
+          <button data-theme-set="dark">Dark</button>
+          <button data-theme-set="system">System</button>
+        </div>
+        <p class="w-hint" style="margin-bottom:18px">Choose light or dark, or follow your device. Remembered for your account.</p>
+        <label class="w-label">Legacy view</label>
+        <p class="w-hint" style="margin-top:4px">The original interface, kept available. It uses the same sign-in,
+          data and rules; the new workspace has everything it has. Switching keeps your current page.</p>
+        <button class="btn" id="setLegacy" style="margin-top:8px">Switch to Legacy view</button>
       </div>
     </div>
 
@@ -310,6 +349,8 @@ NV.settings = async (el) => {
     <div class="w-panel">
       <div class="w-panel-head"><h2>More tools</h2></div>
       <ul class="w-list">
+        <li class="w-li"><span class="w-grow"><a class="w-link" href="#/guide">Guide</a>
+          <div class="w-li-sub">How the workspace works, start to finish</div></span></li>
         <li class="w-li"><span class="w-grow"><a class="w-link" href="#/domain">Sending domain</a>
           <div class="w-li-sub">SPF, DKIM and DMARC for better deliverability</div></span></li>
         <li class="w-li"><span class="w-grow"><a class="w-link" href="#/suppressions">Suppression list</a>
@@ -325,6 +366,13 @@ NV.settings = async (el) => {
   $$('[data-legacy]', el).forEach((b) => b.addEventListener("click", () => {
     location.hash = b.dataset.legacy;   // mailbox exists in the new view
   }));
+  // Theme picker
+  const paint = () => $$("#themePick [data-theme-set]", el).forEach((b) =>
+    b.classList.toggle("on", b.dataset.themeSet === window.OutreachUI.theme()));
+  $$("#themePick [data-theme-set]", el).forEach((b) => b.addEventListener("click", () => {
+    window.OutreachUI.setTheme(b.dataset.themeSet); paint();
+  }));
+  paint();
 };
 
 /* =====================================================================
@@ -1083,4 +1131,271 @@ NV.prospect = async (el) => {
       } catch (e) { toast(e.message, "bad"); }
     });
   }
+};
+
+/* =====================================================================
+   Remaining screens ported into the new view (so nothing falls back to
+   the legacy page): Guide, Suppressions, Import/Export, Members, Domain.
+   ===================================================================== */
+
+NV.__notfound = async (el) => {
+  el.innerHTML = wrap(`<div class="w-panel">${emptyState("search", "This page isn’t here",
+    "That link doesn’t match a screen in the workspace.",
+    '<a class="btn primary" href="#/home">Back to Home</a>')}</div>`);
+};
+NV.company = (el) => NV.companies(el);     // legacy deep links → company list
+NV.contact = (el) => NV.contacts(el);
+NV.roadmap = (el) => NV.home(el);
+
+/* ---- Guide ---- */
+NV.guide = async (el) => {
+  const step = (n, title, body) => `<li class="w-li" style="align-items:flex-start">
+    <span class="w-next-ic" style="width:30px;height:30px;border-radius:8px">${n}</span>
+    <span class="w-grow"><span class="w-li-main">${esc(title)}</span><div class="w-li-sub">${body}</div></span></li>`;
+  el.innerHTML = wrap(`
+    ${wHead("Guide", "The short version: connect your mailbox, add who you’re emailing, create drafts, review, send. Nothing is ever emailed until you approve it.")}
+    <div class="w-panel"><ul class="w-list">
+      ${step(1, "Connect your mailbox", 'In <a href="#/mailbox">My Mailbox</a>, add the email you send from. Gmail/Workspace use an app password (explained there). Verify it so you can send and check replies.')}
+      ${step(2, "Add contacts", 'Add people in <a href="#/contacts">Contacts</a>, import a CSV in <a href="#/data">Import/Export</a>, or discover companies in <a href="#/prospect">Find prospects</a>.')}
+      ${step(3, "Create a campaign", 'In <a href="#/campaigns">Campaigns</a>, make a campaign and generate drafts for eligible contacts. Suppressed or email-less contacts are skipped.')}
+      ${step(4, "Review & approve", 'The <a href="#/review">Review queue</a> shows the exact From, To, subject and body. Approval binds to what you saw — if a draft changes, it’s held for re-approval.')}
+      ${step(5, "Send & track", 'Approve to send from your verified mailbox (or simulate if none). Statuses show Needs review, Scheduled, Sent, Replied, Bounced — with reasons.')}
+    </ul></div>
+    <div class="w-sec"><div class="w-note">${wic("check")}<div><strong>Safety rails, always on:</strong> opt-outs and your <a href="#/suppressions">suppression list</a> are never emailed, quiet hours and daily limits are enforced, and bounces auto-suppress. “Sent” only shows once the mail server accepts the message.</div></div></div>
+  `);
+};
+
+/* ---- Suppressions ---- */
+NV.suppressions = async (el) => {
+  const data = await api("/api/suppressions").catch(() => ({ suppressions: [] }));
+  const rows = (data.suppressions || []).map((s) => `
+    <tr><td><span class="w-li-main">${esc(s.email || "@" + s.domain)}</span>
+      ${s.note ? `<div class="w-li-sub">${esc(s.note)}</div>` : ""}</td>
+      <td><span class="w-status ${s.reason === "bounce" ? "bounced" : s.reason === "opt_out" ? "sim" : "neutral"}">${esc(s.reason)}</span></td>
+      <td class="w-muted">${esc(fmtWhen(s.created_at))}</td>
+      <td><button class="btn sm" data-del="${s.id}">Remove</button></td></tr>`).join("")
+    || `<tr><td colspan="4" class="w-muted" style="padding:20px">Suppression list is empty.</td></tr>`;
+  el.innerHTML = wrap(`
+    <div class="w-row"><div class="w-grow">${wHead("Suppressions", "Addresses and domains that are never emailed — enforced on draft generation and every send.")}</div>
+      <button class="btn primary" id="supAdd">Suppress an address</button></div>
+    <div class="w-note warn" style="margin-bottom:16px">${wic("send")}<div><strong>Opt-outs are permanent in spirit.</strong> Removing one is possible for data hygiene, but the honorable default is to leave it. Bounces are auto-suppressed and stop that contact’s other pending drafts.</div></div>
+    <div class="w-panel w-panel-body flush"><table class="w-table">
+      <thead><tr><th>Email / domain</th><th>Reason</th><th>Added</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`);
+  $("#supAdd").addEventListener("click", () => {
+    openModal("Suppress an address", `
+      <div class="w-field"><label class="w-label">Email address</label><input type="text" id="sup_email" placeholder="person@company.com"></div>
+      <div class="w-field"><label class="w-label">…or a whole domain</label><input type="text" id="sup_domain" placeholder="company.com"></div>
+      <div class="w-field"><label class="w-label">Reason</label>
+        <select id="sup_reason"><option value="opt_out">opt_out</option><option value="manual">manual</option><option value="bounce">bounce</option><option value="complaint">complaint</option></select></div>
+      <div class="w-field"><label class="w-label">Note</label><input type="text" id="sup_note"></div>
+      <div class="modal-actions"><button class="btn" id="sup_cancel">Cancel</button><button class="btn primary" id="sup_save">Suppress</button></div>`);
+    $("#sup_cancel").addEventListener("click", closeModal);
+    $("#sup_save").addEventListener("click", async () => {
+      try {
+        await api("/api/suppressions", { body: {
+          email: $("#sup_email").value.trim(), domain: $("#sup_domain").value.trim(),
+          reason: $("#sup_reason").value, note: $("#sup_note").value.trim() } });
+        closeModal(); toast("Suppression added", "ok"); navigate();
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  });
+  $$("[data-del]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!(await confirmDialog("Remove this suppression? Opt-outs should generally stay.",
+      { title: "Remove suppression", confirmLabel: "Remove", danger: true }))) return;
+    try { await api(`/api/suppressions/${b.dataset.del}`, { method: "DELETE" }); toast("Removed"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  }));
+};
+
+/* ---- Import / Export ---- */
+function importResultNew(r) {
+  return `<div class="w-note ok" style="margin-top:10px">${wic("check")}<div>
+    <strong>${r.created} created · ${r.updated} updated · ${r.skipped.length} skipped.</strong>
+    ${r.warnings && r.warnings.length ? "<br>Warnings: " + esc(r.warnings.join("; ")) : ""}
+    ${r.skipped.length ? "<br>" + r.skipped.slice(0, 5).map((s) => `row ${s.line}: ${esc(s.reason)}`).join("<br>") +
+      (r.skipped.length > 5 ? `<br>…and ${r.skipped.length - 5} more` : "") : ""}</div></div>`;
+}
+NV.data = async (el) => {
+  el.innerHTML = wrap(`
+    ${wHead("Import / Export", "Bulk-load or export your contacts and companies by CSV.")}
+    <div class="w-panel"><div class="w-panel-head"><h2>Import contacts</h2></div><div class="w-panel-body">
+      <p class="w-hint" style="margin-top:0">Headers: first_name, last_name, title, email, company_name, company_domain. Duplicate emails update the existing contact. Max 5,000 rows.</p>
+      <textarea id="imp_contacts" rows="6" placeholder="first_name,last_name,title,email,company_name,company_domain"></textarea>
+      <div class="w-row" style="margin-top:10px"><button class="btn sm" id="loadSample">Load example rows</button>
+        <button class="btn sm primary" id="runContacts">Import contacts</button></div>
+      <div id="resContacts"></div></div></div>
+    <div class="w-panel"><div class="w-panel-head"><h2>Import companies</h2></div><div class="w-panel-body">
+      <p class="w-hint" style="margin-top:0">Headers: name, domain, industry, size, location, website, signals, notes. Duplicate name+domain updates the company.</p>
+      <textarea id="imp_companies" rows="4" placeholder="name,domain,industry,size,location"></textarea>
+      <div class="w-row" style="margin-top:10px"><button class="btn sm primary" id="runCompanies">Import companies</button></div>
+      <div id="resCompanies"></div></div></div>
+    <div class="w-panel"><div class="w-panel-head"><h2>Export</h2></div><div class="w-panel-body">
+      <p class="w-hint" style="margin-top:0">Cells are sanitized against spreadsheet formula injection.</p>
+      <div class="w-row"><a class="btn sm" href="/api/export/contacts?download=1" download>Export contacts CSV</a>
+        <a class="btn sm" href="/api/export/companies?download=1" download>Export companies CSV</a></div></div></div>`);
+  $("#loadSample").addEventListener("click", () => {
+    $("#imp_contacts").value = "first_name,last_name,title,email,company_name,company_domain\n" +
+      "Jordan,Fields,Ops Manager,jordan.fields@brightline.example,Brightline Co,brightline.example\n" +
+      "Casey,Rivera,VP Sales,casey.rivera@brightline.example,Brightline Co,brightline.example";
+  });
+  $("#runContacts").addEventListener("click", async () => {
+    try { const r = await api("/api/import/contacts", { body: { csv: $("#imp_contacts").value } });
+      $("#resContacts").innerHTML = importResultNew(r);
+      toast(`${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok"); }
+    catch (e) { toast(e.message, "bad"); }
+  });
+  $("#runCompanies").addEventListener("click", async () => {
+    try { const r = await api("/api/import/companies", { body: { csv: $("#imp_companies").value } });
+      $("#resCompanies").innerHTML = importResultNew(r);
+      toast(`${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok"); }
+    catch (e) { toast(e.message, "bad"); }
+  });
+};
+
+/* ---- Members ---- */
+NV.members = async (el) => {
+  const data = await api("/api/members").catch(() => ({ members: [] }));
+  const members = data.members || [];
+  const total = members.length;
+  const rows = members.map((u) => {
+    const self = (typeof ME !== "undefined" && ME && ME.email === u.email);
+    const actions = [
+      `<button class="btn sm" data-view="${u.id}">View</button>`,
+      `<button class="btn sm" data-edit="${u.id}">Edit</button>`,
+      u.locked ? `<button class="btn sm" data-unlock="${u.id}">Unlock</button>` : "",
+      (self || total <= 1) ? "" : `<button class="btn sm danger" data-remove="${u.id}" data-email="${esc(u.email)}">Remove</button>`,
+    ].filter(Boolean).join(" ");
+    return `<tr><td><span class="w-li-main">${esc(u.display_name || "—")}</span>${self ? ' <span class="w-faint">(you)</span>' : ""}
+        <div class="w-li-sub">${esc(u.email)}</div></td>
+      <td>${u.locked ? '<span class="w-status paused">locked</span>' : '<span class="w-status sent">active</span>'}</td>
+      <td class="w-muted">${esc(fmtWhen(u.created_at))}</td><td>${actions}</td></tr>`;
+  }).join("") || `<tr><td colspan="4" class="w-muted" style="padding:20px">No members yet.</td></tr>`;
+  el.innerHTML = wrap(`
+    <div class="w-row"><div class="w-grow">${wHead("Members", "Accounts that can sign in to this workspace. Every data endpoint requires a signed-in member.")}</div>
+      <button class="btn primary" id="mbAdd">Add member</button></div>
+    <div class="w-panel w-panel-body flush"><table class="w-table">
+      <thead><tr><th>Member</th><th>Status</th><th>Added</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="w-hint">You can’t remove your own account or the last member. A locked member hit the login throttle (5 fails → 15-min lock); Unlock clears it.</p>`);
+  $("#mbAdd").addEventListener("click", memberAddForm);
+  $$("[data-view]", el).forEach((b) => b.hasAttribute("href") || b.addEventListener("click", () => memberViewModal(b.dataset.view)));
+  $$("[data-edit]", el).forEach((b) => b.addEventListener("click", () => memberEditForm(b.dataset.edit)));
+  $$("[data-unlock]", el).forEach((b) => b.addEventListener("click", async () => {
+    try { await api(`/api/members/${b.dataset.unlock}/unlock`, { body: {} }); toast("Unlocked", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  }));
+  $$("[data-remove]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!(await confirmDialog(`Remove ${b.dataset.email}? Their sessions end immediately.`,
+      { title: "Remove member", confirmLabel: "Remove", danger: true }))) return;
+    try { await api(`/api/members/${b.dataset.remove}`, { method: "DELETE" }); toast("Removed", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  }));
+};
+function memberAddForm() {
+  openModal("Add member", `
+    <div class="w-field"><label class="w-label">Email</label><input type="email" id="mb_email"></div>
+    <div class="w-field"><label class="w-label">Display name <span class="w-faint">optional</span></label><input type="text" id="mb_name"></div>
+    <div class="w-field"><label class="w-label">Password</label><input type="password" id="mb_pass" autocomplete="new-password"><p class="w-hint">At least 10 characters.</p></div>
+    <div class="w-field"><label class="w-label">Confirm password</label><input type="password" id="mb_confirm" autocomplete="new-password"></div>
+    <div class="modal-actions"><button class="btn" id="mb_cancel">Cancel</button><button class="btn primary" id="mb_save">Add member</button></div>`);
+  $("#mb_cancel").addEventListener("click", closeModal);
+  $("#mb_save").addEventListener("click", async () => {
+    const email = $("#mb_email").value.trim(), password = $("#mb_pass").value;
+    if (!email) return toast("Enter an email", "bad");
+    if (password.length < 10) return toast("Password must be at least 10 characters", "bad");
+    if (password !== $("#mb_confirm").value) return toast("Passwords do not match", "bad");
+    try { await api("/api/members", { body: { email, password, display_name: $("#mb_name").value.trim() } });
+      closeModal(); toast("Member added", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  });
+}
+async function memberViewModal(id) {
+  let m; try { m = (await api(`/api/members/${id}`)).member; } catch (e) { return toast(e.message, "bad"); }
+  openModal("Member", `
+    <div class="w-field"><div class="w-li-sub">Display name</div><div class="w-li-main">${esc(m.display_name || "—")}</div></div>
+    <div class="w-field"><div class="w-li-sub">Email</div><div style="font-family:var(--w-mono)">${esc(m.email)}</div></div>
+    <div class="w-field"><div class="w-li-sub">Status</div>${m.locked ? '<span class="w-status paused">locked</span>' : '<span class="w-status sent">active</span>'}</div>
+    <div class="w-field"><div class="w-li-sub">Owns</div><div>${m.companies_count} companies · ${m.contacts_count} contacts · ${m.campaigns_count} campaigns</div></div>
+    <div class="modal-actions"><button class="btn" id="mv_close">Close</button><button class="btn primary" id="mv_edit">Edit</button></div>`);
+  $("#mv_close").addEventListener("click", closeModal);
+  $("#mv_edit").addEventListener("click", () => memberEditForm(id, m));
+}
+async function memberEditForm(id, prefetched) {
+  let m = prefetched; if (!m) { try { m = (await api(`/api/members/${id}`)).member; } catch (e) { return toast(e.message, "bad"); } }
+  openModal("Edit member", `
+    <div class="w-field"><label class="w-label">Email</label><input type="email" value="${esc(m.email)}" disabled><p class="w-hint">Email can’t be changed.</p></div>
+    <div class="w-field"><label class="w-label">Display name</label><input type="text" id="me_name" value="${esc(m.display_name || "")}"></div>
+    <div class="w-field"><label class="w-label">New password <span class="w-faint">optional</span></label><input type="password" id="me_pass" autocomplete="new-password"><p class="w-hint">Leave blank to keep it. At least 10 characters.</p></div>
+    <div class="w-field"><label class="w-label">Confirm new password</label><input type="password" id="me_confirm" autocomplete="new-password"></div>
+    <div class="modal-actions"><button class="btn" id="me_cancel">Cancel</button><button class="btn primary" id="me_save">Save</button></div>`);
+  $("#me_cancel").addEventListener("click", closeModal);
+  $("#me_save").addEventListener("click", async () => {
+    const body = { display_name: $("#me_name").value.trim() };
+    const pw = $("#me_pass").value;
+    if (pw) { if (pw.length < 10) return toast("Password must be at least 10 characters", "bad");
+      if (pw !== $("#me_confirm").value) return toast("Passwords do not match", "bad"); body.password = pw; }
+    try { await api(`/api/members/${id}`, { method: "PUT", body }); closeModal(); toast("Member updated", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+/* ---- Sending domain ---- */
+NV.domain = async (el) => {
+  const data = await api("/api/domains").catch(() => ({ domains: [] }));
+  const saved = data.domains || [];
+  const rows = saved.map((d) => `
+    <tr><td style="font-family:var(--w-mono)">${esc(d.domain)}</td>
+      <td><span class="w-status ${d.role === "sending" ? "review" : "neutral"}">${esc(d.role)}</span></td>
+      <td class="w-muted">${esc(fmtWhen(d.created_at))}</td>
+      <td><button class="btn sm" data-del-domain="${d.id}">Remove</button></td></tr>`).join("")
+    || `<tr><td colspan="4" class="w-muted" style="padding:20px">No domains saved yet.</td></tr>`;
+  el.innerHTML = wrap(`
+    ${wHead("Sending domain", "Save the domains you send from and get SPF / DKIM / DMARC guidance for each — better deliverability.")}
+    <div class="w-panel"><div class="w-panel-head"><h2>Your domains</h2></div>
+      <div class="w-panel-body flush"><table class="w-table"><thead><tr><th>Domain</th><th>Role</th><th>Added</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="w-panel-body">
+        <label class="w-label">Add a domain</label>
+        <div class="w-row wrap">
+          <input type="text" id="dm_domain" placeholder="example.com" style="max-width:260px">
+          <select id="dm_role" style="width:auto"><option value="sending">sending domain</option><option value="email">email domain</option></select>
+          <button class="btn primary sm" id="dm_add">Save domain</button></div>
+        <p class="w-hint">Syntactically validated only — saving does not verify ownership.</p></div></div>
+    <div class="w-panel"><div class="w-panel-head"><h2>DNS record guidance</h2></div><div class="w-panel-body">
+      <div class="w-row wrap">
+        <input type="text" id="dr_domain" placeholder="example.com" style="max-width:220px" list="dm_saved">
+        <datalist id="dm_saved">${saved.map((d) => `<option value="${esc(d.domain)}">`).join("")}</datalist>
+        <input type="email" id="dr_rua" placeholder="reports@example.com (DMARC)" style="max-width:240px">
+        <select id="dr_provider" style="width:auto">
+          <option value="">No provider</option><option value="google_workspace">Google Workspace</option>
+          <option value="microsoft_365">Microsoft 365</option><option value="sendgrid">SendGrid</option>
+          <option value="mailgun">Mailgun</option><option value="zoho">Zoho</option></select>
+        <button class="btn primary sm" id="dr_go">Generate records</button></div>
+      <div id="dr_out"></div></div></div>`);
+  $("#dm_add").addEventListener("click", async () => {
+    try { await api("/api/domains", { body: { domain: $("#dm_domain").value.trim(), role: $("#dm_role").value } });
+      toast("Domain saved", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  });
+  $$("[data-del-domain]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (!(await confirmDialog("Remove this sending domain?", { title: "Remove domain", confirmLabel: "Remove", danger: true }))) return;
+    try { await api(`/api/domains/${b.dataset.delDomain}`, { method: "DELETE" }); toast("Removed"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  }));
+  $("#dr_go").addEventListener("click", async () => {
+    const p = new URLSearchParams();
+    p.set("domain", $("#dr_domain").value.trim());
+    if ($("#dr_rua").value.trim()) p.set("rua", $("#dr_rua").value.trim());
+    if ($("#dr_provider").value) p.set("provider", $("#dr_provider").value);
+    try {
+      const r = await api(`/api/domain-records?${p.toString()}`);
+      const rec = (key, title) => {
+        const x = r.records[key];
+        return `<div class="w-panel" style="margin-top:12px"><div class="w-panel-head"><h2>${esc(title)}</h2></div><div class="w-panel-body">
+          <div style="font-family:var(--w-mono);font-size:12.5px;background:var(--w-email);border:1px solid var(--w-line);border-radius:7px;padding:10px 12px;overflow-x:auto;white-space:pre">${esc(x.record)}</div>
+          ${(x.warnings || []).map((w) => `<p class="w-hint" style="color:var(--w-warn)">${esc(w)}</p>`).join("")}
+          ${x.note ? `<p class="w-hint">${esc(x.note)}</p>` : ""}</div></div>`;
+      };
+      $("#dr_out").innerHTML = rec("spf", "SPF") + rec("dkim", "DKIM") + rec("dmarc", "DMARC");
+    } catch (e) { toast(e.message, "bad"); }
+  });
 };

@@ -181,12 +181,11 @@ function navigate() {
     ? window.OutreachUI.mode() : "legacy";
   const hash = location.hash || (storedMode === "new" ? "#/home" : "#/dashboard");
   const [_, name, arg] = hash.split("/");
-  // In the new view, a route with no new renderer transparently renders the
-  // Legacy experience for that page (correctly styled) — the person's saved
-  // preference still stays "new". This preserves every existing link and keeps
-  // not-yet-migrated features reachable.
-  const renderMode = (storedMode === "new" && !(window.NV && window.NV[name]))
-    ? "legacy" : storedMode;
+  // The new view renders every route itself (never flips the whole page to the
+  // Legacy look). Legacy is only shown when the person explicitly chose it.
+  // The pre-auth login screen always uses the legacy form + its own styling.
+  const isLogin = (name === "login");
+  const renderMode = isLogin ? "legacy" : storedMode;
   document.body.dataset.ui = renderMode;
   if (window.OutreachUI && window.OutreachUI.syncChrome) {
     window.OutreachUI.syncChrome(renderMode, storedMode);
@@ -203,11 +202,14 @@ function navigate() {
     location.hash = (storedMode === "new") ? "#/home" : "#/dashboard";
     return;
   }
-  // Resolve the renderer for the effective render mode.
+  // Resolve the renderer. New view: NV[name], then its nav alias, then an
+  // in-theme "not here" page — never the legacy renderer. Legacy view: views[].
   let view = null;
-  if (renderMode === "new" && window.NV) view = window.NV[name];
-  if (!view) view = views[name];
-  if (!view) view = (renderMode === "new" && window.NV && window.NV.home) ? window.NV.home : views.dashboard;
+  if (isLogin) view = views.login;
+  else if (renderMode === "new" && window.NV) {
+    view = window.NV[name] || window.NV[NAV_ALIAS[name]] || window.NV.__notfound || window.NV.home;
+  }
+  if (!view) view = views[name] || views.dashboard;
   closeModal();
   const activeName = NAV_ALIAS[name] || name;
   $$(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.view === activeName));
