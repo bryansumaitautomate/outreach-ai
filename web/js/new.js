@@ -285,45 +285,95 @@ NV.home = async (el) => {
       desc: "Open a campaign and create drafts for your contacts." };
   }
 
-  // Getting-started checklist (real state, useful even when empty).
+  // Getting-started progress (real state).
   const steps = [
     { done: verified, label: "Connect & verify your mailbox", href: "#/mailbox" },
     { done: contacts > 0, label: "Add contacts to reach", href: "#/contacts" },
     { done: anyCampaign, label: "Create a campaign", href: "#/campaigns" },
-    { done: sent > 0 || replied > 0, label: "Review drafts and send", href: "#/review" },
+    { done: sent > 0 || replied > 0, label: "Review, approve & activate", href: "#/review" },
   ];
-  const allDone = steps.every((s) => s.done);
-  const checklist = steps.map((s) => `
-    <li class="w-li">
-      <span class="w-status ${s.done ? "sent" : "neutral"}" style="min-width:76px;justify-content:center">
-        ${s.done ? "Done" : "To do"}</span>
-      <span class="w-grow"><a class="w-link" href="${s.href}">${esc(s.label)}</a></span>
-    </li>`).join("");
-
-  const stat = (n, k) => `<div class="w-stat"><div class="n">${n}</div><div class="k">${esc(k)}</div></div>`;
+  const doneCount = steps.filter((s) => s.done).length;
+  const allDone = doneCount === steps.length;
+  const progressPct = Math.round((doneCount / steps.length) * 100);
   const sentLabel = LIVE ? "Sent" : "Sent (sim)";
+  const firstName = ME && ME.display_name ? ME.display_name.split(" ")[0] : "";
+  const hour = new Date().getHours();
+  const greet = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
+
+  // Hero — the single next action, prominent.
+  const hero = `
+    <div class="w-hero ${next.done ? "done" : ""}">
+      <span class="w-hero-ic">${wic(next.ic)}</span>
+      <div class="w-grow">
+        <div class="w-hero-eyebrow">${next.done ? "You’re all caught up" : "Your next step"}</div>
+        <div class="w-hero-title">${esc(next.title)}</div>
+        <div class="w-hero-desc">${esc(next.desc)}</div>
+      </div>
+      <a class="btn primary w-hero-cta" href="${next.href}">${esc(next.cta)}</a>
+    </div>`;
+
+  // Metric cards — each links to its screen.
+  const metric = (ic, n, k, href, tone) => `
+    <a class="w-metric ${tone || ""}" href="${href}">
+      <span class="w-metric-ic">${wic(ic)}</span>
+      <span class="w-metric-n">${n}</span>
+      <span class="w-metric-k">${esc(k)}</span>
+    </a>`;
+  const metrics = `<div class="w-metrics">
+    ${metric("users", contacts, "Contacts", "#/contacts", "")}
+    ${metric("review", pending, pending === 1 ? "Needs review" : "Need review", "#/review", pending ? "warn" : "")}
+    ${metric("send", sent, sentLabel, "#/campaigns", "")}
+    ${metric("check", replied, "Replied", "#/campaigns", replied ? "ok" : "")}
+  </div>`;
+
+  // Outreach funnel — only once something has sent.
+  const replyPct = sent ? Math.round((replied / sent) * 100) : 0;
+  const funnelCard = sent > 0 ? `
+    <div class="w-sec"><h2>Outreach so far</h2>
+      <div class="w-panel"><div class="w-panel-body">
+        <div class="w-row" style="align-items:baseline"><span class="w-grow w-li-sub">Reply rate</span>
+          <strong style="font-size:18px">${replyPct}%</strong></div>
+        <div class="w-meter"><span style="width:${Math.max(replyPct, 2)}%"></span></div>
+        <div class="w-funnelstats">
+          <span><strong>${sent}</strong> ${esc(sentLabel.toLowerCase())}</span>
+          <span><strong>${replied}</strong> replied</span>
+          <span><strong>${bounced}</strong> bounced</span>
+        </div>
+      </div></div></div>` : "";
+
+  // Campaigns at a glance.
+  const campRows = camps.slice(0, 5).map((c) => `
+    <a class="w-camprow" href="#/campaign/${c.id}">
+      <span class="w-grow"><span class="w-li-main">${esc(c.name || "Campaign")}</span>
+        <span class="w-li-sub">${c.message_count || 0} draft${(c.message_count || 0) === 1 ? "" : "s"} · ${c.step_count || 0} step${(c.step_count || 0) === 1 ? "" : "s"}</span></span>
+      ${campaignStatusPill(c.status)}
+      <span class="w-camprow-go">${wic("chevron")}</span>
+    </a>`).join("");
+  const campaignsCard = anyCampaign ? `
+    <div class="w-sec"><div class="w-row" style="align-items:baseline">
+        <h2 class="w-grow">Campaigns</h2><a class="w-link" href="#/campaigns">All campaigns →</a></div>
+      <div class="w-panel"><div class="w-camplist">${campRows}</div></div></div>` : "";
+
+  // Getting started — only while incomplete.
+  const checklist = steps.map((s) => `
+    <li class="w-check ${s.done ? "on" : ""}">
+      <span class="w-check-box">${s.done ? wic("check") : ""}</span>
+      <a class="w-grow" href="${s.href}">${esc(s.label)}</a>
+    </li>`).join("");
+  const gettingStarted = !allDone ? `
+    <div class="w-sec"><div class="w-row" style="align-items:baseline">
+        <h2 class="w-grow">Getting started</h2><span class="w-faint">${doneCount} of ${steps.length} done</span></div>
+      <div class="w-panel"><div class="w-panel-body">
+        <div class="w-meter" style="margin-bottom:16px"><span style="width:${progressPct}%"></span></div>
+        <ul class="w-checklist">${checklist}</ul></div></div></div>` : "";
 
   el.innerHTML = wrap(`
-    ${wHead("Home", `Welcome${ME && ME.display_name ? ", " + esc(ME.display_name.split(" ")[0]) : ""}. Here’s what to do next.`)}
-    <div class="w-next ${next.done ? "done" : ""}">
-      <div class="w-next-ic">${wic(next.ic)}</div>
-      <div class="w-grow"><h2>${esc(next.title)}</h2><p>${esc(next.desc)}</p></div>
-      <a class="btn primary" href="${next.href}">${esc(next.cta)}</a>
-    </div>
-
-    <div class="w-sec">
-      <div class="w-stats">
-        ${stat(contacts, "Contacts")}
-        ${stat(pending, "Need review")}
-        ${stat(sent, sentLabel)}
-        ${stat(replied, "Replied")}
-      </div>
-    </div>
-
-    <div class="w-sec">
-      <h2>${allDone ? "You’ve set everything up" : "Getting started"}</h2>
-      <div class="w-panel"><ul class="w-list">${checklist}</ul></div>
-    </div>
+    ${wHead(`${greet}${firstName ? ", " + esc(firstName) : ""}`, "Here’s where things stand, and what to do next.")}
+    ${hero}
+    ${metrics}
+    ${funnelCard}
+    ${campaignsCard}
+    ${gettingStarted}
   `);
 };
 NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home

@@ -312,6 +312,98 @@ body[data-ui="new"] .w-stat:last-child { border-right: 0; }
 body[data-ui="new"] .w-stat .n { font-size: 22px; font-weight: 680; letter-spacing: -.01em; }
 body[data-ui="new"] .w-stat .k { font-size: 12.5px; color: var(--w-ink-2); margin-top: 1px; }
 
+/* ===== Home ===== */
+/* Hero: the one next action, calm and clear (no gradients/glows). */
+body[data-ui="new"] .w-hero {
+  background: var(--w-panel); border: 1px solid var(--w-line);
+  border-left: 3px solid var(--w-accent);
+  border-radius: var(--w-radius); padding: 20px 22px; margin-bottom: 18px;
+  display: flex; align-items: center; gap: 18px;
+}
+body[data-ui="new"] .w-hero-ic {
+  width: 46px; height: 46px; flex: none; border-radius: 11px;
+  background: var(--w-accent-soft); color: var(--w-accent);
+  display: grid; place-items: center;
+}
+body[data-ui="new"] .w-hero-ic .ic { width: 23px; height: 23px; }
+body[data-ui="new"] .w-hero-eyebrow {
+  font-size: 11.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--w-accent); margin-bottom: 4px;
+}
+body[data-ui="new"] .w-hero-title { font-size: 18px; font-weight: 680; letter-spacing: -.01em; }
+body[data-ui="new"] .w-hero-desc { margin-top: 3px; color: var(--w-ink-2); font-size: 13.5px; }
+body[data-ui="new"] .w-hero-cta { flex: none; }
+body[data-ui="new"] .w-hero.done { border-left-color: var(--w-ok); }
+body[data-ui="new"] .w-hero.done .w-hero-ic { background: var(--w-ok-soft); color: var(--w-ok); }
+body[data-ui="new"] .w-hero.done .w-hero-eyebrow { color: var(--w-ok); }
+
+/* Metric cards — clickable, one accent line each. */
+body[data-ui="new"] .w-metrics {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px;
+}
+body[data-ui="new"] .w-metric {
+  display: flex; flex-direction: column; gap: 2px;
+  background: var(--w-panel); border: 1px solid var(--w-line); border-radius: var(--w-radius);
+  padding: 15px 16px; text-decoration: none; color: inherit;
+  transition: border-color .12s ease, transform .12s ease, box-shadow .12s ease;
+}
+body[data-ui="new"] .w-metric:hover {
+  border-color: var(--w-accent); transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(27,35,48,.06);
+}
+body[data-ui="new"] .w-metric-ic {
+  width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+  background: var(--w-subtle); color: var(--w-ink-3); margin-bottom: 6px;
+}
+body[data-ui="new"] .w-metric-ic .ic { width: 17px; height: 17px; }
+body[data-ui="new"] .w-metric-n { font-size: 24px; font-weight: 700; letter-spacing: -.02em; line-height: 1.1; }
+body[data-ui="new"] .w-metric-k { font-size: 12.5px; color: var(--w-ink-2); }
+body[data-ui="new"] .w-metric.warn .w-metric-ic { background: var(--w-warn-soft); color: var(--w-warn); }
+body[data-ui="new"] .w-metric.warn .w-metric-n { color: var(--w-warn); }
+body[data-ui="new"] .w-metric.ok .w-metric-ic { background: var(--w-ok-soft); color: var(--w-ok); }
+
+/* Thin progress / reply-rate meter. */
+body[data-ui="new"] .w-meter {
+  height: 8px; border-radius: 99px; background: var(--w-line-2); overflow: hidden;
+}
+body[data-ui="new"] .w-meter > span {
+  display: block; height: 100%; border-radius: 99px; background: var(--w-accent);
+  transition: width .4s ease;
+}
+body[data-ui="new"] .w-funnelstats {
+  display: flex; gap: 22px; margin-top: 13px; font-size: 13px; color: var(--w-ink-2); flex-wrap: wrap;
+}
+body[data-ui="new"] .w-funnelstats strong { color: var(--w-ink); font-weight: 680; }
+
+/* Campaigns at a glance. */
+body[data-ui="new"] .w-camplist { display: flex; flex-direction: column; }
+body[data-ui="new"] .w-camprow {
+  display: flex; align-items: center; gap: 12px; padding: 13px 16px;
+  text-decoration: none; color: inherit; border-bottom: 1px solid var(--w-line-2);
+}
+body[data-ui="new"] .w-camprow:last-child { border-bottom: 0; }
+body[data-ui="new"] .w-camprow:hover { background: var(--w-subtle); }
+body[data-ui="new"] .w-camprow-go { color: var(--w-ink-3); display: inline-flex; }
+body[data-ui="new"] .w-camprow-go .ic { width: 18px; height: 18px; }
+
+/* Getting-started checklist. */
+body[data-ui="new"] .w-checklist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+body[data-ui="new"] .w-check { display: flex; align-items: center; gap: 11px; }
+body[data-ui="new"] .w-check-box {
+  width: 22px; height: 22px; flex: none; border-radius: 6px;
+  border: 1.5px solid var(--w-line); display: grid; place-items: center; color: #fff;
+}
+body[data-ui="new"] .w-check.on .w-check-box { background: var(--w-ok); border-color: var(--w-ok); }
+body[data-ui="new"] .w-check-box .ic { width: 14px; height: 14px; stroke-width: 3; }
+body[data-ui="new"] .w-check a { color: var(--w-ink); text-decoration: none; font-size: 14px; }
+body[data-ui="new"] .w-check a:hover { color: var(--w-accent); }
+body[data-ui="new"] .w-check.on a { color: var(--w-ink-3); }
+
+@media (max-width: 720px) {
+  body[data-ui="new"] .w-metrics { grid-template-columns: repeat(2, 1fr); }
+  body[data-ui="new"] .w-hero { flex-wrap: wrap; }
+}
+
 /* ---- steps (campaign flow guide) ---- */
 body[data-ui="new"] .w-steps { display: flex; gap: 0; margin: 0 0 4px; }
 body[data-ui="new"] .w-step { flex: 1; display: flex; align-items: center; gap: 9px; padding: 10px 14px; }
