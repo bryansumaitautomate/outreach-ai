@@ -175,9 +175,22 @@ const CAMPAIGN_CHIP = {
 
 const views = {};
 const NAV_ALIAS = {company: "companies", contact: "contacts", campaign: "campaigns"};
+window.__navigate = navigate;
 function navigate() {
-  const hash = location.hash || "#/dashboard";
+  const storedMode = (window.OutreachUI && window.OutreachUI.mode)
+    ? window.OutreachUI.mode() : "legacy";
+  const hash = location.hash || (storedMode === "new" ? "#/home" : "#/dashboard");
   const [_, name, arg] = hash.split("/");
+  // In the new view, a route with no new renderer transparently renders the
+  // Legacy experience for that page (correctly styled) — the person's saved
+  // preference still stays "new". This preserves every existing link and keeps
+  // not-yet-migrated features reachable.
+  const renderMode = (storedMode === "new" && !(window.NV && window.NV[name]))
+    ? "legacy" : storedMode;
+  document.body.dataset.ui = renderMode;
+  if (window.OutreachUI && window.OutreachUI.syncChrome) {
+    window.OutreachUI.syncChrome(renderMode, storedMode);
+  }
   // Login is a standalone screen: hide the app chrome (sidebar + top-bar
   // actions) whenever we're on it or not yet signed in.
   document.body.classList.toggle("auth-only", name === "login" || !ME);
@@ -187,10 +200,14 @@ function navigate() {
     if (hash !== "#/login") { location.hash = "#/login"; return; }
   }
   if (ME && name === "login") {
-    location.hash = "#/dashboard";
+    location.hash = (storedMode === "new") ? "#/home" : "#/dashboard";
     return;
   }
-  const view = views[name] || views.dashboard;
+  // Resolve the renderer for the effective render mode.
+  let view = null;
+  if (renderMode === "new" && window.NV) view = window.NV[name];
+  if (!view) view = views[name];
+  if (!view) view = (renderMode === "new" && window.NV && window.NV.home) ? window.NV.home : views.dashboard;
   closeModal();
   const activeName = NAV_ALIAS[name] || name;
   $$(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.view === activeName));
@@ -1557,9 +1574,13 @@ function bindReviewCards(el) {
 async function refreshReviewBadge() {
   try {
     const d = await api("/api/messages?status=pending_approval");
+    const n = d.messages.length;
     const badge = $("#reviewBadge");
-    badge.hidden = !d.messages.length;
-    badge.textContent = d.messages.length;
+    if (badge) { badge.hidden = !n; badge.textContent = n; }
+    // New view keeps its own review count in the sidebar.
+    if (window.OutreachUI && window.OutreachUI.setReviewCount) {
+      window.OutreachUI.setReviewCount(n);
+    }
   } catch { /* ignore */ }
 }
 
@@ -2591,6 +2612,8 @@ async function refreshAiStatus() {
     } catch { /* ignore */ }
     await refreshAiStatus();
   }
+  // Now that the member is known, apply THEIR saved view choice (new/legacy).
+  if (window.OutreachUI && window.OutreachUI.refresh) window.OutreachUI.refresh();
   syncModeChip();
   syncUserChip();
   navigate();
