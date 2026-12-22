@@ -265,6 +265,9 @@ CATALOG = {
         "key_fields": [
             {"name": "api_key", "label": "API key", "placeholder": "re_…",
              "help": "Resend → API Keys → Create API Key (Full access)."}],
+        "verify_note": "On Resend's free tier you can only email your own "
+                       "verified address until the domain is verified — after "
+                       "that it opens up to anyone.",
         "steps": [
             "Create a free account at resend.com and confirm your email.",
             "Open API Keys → Create API Key with Full access, and copy it (re_…).",

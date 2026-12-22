@@ -2211,6 +2211,13 @@ function domainProviderModal(dom, catalog, secretsOk) {
           : `Add the records below at your DNS host, then click Re-check. ${esc(p.label)} verifies them on its side (minutes to a few hours).`}</div></div>
       <label class="w-label">DNS records to publish${cur.return_path_domain ? ` (Return-Path: ${esc(cur.return_path_domain)})` : ""}</label>
       ${recRows(cur.provider_records)}
+      ${(!verified && cur.provider_records && cur.provider_records.length) ? `
+        <div class="w-note" style="margin-top:12px"><div>
+          <strong>Adding these at GoDaddy (or most DNS hosts):</strong> enter only the <em>host</em> part of each Name
+          (e.g. <code>resend._domainkey</code>, <code>send</code>) — the host automatically appends your domain, so don’t type the full <code>…${esc(dom.domain)}</code>.
+          DNS changes take a few minutes to a couple of hours; click Re-check until it verifies.
+          ${p.verify_note ? `<br><span class="w-muted">${esc(p.verify_note)}</span>` : ""}
+        </div></div>` : ""}
       <p class="w-hint" style="margin-top:12px">From address for this domain: <code>${esc(cur.from_email || "—")}</code>${cur.from_name ? ` (${esc(cur.from_name)})` : ""}</p>
       <div class="modal-actions">
         <button class="btn" id="prov_disc">Disconnect</button>
