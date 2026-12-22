@@ -513,6 +513,13 @@ class Handler(BaseHTTPRequestHandler):
             # active workspace. Falls back to the member's own if access lapsed.
             models.set_actor(auth.active_workspace_for(self.conn, user))
 
+        chat = re.fullmatch(r"/api/assistant/threads(?:/([1-9][0-9]{0,17}))?", path)
+        if chat:
+            thread_id = int(chat[1]) if chat[1] else None
+            self._json(200, api.assistant_threads(self.conn, user["id"], self.command,
+                                                  thread_id, body))
+            return
+
         # ---- workspaces (own workspace + any you were added to) ----
         if path == "/api/workspaces" and self.command == "GET":
             from . import auth

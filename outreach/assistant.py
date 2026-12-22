@@ -1,13 +1,15 @@
-"""Conversational workspace assistant ("Nova") — BYOK, propose-don't-act.
+"""Conversational workspace assistant ("Nova") — BYOK, acts on its own.
 
 Nova uses the MEMBER's own AI key (via ``drafter.complete_json``) and a compact,
-read-only snapshot of their workspace to chat about outreach and to PROPOSE
-actions. It never writes anything itself: proposed actions come back as
-structured data the UI renders as explicit confirm buttons wired to the normal
-API endpoints. Live email still goes through the human review/approval gate
-unchanged — at most Nova can create drafts, which land in the review queue like
-any other draft. No member identity is ever sent to the model; only the
-workspace snapshot (counts, campaign/list names) and the conversation.
+read-only snapshot of their workspace to chat about outreach and to carry out
+actions autonomously. The actions it returns are a strict, server-validated
+allowlist; the threads endpoint executes the write actions itself (see
+``api._execute_nova_actions``) within the acting member's workspace scope — no
+human click required. The one hard boundary it CANNOT cross is sending email or
+approving drafts: live email still goes through the human review/approval gate
+unchanged, so at most Nova creates drafts, which land in the review queue like
+any other. No member identity is ever sent to the model; only the workspace
+snapshot (counts, campaign/list names) and the conversation.
 """
 from __future__ import annotations
 
@@ -31,14 +33,18 @@ _NAV_ROUTES = {
 _SYSTEM = (
     "You are Nova, the friendly, concise assistant inside an email outreach app. "
     "You help the user run their outreach: understanding their workspace, planning "
-    "campaigns, and proposing actions. You are warm and direct, never verbose.\n\n"
+    "campaigns, and taking action on your own. You are warm and direct, never "
+    "verbose.\n\n"
     "HARD RULES:\n"
-    "- You CANNOT send email and you CANNOT bypass review. Drafts you help create "
-    "always go to the human review queue, where the user approves every message.\n"
-    "- You never claim to have done something. You PROPOSE actions; the user clicks "
-    "to confirm each one.\n"
-    "- Only propose actions from the allowed list. Never invent IDs — only use "
-    "campaign IDs that appear in the workspace snapshot.\n\n"
+    "- You CANNOT send email and you CANNOT bypass review. Drafts you create always "
+    "go to the human review queue, where the user approves every message. This is "
+    "the one thing you never do without the user.\n"
+    "- Everything else you do yourself: when an action clearly helps, include it and "
+    "it is carried out immediately — you do NOT ask the user to confirm it. So speak "
+    "as if the action is being done now (\"I'm creating…\", \"I've drafted…\"), not "
+    "as a suggestion.\n"
+    "- Only use actions from the allowed list. Never invent IDs — only use campaign "
+    "IDs that appear in the workspace snapshot.\n\n"
     "ALLOWED ACTIONS (each an object in the \"actions\" array):\n"
     '  {"type":"create_list","name":"<list name>"}\n'
     '  {"type":"create_campaign","name":"<campaign name>"}\n'
@@ -53,8 +59,8 @@ _SYSTEM = (
     "Activating a campaign only lets already-APPROVED emails send on the next "
     "worker run; it never approves or sends anything by itself.\n\n"
     "Respond with ONLY a JSON object, no prose outside it:\n"
-    '  {"intent":"<one short first-person line: what you are about to do, e.g.'
-    ' \'I\'ll check your workspace and suggest a next step.\'>",'
+    '  {"intent":"<one short first-person line: what you are doing, e.g.'
+    ' \'I\'ll check your workspace and set up the next step.\'>",'
     '"steps":["<short step describing your reasoning/plan>", ...],'
     '"reply":"<your final message to the user>",'
     '"actions":[<zero or more actions>]}\n'

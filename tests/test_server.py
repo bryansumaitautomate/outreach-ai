@@ -1449,8 +1449,49 @@ class MailboxEndpointTest(ServerTestBase):
 
 
 class AssistantApiTest(ServerTestBase):
-    """Nova chat endpoint: gated on an AI key, validates input, and relays the
-    assistant's reply + proposed actions. The model is never called here."""
+    """Nova chat endpoint: gated on an AI key, validates input, and executes the
+    assistant's own write actions server-side. The model is never called here."""
+
+    def test_private_chat_history_and_autonomous_actions(self):
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        data = {"workspace": "member@example.com", "text": "First question"}
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.assistant.respond", return_value={
+                    "reply": "On it.", "steps": ["Checked"], "actions": [
+                        {"type": "create_list", "name": "VIPs"},
+                        {"type": "navigate", "href": "#/review", "label": "Review"}]
+                }) as respond:
+            status, chat, _, _ = self.post(path, data)
+            self.assertEqual(status, 200, chat)
+            url = f"{path}/{chat['id']}"
+            self.assertEqual(self.get(url)[1], chat)
+            self.assertEqual(self.get(path)[1]["threads"][0]["title"], data["text"])
+            # Nova carried out the write action itself — the list now exists, the
+            # reply reports it, and only the navigation action reaches the UI.
+            msg = chat["messages"][1]
+            self.assertEqual([a["type"] for a in msg["actions"]], ["navigate"])
+            self.assertIn("VIPs", msg["content"])
+            self.assertIn("VIPs", [l["name"] for l in self.get("/api/lists")[1]["lists"]])
+            # Optimistic-concurrency + workspace guards still hold.
+            self.assertEqual(self.post(url, dict(data, length=0))[0], 409)
+            self.assertEqual(self.post(url, dict(data, length=2, workspace="other"))[0], 409)
+            self.assertEqual(self.post(url, dict(data, length=2, text="Next"))[0], 200)
+            relayed = [m["content"] for m in respond.call_args.args[1]]
+            self.assertEqual(relayed[0], "First question")
+            self.assertEqual(relayed[-1], "Next")
+        self.assertEqual(self.request("PUT", url, {"title": "Renamed"})[0], 200)
+        self.assertEqual(self.get(url)[1]["title"], "Renamed")
+        original = self.cookie
+        _, _, headers, _ = self.post("/api/auth/register", {
+            "email": "other@example.com", "password": "test-password-123"})
+        self.cookie = self._cookie_from(headers)
+        self.assertEqual(self.get(path)[1]["threads"], [])
+        self.assertEqual(self.get(url)[0], 404)
+        self.assertEqual(self.request("DELETE", url)[0], 404)
+        self.cookie = original
+        self.assertEqual(self.request("DELETE", url)[0], 200)
+        self.assertEqual(self.get(path)[1]["threads"], [])
 
     def test_requires_ai_key(self):
         status, body, _, _ = self.post(

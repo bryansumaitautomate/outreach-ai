@@ -303,3 +303,13 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_mailboxes_owner ON mailboxes(owner_email);
+
+CREATE TABLE IF NOT EXISTS nova_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    messages TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nova_recent ON nova_threads(user_id, workspace, updated);

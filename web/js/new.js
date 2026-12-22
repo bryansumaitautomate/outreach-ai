@@ -501,49 +501,154 @@ NV.home = async (el) => {
 NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
 
 /* =====================================================================
-   Assistant — "Nova": BYOK chat that proposes actions (confirm-before-write).
-   Nova never sends email and never bypasses review; proposed actions render as
-   explicit buttons wired to the normal endpoints. Conversation is kept in
-   memory for the session only (not persisted).
+   Assistant — "Nova": BYOK chat that acts on its own. Write actions are carried
+   out server-side during the turn (api._execute_nova_actions); Nova still never
+   sends email and never bypasses review — drafts land in the Review queue.
+   Only navigation actions reach the UI, as links.
    ===================================================================== */
-let _novaMsgs = [];   // [{role:"user"|"assistant", content, actions?}]
-
 NV.assistant = async (el) => {
-  const head = wHead("Nova", "Your outreach assistant — ask a question or tell Nova what you want to do. Nova proposes; you confirm. It never sends email on its own.");
-
-  if (!AI_DRAFTING) {
-    el.innerHTML = wrap(`${head}
-      <div class="w-panel"><div class="w-panel-body">
-        ${emptyState("spark", "Connect your AI key to chat with Nova",
-          "Nova uses your own AI provider key (the same one that writes drafts). Add it in Settings — a free tier is available on several providers.",
-          '<a class="btn primary" href="#/settings">Open Settings</a>')}
-      </div></div>`);
-    return;
-  }
-
+  const path = "/api/assistant/threads";
+  const workspace = ME.workspace;
+  let threads = [], messages = [], current = null, busy = false;
+  const drafts = new Map();
   const intro = `<div class="nova-intro">
     <div class="nova-ava">${wic("spark")}</div>
-    <div><strong>Hi${ME && ME.display_name ? ", " + esc(ME.display_name.split(" ")[0]) : ""} — I'm Nova.</strong>
-      <p>Try: “How many contacts do I have?”, “Make a list called Warm leads”, “Create a campaign for design agencies”, or “Draft emails for my latest campaign”.</p></div></div>`;
+    <h2>What can I help you with?</h2>
+    <div class="nova-prompts">${["Summarize my campaigns", "Find contacts to follow up with", "Draft emails for my latest campaign"]
+      .map(t => `<button type="button" class="btn sm" data-prompt>${t}</button>`).join("")}</div></div>`;
 
-  el.innerHTML = wrap(`${head}
+  el.innerHTML = `<section class="nova-shell">
+    <aside class="nova-history" id="novaHistory" aria-label="Chat history">
+      <button class="btn primary" id="novaNew">＋ New chat</button>
+      <input type="search" id="novaSearch" placeholder="Search chats" aria-label="Search chat titles">
+      <strong>Recent chats</strong>
+      <div id="novaList"></div>
+    </aside>
     <div class="nova-chat">
-      <div class="nova-stream" id="novaStream">${_novaMsgs.length ? "" : intro}</div>
-      <form class="nova-input" id="novaForm" autocomplete="off">
-        <input type="text" id="novaText" placeholder="Message Nova…" aria-label="Message Nova">
-        <button class="nova-send" type="submit" id="novaSend" aria-label="Send">
+      <header class="nova-bar">
+        <button class="btn sm" id="novaToggle" aria-controls="novaHistory">History</button>
+        <strong id="novaTitle">Nova</strong>
+        <details class="nova-options" hidden>
+          <summary class="btn sm" aria-label="Chat options">•••</summary>
+          <div>
+            <button class="btn sm" id="novaRename">Rename</button>
+            <button class="btn sm danger" id="novaDelete">Delete</button>
+          </div>
+        </details>
+        <button class="btn sm" id="novaPlus" aria-label="New chat">＋</button>
+      </header>
+      <div class="nova-stream" id="novaStream" role="log" aria-label="Conversation">Loading chats…</div>
+      ${AI_DRAFTING ? `<form class="nova-input" id="novaForm" autocomplete="off">
+        <textarea rows="1" maxlength="4000" id="novaText" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
+        <button class="nova-send" type="submit" id="novaSend" aria-label="Send" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
         </button>
       </form>
-      <p class="nova-foot">Nova can read your workspace and propose actions. Every send still goes through Review — nothing is emailed without your approval.</p>
-    </div>`);
+      <p class="nova-foot">Shift + Enter for a new line · Emails require your approval in Review.</p>`
+      : '<a class="btn primary" href="#/ai">Connect your AI key to chat with Nova</a>'}
+    </div></section>`;
 
-  const stream = $("#novaStream");
+  const shell = $(".nova-shell", el);
+  const find = sel => $(sel, shell);
+  const stream = find("#novaStream"), input = find("#novaText");
+  const search = find("#novaSearch"), toggle = find("#novaToggle");
   const scroll = () => { stream.scrollTop = stream.scrollHeight; };
+  const compact = () => window.matchMedia?.("(max-width: 940px)").matches;
+  function historyOpen(open) {
+    find("#novaHistory").hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+  }
+  historyOpen(!compact());
+  toggle.onclick = () => historyOpen(find("#novaHistory").hidden);
+  const options = find(".nova-options");
+  shell.onclick = e => {
+    if (!e.target.closest("summary")) options.open = false;
+    if (compact() && e.target.closest(".nova-chat") && !toggle.contains(e.target)) historyOpen(false);
+  };
+  shell.onkeydown = e => {
+    if (e.key !== "Escape") return;
+    if (options.open) options.open = false;
+    else historyOpen(false);
+  };
+
+  function syncInput() {
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+    find("#novaSend").disabled = busy || !input.value.trim();
+  }
+
+  function lock(value) {
+    busy = value;
+    $$("button:not(#novaToggle):not(.nova-steps-head)", shell).forEach(b => b.disabled = value);
+    if (input) input.readOnly = value;
+    syncInput();
+  }
+
+  function paintList() {
+    const query = search.value.trim().toLowerCase();
+    const list = find("#novaList");
+    list.innerHTML = threads.filter(t => t.title.toLowerCase().includes(query)).map(t =>
+      `<button data-thread="${t.id}" aria-current="${t.id === current}" title="${esc(t.title)}">${esc(t.title)}</button>`
+    ).join("") || (query ? "No matches" : "Your chats will appear here.");
+    $$("[data-thread]", list).forEach(b => {
+      b.disabled = busy;
+      b.onclick = () => openChat(Number(b.dataset.thread));
+    });
+  }
+  search.oninput = paintList;
+
+  function show(chat) {
+    current = chat?.id || null;
+    messages = chat?.messages || [];
+    find("#novaTitle").textContent = chat?.title || "Nova";
+    options.hidden = !current;
+    if (input) input.value = drafts.get(current) || "";
+    paintList();
+    paintAll();
+    syncInput();
+  }
+
+  async function openChat(id) {
+    if (busy) return;
+    if (input) drafts.set(current, input.value);
+    if (compact()) historyOpen(false);
+    lock(true);
+    try {
+      show(id ? await api(path + "/" + id) : null);
+    } catch (e) { toast(e.message, "bad"); }
+    finally { lock(false); }
+    if (!compact() && shell.isConnected) input?.focus();
+  }
+
+  find("#novaNew").onclick = find("#novaPlus").onclick = () => openChat(null);
+  find("#novaRename").onclick = async () => {
+    const title = window.prompt("Chat title", find("#novaTitle").textContent)?.trim();
+    if (!title) return;
+    lock(true);
+    try {
+      await api(path + "/" + current, { method: "PUT", body: { title } });
+      threads.find(t => t.id === current).title = title;
+      find("#novaTitle").textContent = title;
+      paintList();
+    } catch (e) { toast(e.message, "bad"); }
+    finally { lock(false); }
+  };
+  find("#novaDelete").onclick = async () => {
+    if (!await confirmDialog("Permanently delete this chat?", { danger: true, confirmLabel: "Delete" })) return;
+    lock(true);
+    try {
+      await api(path + "/" + current, { method: "DELETE" });
+      threads = threads.filter(t => t.id !== current);
+      drafts.delete(current);
+      show(null);
+    } catch (e) { toast(e.message, "bad"); }
+    finally { lock(false); }
+  };
 
   const bubble = (m) => {
     const who = m.role === "user" ? "me" : "nova";
-    const acts = (m.actions && m.actions.length)
+    const acts = (m === messages[messages.length - 1] && m.actions && m.actions.length)
       ? `<div class="nova-acts">${m.actions.map((a, i) =>
           `<button class="btn sm" data-act="${i}">${esc(novaActLabel(a))}</button>`).join("")}</div>`
       : "";
@@ -568,13 +673,17 @@ NV.assistant = async (el) => {
   };
 
   const paintAll = () => {
-    stream.innerHTML = (_novaMsgs.length ? "" : intro) + _novaMsgs.map(bubble).join("");
+    stream.innerHTML = (messages.length ? "" : intro) + messages.map(bubble).join("");
+    $$("[data-prompt]", stream).forEach(b => {
+      if (!input) { b.remove(); return; }
+      b.onclick = () => { input.value = b.textContent; syncInput(); input.focus(); };
+    });
     $$(".nova-msg", stream).forEach((node, mi) => {
-      const m = _novaMsgs[mi];
+      const m = messages[mi];
       if (!m) return;
       // Action buttons.
       if (m.actions) $$("[data-act]", node).forEach((btn) => {
-        btn.addEventListener("click", () => runNovaAction(m.actions[parseInt(btn.dataset.act, 10)], btn));
+        btn.addEventListener("click", () => runNovaAction(m.actions[parseInt(btn.dataset.act, 10)]));
       });
       // Steps trace toggle.
       const head = node.querySelector(".nova-steps-head");
@@ -588,7 +697,7 @@ NV.assistant = async (el) => {
     });
     scroll();
   };
-  if (_novaMsgs.length) paintAll();
+
 
   const think = () => {
     const d = document.createElement("div");
@@ -598,87 +707,70 @@ NV.assistant = async (el) => {
     return d;
   };
 
+  async function saveTurn(body) {
+    const chat = await api(current ? path + "/" + current : path, {
+      body: { workspace, length: messages.length, ...body }, timeout: 90000
+    });
+    threads = [{id: chat.id, title: chat.title}, ...threads.filter(t => t.id !== chat.id)];
+    search.value = "";
+    if (body.text) drafts.delete(current);
+    else if (input) drafts.set(current, input.value);
+    show(chat);
+  }
+
   async function send(text) {
-    _novaMsgs.push({ role: "user", content: text });
-    paintAll();
-    const dots = think();
-    const payload = _novaMsgs.map((m) => ({ role: m.role, content: m.content }));
-    const t0 = Date.now();
+    lock(true);
+    input.value = "";
+    syncInput();
+    stream.querySelector(".nova-intro")?.remove();
+    stream.insertAdjacentHTML("beforeend", bubble({ role: "user", content: text }));
+    think();
     try {
-      const r = await api("/api/assistant/chat", { body: { messages: payload } });
-      dots.remove();
-      _novaMsgs.push({ role: "assistant", content: r.reply || "…",
-        intent: r.intent || "", steps: r.steps || [], actions: r.actions || [],
-        secs: Math.max(1, Math.round((Date.now() - t0) / 1000)) });
-      paintAll();
+      await saveTurn({text});
+      // Nova may have drafted emails into Review during the turn.
+      if (typeof refreshReviewBadge === "function") refreshReviewBadge();
     } catch (e) {
-      dots.remove();
-      _novaMsgs.push({ role: "assistant", content: `⚠️ ${e.message}`, actions: [] });
+      input.value = text;
       paintAll();
+      toast(e.message, "bad");
+    } finally {
+      lock(false);
+      if (shell.isConnected) input.focus();
     }
   }
 
-  // Execute a proposed action after an explicit confirm (for writes).
-  async function runNovaAction(a, btn) {
+  // Nova now carries out its own write actions server-side (see
+  // api._execute_nova_actions) — the only actions that reach the UI are
+  // navigation links, which move the user and so stay a click.
+  function runNovaAction(a) {
     if (!a) return;
-    try {
-      if (a.type === "navigate") { location.hash = a.href; return; }
-      if (a.type === "create_list") {
-        if (!(await confirmDialog(`Create a contact list called “${a.name}”?`, { confirmLabel: "Create list" }))) return;
-        const r = await api("/api/lists", { body: { name: a.name } });
-        novaSystem(`Created the list “${a.name}”.`);
-        toast("List created", "ok");
-      } else if (a.type === "create_campaign") {
-        if (!(await confirmDialog(`Create a campaign called “${a.name}”?`, { confirmLabel: "Create campaign" }))) return;
-        const r = await api("/api/campaigns", { body: { name: a.name } });
-        toast("Campaign created", "ok");
-        location.hash = `#/campaign/${r.id}`;
-      } else if (a.type === "generate_drafts") {
-        if (!(await confirmDialog(`Create drafts for “${a.campaign_name}”? They go to Review for your approval — nothing is sent.`, { confirmLabel: "Create drafts" }))) return;
-        const r = await api(`/api/campaigns/${a.campaign_id}/review`, { body: {} });
-        const made = r.drafted || 0;
-        novaSystem(made ? `Created ${made} draft${made > 1 ? "s" : ""} for “${a.campaign_name}” — they're waiting in Review.` : `No new drafts for “${a.campaign_name}” (everyone eligible already has one).`);
-        toast("Drafts updated", "ok");
-        if (typeof refreshReviewBadge === "function") refreshReviewBadge();
-      } else if (a.type === "set_campaign_from") {
-        if (!(await confirmDialog(`Set the sender for “${a.campaign_name}” to ${a.from_name ? a.from_name + " <" + a.from_email + ">" : a.from_email}?`, { confirmLabel: "Update sender" }))) return;
-        const r = await api(`/api/campaigns/${a.campaign_id}`, { method: "PUT", body: { from_email: a.from_email, from_name: a.from_name || "" } });
-        novaSystem(`Set the sender for “${a.campaign_name}” to ${a.from_email}.` + (r && r.sender_warning ? ` Heads up: ${r.sender_warning}` : ""));
-        toast("Sender updated", "ok");
-      } else if (a.type === "set_campaign_status") {
-        const verb = a.status === "active" ? "Activate" : "Pause";
-        const note = a.status === "active" ? " Approved emails will then send on the next worker run — each was still approved by you in Review." : "";
-        if (!(await confirmDialog(`${verb} “${a.campaign_name}”?${note}`, { confirmLabel: verb }))) return;
-        await api(`/api/campaigns/${a.campaign_id}`, { method: "PUT", body: { status: a.status } });
-        novaSystem(`${a.status === "active" ? "Activated" : "Paused"} “${a.campaign_name}”.`);
-        toast(a.status === "active" ? "Campaign activated" : "Campaign paused", "ok");
-      } else if (a.type === "find_people") {
-        location.hash = `#/company/${a.company_id}`;
-        return;
-      } else if (a.type === "suppress_address") {
-        if (!(await confirmDialog(`Add ${a.email} to your suppression list? It will never be emailed.`, { confirmLabel: "Suppress", danger: true }))) return;
-        await api("/api/suppressions", { body: { email: a.email } });
-        novaSystem(`${a.email} is now suppressed — it will never be emailed.`);
-        toast("Address suppressed", "ok");
+    if (a.type === "navigate") { location.hash = a.href; return; }
+    if (a.type === "find_people") { location.hash = `#/company/${a.company_id}`; return; }
+  }
+
+  if (input) {
+    const form = find("#novaForm");
+    input.oninput = syncInput;
+    input.onkeydown = e => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        form.requestSubmit();
       }
-      if (btn) { btn.disabled = true; btn.textContent = "Done ✓"; }
-    } catch (e) { toast(e.message, "bad"); }
+    };
+    form.onsubmit = e => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!busy && text) send(text);
+    };
   }
-
-  // Record what just happened as a user-visible turn and let Nova react.
-  function novaSystem(note) {
-    _novaMsgs.push({ role: "assistant", content: note, actions: [] });
-    paintAll();
-  }
-
-  $("#novaForm").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const t = $("#novaText").value.trim();
-    if (!t) return;
-    $("#novaText").value = "";
-    send(t);
-  });
-  $("#novaText").focus();
+  lock(true);
+  try {
+    threads = (await api(path)).threads || [];
+    show(threads.length ? await api(path + "/" + threads[0].id) : null);
+  } catch (e) {
+    show(null);
+    toast("Could not load chat history. " + e.message, "bad");
+  } finally { lock(false); }
 };
 
 // Render Nova text safely: escape first, then allow **bold** and line breaks.

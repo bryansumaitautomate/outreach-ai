@@ -26,6 +26,7 @@ class ApiError(Exception):
 # ---- validation helpers ---------------------------------------------------
 
 LIMITS = {
+    "nova_text": 4000,
     "name": 200, "first_name": 100, "last_name": 100, "title": 200,
     "email": 254, "phone": 60, "linkedin": 300, "location": 200,
     "domain": 253, "industry": 100, "size": 50, "website": 300,
@@ -845,10 +846,146 @@ def enrich_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
+def _execute_nova_actions(conn, actions):
+    """Nova acts on its own: perform each proposed WRITE action now, server-side,
+    inside the acting member's workspace scope — no human click required.
+
+    The human review/approval/send gate is deliberately untouched: nothing here
+    sends email or approves a draft. The riskiest things Nova can do are create a
+    draft (which lands in Review like any other) or activate a campaign (which
+    only lets ALREADY-approved emails send on the next worker run). Navigation
+    actions move the user rather than write, so they are handed back to the UI as
+    links instead of being executed. Returns (notes, nav_actions)."""
+    notes, nav = [], []
+    for a in actions:
+        t = a.get("type")
+        try:
+            if t in ("navigate", "find_people"):
+                nav.append(a)
+                continue
+            if t == "create_list":
+                list_create(conn, {}, {"name": a["name"]})
+                notes.append(f"Created the list \u201c{a['name']}\u201d.")
+            elif t == "create_campaign":
+                campaign_create(conn, {}, {"name": a["name"]})
+                notes.append(f"Created the campaign \u201c{a['name']}\u201d.")
+            elif t == "generate_drafts":
+                _, r = campaign_review(conn, {}, {}, a["campaign_id"])
+                made = r.get("drafted", 0)
+                notes.append(
+                    f"Drafted {made} email{'s' if made != 1 else ''} for "
+                    f"\u201c{a['campaign_name']}\u201d \u2014 waiting for your "
+                    f"approval in Review." if made else
+                    f"\u201c{a['campaign_name']}\u201d already has drafts for "
+                    f"everyone eligible \u2014 they're in Review.")
+            elif t == "set_campaign_from":
+                campaign_update(conn, {}, {"from_email": a["from_email"],
+                                           "from_name": a.get("from_name", "")},
+                                a["campaign_id"])
+                notes.append(f"Set the sender for \u201c{a['campaign_name']}\u201d "
+                             f"to {a['from_email']}.")
+            elif t == "set_campaign_status":
+                campaign_update(conn, {}, {"status": a["status"]}, a["campaign_id"])
+                notes.append(
+                    (f"Activated \u201c{a['campaign_name']}\u201d. Approved emails "
+                     f"will send on the next worker run \u2014 each was still "
+                     f"approved by you in Review.") if a["status"] == "active"
+                    else f"Paused \u201c{a['campaign_name']}\u201d.")
+            elif t == "suppress_address":
+                suppressions_create(conn, {}, {"email": a["email"], "reason": "nova"})
+                notes.append(f"{a['email']} is now suppressed \u2014 it will never "
+                             f"be emailed.")
+        except ApiError as e:
+            notes.append(f"Couldn't complete that step: {e.message}")
+        except Exception as e:  # keep one bad action from sinking the whole turn
+            notes.append(f"Couldn't complete that step: {e}")
+    return notes, nav
+
+
+def assistant_threads(conn, user_id, method, thread_id, body):
+    """Keep Nova conversations private even between members of one workspace."""
+    from time import monotonic
+
+    scope = (user_id, models.current_actor())
+    where = " WHERE user_id=? AND workspace=? AND id=?"
+    key = (*scope, thread_id)
+    if method == "GET" and thread_id is None:
+        rows = conn.execute(
+            "SELECT id,title,updated FROM nova_threads WHERE user_id=? AND workspace=? "
+            "ORDER BY updated DESC,id DESC", scope)
+        return {"threads": [dict(row) for row in rows.fetchall()]}
+
+    messages = []
+    if thread_id is not None:
+        row = conn.execute("SELECT title,messages FROM nova_threads" + where, key).fetchone()
+        if not row:
+            raise ApiError(404, "Chat not found")
+        title = row["title"]
+        messages = json.loads(row["messages"])
+        if method == "GET":
+            return {"id": thread_id, "title": title, "messages": messages}
+        if method == "DELETE":
+            conn.execute("DELETE FROM nova_threads" + where, key)
+            conn.commit()
+            return {"ok": True}
+        if method == "PUT":
+            title = req_str(body, "title")
+            conn.execute("UPDATE nova_threads SET title=?" + where, (title, *key))
+            conn.commit()
+            return {"title": title}
+        if body.get("length") != len(messages):
+            raise ApiError(409, "Chat changed in another tab. Reopen it to continue.")
+    if method != "POST":
+        raise ApiError(405, "Unsupported chat operation")
+    if body.get("workspace") != scope[1]:
+        raise ApiError(409, "Workspace changed. Reload before continuing.")
+
+    if thread_id and "action" in body:
+        index = opt_int(body, "action")
+        actions = messages[-1].get("actions", [])
+        if index is None or index >= len(actions):
+            raise ApiError(400, "Invalid action")
+        messages[-1]["actions"] = []
+        messages.append({"role": "assistant", "content": req_str(body, "note", max_key="notes")})
+    else:
+        text = req_str(body, "text", max_key="nova_text")
+        if not thread_id:
+            title = " ".join(text.split())[:72]
+        messages.append({"role": "user", "content": text})
+        start = monotonic()
+        _, result = assistant_chat(conn, {}, {"messages": messages[-20:]})
+        # Nova executes its own write actions now — no confirm button. Navigation
+        # actions stay as links for the UI. The review/approval/send gate is intact.
+        notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
+        reply = result.get("reply") or "…"
+        if notes:
+            reply = (reply + "\n\n" + "\n".join("\u2022 " + n for n in notes)).strip()
+        messages.append({"role": "assistant", "content": reply,
+                         "intent": result.get("intent"), "steps": result.get("steps") or [],
+                         "actions": nav_actions,
+                         "secs": max(1, round(monotonic() - start))})
+
+    data = json.dumps(messages)
+    updated = datetime.now(timezone.utc).isoformat()
+    if thread_id is None:
+        thread_id = conn.execute(
+            "INSERT INTO nova_threads(user_id,workspace,title,messages,updated) VALUES(?,?,?,?,?)",
+            (*scope, title, data, updated)).lastrowid
+    else:
+        changed = conn.execute("UPDATE nova_threads SET messages=?,updated=?" + where +
+                               " AND messages=?", (data, updated, *key, row["messages"]))
+        conn.commit()
+        if not changed.rowcount:
+            raise ApiError(409, "Chat changed. Reopen it to continue.")
+    conn.commit()
+    return {"id": thread_id, "title": title, "messages": messages}
+
+
 def assistant_chat(conn, params, body):
     """Nova, the workspace assistant: BYOK chat that returns a reply plus
-    validated PROPOSED actions (the UI confirms each before any write). Live
-    sending still goes through the human review gate — the assistant can't send."""
+    validated actions. The threads endpoint carries out the write actions itself
+    (api._execute_nova_actions) — no confirm step. Live sending still goes through
+    the human review gate, so the assistant can draft but never send or approve."""
     from . import assistant, drafter
     msgs = body.get("messages")
     if not isinstance(msgs, list) or not msgs:
@@ -864,7 +1001,7 @@ def assistant_chat(conn, params, body):
     if not clean:
         raise ApiError(400, "no message content")
     if not drafter.is_enabled(conn):
-        raise ApiError(400, "add your AI key in Settings to chat with the assistant")
+        raise ApiError(400, "add your AI key in AI setup to chat with the assistant")
     try:
         return 200, assistant.respond(conn, clean)
     except drafter.DraftError as e:
