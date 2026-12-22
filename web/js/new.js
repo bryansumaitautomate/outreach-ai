@@ -2254,13 +2254,15 @@ function domainProviderModal(dom, catalog, secretsOk) {
       <div class="w-provform">
         ${(p.key_fields || []).map((f) => `
           <label class="w-label">${esc(f.label)}</label>
-          <input type="password" data-pk="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" autocomplete="off">
+          <input type="password" data-pk="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}"
+            autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false"
+            data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">
           ${f.help ? `<p class="w-hint">${esc(f.help)}</p>` : ""}`).join("")}
         ${p.needs_region ? `<label class="w-label">Region</label>
           <select data-pk="region" style="width:auto">${(p.regions || []).map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("")}</select>` : ""}
         <label class="w-label">From address on this domain</label>
-        <input type="email" id="prov_from" placeholder="you@${esc(dom.domain)}">
-        <input type="text" id="prov_fromname" placeholder="From name (optional)">
+        <input type="email" id="prov_from" placeholder="you@${esc(dom.domain)}" autocomplete="off" data-1p-ignore data-lpignore="true">
+        <input type="text" id="prov_fromname" placeholder="From name (optional)" autocomplete="off">
       </div>
       <div class="modal-actions">
         <button class="btn" id="prov_back2">Back</button>
