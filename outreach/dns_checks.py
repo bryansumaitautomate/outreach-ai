@@ -188,3 +188,116 @@ def domain_health(domain: str, timeout: float = _DEFAULT_TIMEOUT) -> dict:
         out["dmarc"] = {"found": False, "error": str(e)}
 
     return out
+
+
+# --------------------------------------------------------------------------
+# DNS-over-HTTPS fallback (stdlib only). dnspython is optional and absent on
+# many serverless hosts (e.g. Vercel), so domain VERIFICATION uses DoH when
+# dnspython is not importable. Fixed, trusted resolver host (no SSRF surface);
+# read-only TXT/MX queries; sends no mail.
+# --------------------------------------------------------------------------
+_DOH_URL = "https://dns.google/resolve"
+_DOH_RTYPE = {"A": 1, "MX": 15, "TXT": 16, "AAAA": 28}
+
+
+def _doh_answers(name: str, rtype: str, timeout: float) -> list[str]:
+    import json
+    import urllib.parse
+    import urllib.request
+    url = _DOH_URL + "?" + urllib.parse.urlencode({"name": name, "type": rtype})
+    req = urllib.request.Request(url, headers={
+        "accept": "application/dns-json", "user-agent": "outreach-dns/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec - fixed host
+        data = json.loads(resp.read(1_000_000).decode("utf-8", "replace"))
+    want = _DOH_RTYPE.get(rtype)
+    return [a.get("data", "") for a in (data.get("Answer") or [])
+            if a.get("type") == want]
+
+
+def _txt_doh(name: str, timeout: float) -> list[str]:
+    import re
+    out = []
+    for a in _doh_answers(name, "TXT", timeout):
+        parts = re.findall(r'"([^"]*)"', a)   # DoH returns quoted, possibly split
+        out.append("".join(parts) if parts else a.strip().strip('"'))
+    return out
+
+
+def _mx_doh(name: str, timeout: float) -> list[tuple[int, str]]:
+    res = []
+    for a in _doh_answers(name, "MX", timeout):   # e.g. "10 mail.example.com."
+        bits = a.split()
+        if len(bits) == 2:
+            try:
+                res.append((int(bits[0]), bits[1].rstrip(".").lower()))
+            except ValueError:
+                pass
+    return sorted(res)
+
+
+def verify_domain(domain: str, dkim_selector: str | None = None,
+                  timeout: float = _DEFAULT_TIMEOUT) -> dict:
+    """Check what is actually published in DNS for a sending domain and judge
+    whether it is 'connected'. Uses dnspython if present, else DNS-over-HTTPS
+    (stdlib) so it works on hosts without dnspython. Read-only.
+
+    connected = SPF present AND DMARC present (and, when a DKIM selector is
+    known, its record present too). DKIM without a selector can't be probed.
+    """
+    d = _domain_of(domain)
+    if not d:
+        return {"checked": False, "reason": "no_domain", "connected": False}
+    use_dp = available()
+    via = "dnspython" if use_dp else "doh"
+
+    def _txt(n):
+        return resolve_txt(n, timeout) if use_dp else _txt_doh(n, timeout)
+
+    def _mx(n):
+        return resolve_mx(n, timeout) if use_dp else _mx_doh(n, timeout)
+
+    out: dict = {"checked": True, "domain": d, "via": via}
+    try:
+        mx = _mx(d)
+        out["mx"] = {"found": bool(mx), "hosts": [h for _, h in mx]}
+    except Exception as e:  # noqa: BLE001 - any lookup failure is advisory
+        out["mx"] = {"found": False, "error": str(e)}
+    try:
+        txts = _txt(d)
+        spf = next((t for t in txts if t.lower().startswith("v=spf1")), None)
+        out["spf"] = {"found": spf is not None, "value": spf,
+                      "note": None if spf else "No SPF (v=spf1) record at the domain root."}
+    except Exception as e:  # noqa: BLE001
+        out["spf"] = {"found": False, "error": str(e)}
+    try:
+        dtxts = _txt(f"_dmarc.{d}")
+        dmarc = next((t for t in dtxts if t.lower().startswith("v=dmarc1")), None)
+        policy = None
+        if dmarc:
+            for part in dmarc.split(";"):
+                part = part.strip()
+                if part.lower().startswith("p="):
+                    policy = part[2:].strip().lower()
+                    break
+        out["dmarc"] = {"found": dmarc is not None, "value": dmarc, "policy": policy,
+                        "note": None if dmarc else "No DMARC record at _dmarc."}
+    except Exception as e:  # noqa: BLE001
+        out["dmarc"] = {"found": False, "error": str(e)}
+
+    dkim_sel = (dkim_selector or "").strip().strip(".")
+    if dkim_sel:
+        try:
+            ktxts = _txt(f"{dkim_sel}._domainkey.{d}")
+            dkim = next((t for t in ktxts
+                         if "v=dkim1" in t.lower() or "p=" in t.lower()), None)
+            out["dkim"] = {"found": dkim is not None, "selector": dkim_sel,
+                           "value": dkim,
+                           "note": None if dkim else "No DKIM TXT at that selector."}
+        except Exception as e:  # noqa: BLE001
+            out["dkim"] = {"found": False, "selector": dkim_sel, "error": str(e)}
+
+    spf_ok = bool(out.get("spf", {}).get("found"))
+    dmarc_ok = bool(out.get("dmarc", {}).get("found"))
+    dkim_ok = (not dkim_sel) or bool(out.get("dkim", {}).get("found"))
+    out["connected"] = spf_ok and dmarc_ok and dkim_ok
+    return out

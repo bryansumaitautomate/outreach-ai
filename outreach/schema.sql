@@ -168,6 +168,10 @@ CREATE TABLE IF NOT EXISTS sending_domains (
     domain      TEXT NOT NULL UNIQUE,
     role        TEXT NOT NULL DEFAULT 'sending',
     notes       TEXT,
+    owner_email TEXT,
+    dkim_selector TEXT,
+    verified_at TEXT,
+    last_checked_at TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

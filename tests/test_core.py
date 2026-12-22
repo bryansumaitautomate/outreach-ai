@@ -3615,5 +3615,64 @@ class AttributionTest(unittest.TestCase):
             "bob@example.com")
 
 
+class DnsVerifyDohTest(unittest.TestCase):
+    """verify_domain via the DNS-over-HTTPS fallback (no dnspython, no network):
+    parse quoted/split TXT, pick SPF/DMARC/DKIM, and judge 'connected'."""
+
+    def setUp(self):
+        from outreach import dns_checks
+        self.dc = dns_checks
+        self._avail, self._doh = dns_checks.available, dns_checks._doh_answers
+        dns_checks.available = lambda: False  # force the DoH path
+
+    def tearDown(self):
+        self.dc.available, self.dc._doh_answers = self._avail, self._doh
+
+    def _stub(self, table):
+        def fake(name, rtype, timeout):
+            return table.get((name, rtype), [])
+        self.dc._doh_answers = fake
+
+    def test_connected_when_spf_and_dmarc_present(self):
+        self._stub({
+            ("example.com", "TXT"): ['"v=spf1 include:_spf.google.com -all"'],
+            ("_dmarc.example.com", "TXT"): ['"v=DMARC1; p=none; rua=mailto:r@example.com"'],
+            ("example.com", "MX"): ["10 mail.example.com."],
+        })
+        r = self.dc.verify_domain("example.com")
+        self.assertTrue(r["spf"]["found"])
+        self.assertTrue(r["dmarc"]["found"])
+        self.assertEqual(r["dmarc"]["policy"], "none")
+        self.assertEqual(r["mx"]["hosts"], ["mail.example.com"])
+        self.assertTrue(r["connected"])
+
+    def test_not_connected_without_dmarc(self):
+        self._stub({("example.com", "TXT"): ['"v=spf1 -all"']})
+        r = self.dc.verify_domain("example.com")
+        self.assertTrue(r["spf"]["found"])
+        self.assertFalse(r["dmarc"]["found"])
+        self.assertFalse(r["connected"])
+
+    def test_dkim_selector_required_when_given(self):
+        self._stub({
+            ("example.com", "TXT"): ['"v=spf1 -all"'],
+            ("_dmarc.example.com", "TXT"): ['"v=DMARC1; p=quarantine"'],
+            # split TXT (DKIM keys often span multiple quoted strings)
+            ("s1._domainkey.example.com", "TXT"): ['"v=DKIM1; k=rsa; " "p=ABC123"'],
+        })
+        r = self.dc.verify_domain("example.com", dkim_selector="s1")
+        self.assertTrue(r["dkim"]["found"])
+        self.assertIn("p=ABC123", r["dkim"]["value"])
+        self.assertTrue(r["connected"])
+        # Same records but selector with no DKIM published => not connected.
+        self._stub({
+            ("example.com", "TXT"): ['"v=spf1 -all"'],
+            ("_dmarc.example.com", "TXT"): ['"v=DMARC1; p=quarantine"'],
+        })
+        r = self.dc.verify_domain("example.com", dkim_selector="missing")
+        self.assertFalse(r["dkim"]["found"])
+        self.assertFalse(r["connected"])
+
+
 if __name__ == "__main__":
     unittest.main()

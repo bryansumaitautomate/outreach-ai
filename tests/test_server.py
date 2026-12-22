@@ -904,6 +904,47 @@ class WorkspacesApiTest(ServerTestBase):
         self.assertNotIn("owned@target.example", [c["email"] for c in body["contacts"]])
 
 
+class DomainVerifyTest(ServerTestBase):
+    """Connecting a sending domain: a live DNS check (stubbed here) flips the
+    saved domain to verified, and a later failing check un-verifies it."""
+
+    def test_verify_sets_and_clears(self):
+        from outreach import dns_checks
+        status, _, _, _ = self.post("/api/domains",
+                                    body={"domain": "mail.example.com", "role": "sending"})
+        self.assertEqual(status, 200)
+        status, body, _, _ = self.get("/api/domains")
+        dom = body["domains"][0]
+        self.assertIsNone(dom.get("verified_at"))
+
+        saved = dns_checks.verify_domain
+        try:
+            dns_checks.verify_domain = lambda d, dkim_selector=None, timeout=5.0: {
+                "checked": True, "domain": d, "via": "test", "connected": True,
+                "spf": {"found": True, "value": "v=spf1 -all"},
+                "dmarc": {"found": True, "value": "v=DMARC1; p=none"},
+                "mx": {"found": True, "hosts": ["mx.example.com"]}}
+            status, body, _, _ = self.post(f"/api/domains/{dom['id']}/verify", body={})
+            self.assertEqual(status, 200)
+            self.assertTrue(body["connected"])
+            self.assertTrue(body["verified_at"])
+            status, body, _, _ = self.get("/api/domains")
+            self.assertTrue(body["domains"][0]["verified_at"])
+
+            # A later failing check clears the verified stamp (honest status).
+            dns_checks.verify_domain = lambda d, dkim_selector=None, timeout=5.0: {
+                "checked": True, "domain": d, "via": "test", "connected": False,
+                "spf": {"found": False}, "dmarc": {"found": False},
+                "mx": {"found": False}}
+            status, body, _, _ = self.post(f"/api/domains/{dom['id']}/verify", body={})
+            self.assertFalse(body["connected"])
+            self.assertIsNone(body["verified_at"])
+            status, body, _, _ = self.get("/api/domains")
+            self.assertIsNone(body["domains"][0]["verified_at"])
+        finally:
+            dns_checks.verify_domain = saved
+
+
 class PublicModeTest(ServerTestBase):
     """Hosted mode (OUTREACH_PUBLIC): the loopback-only Host restriction is
     relaxed and the CSRF guard becomes a strict same-origin check. Default

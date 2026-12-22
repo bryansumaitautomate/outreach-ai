@@ -269,6 +269,21 @@ def _m14_workspaces(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN active_workspace TEXT")
 
 
+def _m15_domain_verification(conn: sqlite3.Connection) -> None:
+    """Sending-domain verification + per-workspace ownership: remember which
+    workspace owns a domain, its DKIM selector, and when its DNS records were
+    last checked / verified. Additive."""
+    cols = _table_columns(conn, "sending_domains")
+    if "owner_email" not in cols:
+        conn.execute("ALTER TABLE sending_domains ADD COLUMN owner_email TEXT")
+    if "dkim_selector" not in cols:
+        conn.execute("ALTER TABLE sending_domains ADD COLUMN dkim_selector TEXT")
+    if "verified_at" not in cols:
+        conn.execute("ALTER TABLE sending_domains ADD COLUMN verified_at TEXT")
+    if "last_checked_at" not in cols:
+        conn.execute("ALTER TABLE sending_domains ADD COLUMN last_checked_at TEXT")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -284,6 +299,7 @@ MIGRATIONS = [
     (12, "enrich_keys", _m12_enrich_keys),
     (13, "contact_lists", _m13_contact_lists),
     (14, "workspaces", _m14_workspaces),
+    (15, "domain_verification", _m15_domain_verification),
 ]
 
 

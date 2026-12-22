@@ -147,6 +147,8 @@ const WICN = {
   folder: '<path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>',
   grip: '<circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/>',
   lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
+  home: '<path d="M3 11l9-7 9 7M5 10v10h5v-6h4v6h5V10"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
 };
 function wic(name, cls = "ic") {
   return `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${WICN[name] || ""}</svg>`;
@@ -2062,23 +2064,28 @@ async function memberEditForm(id, prefetched) {
 NV.domain = async (el) => {
   const data = await api("/api/domains").catch(() => ({ domains: [] }));
   const saved = data.domains || [];
+  const statusCell = (d) => d.verified_at
+    ? `<span class="w-status sent">connected</span><div class="w-li-sub">checked ${esc(fmtWhen(d.last_checked_at || d.verified_at))}</div>`
+    : `<span class="w-status neutral">not verified</span>`;
   const rows = saved.map((d) => `
-    <tr><td style="font-family:var(--w-mono)">${esc(d.domain)}</td>
+    <tr data-domrow="${d.id}"><td style="font-family:var(--w-mono)">${esc(d.domain)}</td>
       <td><span class="w-status ${d.role === "sending" ? "review" : "neutral"}">${esc(d.role)}</span></td>
-      <td class="w-muted">${esc(fmtWhen(d.created_at))}</td>
-      <td><button class="btn sm" data-del-domain="${d.id}">Remove</button></td></tr>`).join("")
+      <td>${statusCell(d)}</td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm primary" data-verify="${d.id}" data-domain="${esc(d.domain)}">Check DNS</button>
+        <button class="btn sm ghost" data-del-domain="${d.id}">Remove</button></td></tr>`).join("")
     || `<tr><td colspan="4" class="w-muted" style="padding:20px">No domains saved yet.</td></tr>`;
   el.innerHTML = wrap(`
-    ${wHead("Sending domain", "Save the domains you send from and get SPF / DKIM / DMARC guidance for each — better deliverability.")}
+    ${wHead("Sending domain", "Save the domains you send from, generate SPF / DKIM / DMARC records, then connect them by checking those records are live in DNS.")}
     <div class="w-panel"><div class="w-panel-head"><h2>Your domains</h2></div>
-      <div class="w-panel-body flush"><table class="w-table"><thead><tr><th>Domain</th><th>Role</th><th>Added</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="w-panel-body flush"><table class="w-table"><thead><tr><th>Domain</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="w-panel-body">
         <label class="w-label">Add a domain</label>
         <div class="w-row wrap">
-          <input type="text" id="dm_domain" placeholder="example.com" style="max-width:260px">
+          <input type="text" id="dm_domain" placeholder="example.com" style="max-width:220px">
           <select id="dm_role" style="width:auto"><option value="sending">sending domain</option><option value="email">email domain</option></select>
+          <input type="text" id="dm_selector" placeholder="DKIM selector (optional)" style="max-width:190px">
           <button class="btn primary sm" id="dm_add">Save domain</button></div>
-        <p class="w-hint">Syntactically validated only — saving does not verify ownership.</p></div></div>
+        <p class="w-hint">“Check DNS” connects a domain by confirming its SPF &amp; DMARC (and DKIM, if you give the selector) are published. Add the records below first, then check.</p></div></div>
     <div class="w-panel"><div class="w-panel-head"><h2>DNS record guidance</h2></div><div class="w-panel-body">
       <div class="w-row wrap">
         <input type="text" id="dr_domain" placeholder="example.com" style="max-width:220px" list="dm_saved">
@@ -2091,10 +2098,24 @@ NV.domain = async (el) => {
         <button class="btn primary sm" id="dr_go">Generate records</button></div>
       <div id="dr_out"></div></div></div>`);
   $("#dm_add").addEventListener("click", async () => {
-    try { await api("/api/domains", { body: { domain: $("#dm_domain").value.trim(), role: $("#dm_role").value } });
+    try { await api("/api/domains", { body: { domain: $("#dm_domain").value.trim(), role: $("#dm_role").value,
+        dkim_selector: $("#dm_selector").value.trim() || undefined } });
       toast("Domain saved", "ok"); navigate(); }
     catch (e) { toast(e.message, "bad"); }
   });
+  $$("[data-verify]", el).forEach((b) => b.addEventListener("click", async () => {
+    const label = b.textContent; b.disabled = true; b.textContent = "Checking…";
+    try {
+      const r = await api(`/api/domains/${b.dataset.verify}/verify`, { body: {} });
+      // Update this row's status badge in place (no full re-render — keeps the modal).
+      const row = el.querySelector(`tr[data-domrow="${b.dataset.verify}"]`);
+      if (row && row.children[2]) row.children[2].innerHTML = r.connected
+        ? `<span class="w-status sent">connected</span>`
+        : `<span class="w-status neutral">not verified</span>`;
+      domainVerifyModal(b.dataset.domain, r);
+    } catch (e) { toast(e.message, "bad"); }
+    finally { b.disabled = false; b.textContent = label; }
+  }));
   $$("[data-del-domain]", el).forEach((b) => b.addEventListener("click", async () => {
     if (!(await confirmDialog("Remove this sending domain?", { title: "Remove domain", confirmLabel: "Remove", danger: true }))) return;
     try { await api(`/api/domains/${b.dataset.delDomain}`, { method: "DELETE" }); toast("Removed"); navigate(); }
@@ -2118,3 +2139,29 @@ NV.domain = async (el) => {
     } catch (e) { toast(e.message, "bad"); }
   });
 };
+function domainVerifyModal(domain, r) {
+  const line = (label, obj, needed = true) => {
+    if (!obj) return "";
+    const ok = !!obj.found;
+    const detail = obj.value || obj.error || obj.note || "";
+    const ic = ok ? "check" : (needed ? "x" : "x");
+    const col = ok ? "var(--w-ok)" : "var(--w-bad)";
+    const bg = ok ? "var(--w-ok-soft)" : "var(--w-bad-soft)";
+    return `<li class="w-li"><span class="w-act-ic" style="width:30px;height:30px;background:${bg};color:${col}">${wic(ic)}</span>
+      <span class="w-grow"><span class="w-li-main">${esc(label)} — ${ok ? "found" : "missing"}</span>
+      ${detail ? `<span class="w-li-sub" style="font-family:var(--w-mono);word-break:break-all">${esc(detail)}</span>` : ""}</span></li>`;
+  };
+  const mx = r.mx || {};
+  const mxLine = `<li class="w-li"><span class="w-act-ic" style="width:30px;height:30px;background:${mx.found ? "var(--w-ok-soft)" : "var(--w-warn-soft)"};color:${mx.found ? "var(--w-ok)" : "var(--w-warn)"}">${wic(mx.found ? "check" : "x")}</span>
+    <span class="w-grow"><span class="w-li-main">MX — ${mx.found ? "found" : "none"}</span>
+    ${(mx.hosts && mx.hosts.length) ? `<span class="w-li-sub" style="font-family:var(--w-mono)">${esc(mx.hosts.join(", "))}</span>` : ""}</span></li>`;
+  const items = [line("SPF", r.spf), line("DMARC", r.dmarc), r.dkim ? line("DKIM", r.dkim) : "", mxLine].join("");
+  openModal(r.connected ? "Domain connected ✓" : "Not connected yet", `
+    <p class="w-muted" style="margin:0 0 12px">${r.connected
+      ? `<strong>${esc(domain)}</strong> has the records it needs — you’re set to send.`
+      : `<strong>${esc(domain)}</strong> is missing one or more records. Generate them below, add them at your DNS host, wait for DNS to propagate (minutes to a few hours), then check again.`}</p>
+    <ul class="w-list" style="border:1px solid var(--w-line);border-radius:8px;overflow:hidden">${items}</ul>
+    <p class="w-hint">Checked live in DNS via ${esc(r.via || "lookup")}.${r.dkim ? "" : " Add a DKIM selector on the domain to check DKIM too."}</p>
+    <div class="modal-actions"><button class="btn primary" id="dv_close">Close</button></div>`);
+  $("#dv_close").addEventListener("click", closeModal);
+}

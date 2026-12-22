@@ -1069,8 +1069,10 @@ def events_list(conn, params, body):
 # ---- Sending domains --------------------------------------------------------
 
 def domains_list(conn, params, body):
+    owner = models.current_actor()
     rows = conn.execute(
-        "SELECT * FROM sending_domains ORDER BY role, domain").fetchall()
+        "SELECT * FROM sending_domains WHERE owner_email = ? OR owner_email IS NULL "
+        "ORDER BY role, domain", (owner,)).fetchall()
     return 200, {"domains": [dict(r) for r in rows]}
 
 
@@ -1099,10 +1101,11 @@ def domain_create(conn, params, body):
         raise ApiError(400, "role must be 'email' or 'sending'")
     import sqlite3
     try:
-        conn.execute("INSERT INTO sending_domains (domain, role, notes) "
-                     "VALUES (?,?,?)",
-                     (domainhealth.normalize_domain(domain), role,
-                      opt_str(body, "notes")))
+        conn.execute(
+            "INSERT INTO sending_domains (domain, role, notes, owner_email, dkim_selector) "
+            "VALUES (?,?,?,?,?)",
+            (domainhealth.normalize_domain(domain), role, opt_str(body, "notes"),
+             models.current_actor(), opt_str(body, "dkim_selector")))
         dbmod.safe_commit(conn)
     except sqlite3.IntegrityError:
         raise ApiError(400, "domain already saved")
@@ -1110,9 +1113,40 @@ def domain_create(conn, params, body):
 
 
 def domain_delete(conn, params, body, domain_id: int):
-    conn.execute("DELETE FROM sending_domains WHERE id=?", (domain_id,))
+    owner = models.current_actor()
+    conn.execute("DELETE FROM sending_domains WHERE id=? AND "
+                 "(owner_email = ? OR owner_email IS NULL)", (domain_id, owner))
     dbmod.safe_commit(conn)
     return 200, {"ok": True}
+
+
+def domain_verify(conn, params, body, domain_id: int):
+    """Actually connect a domain: look up its published SPF / DKIM / DMARC / MX
+    records in DNS (dnspython if present, else DNS-over-HTTPS — works on hosts
+    without dnspython) and mark it verified when SPF + DMARC (and DKIM, when a
+    selector is known) are live. Read-only DNS; sends no mail."""
+    from . import dns_checks
+    owner = models.current_actor()
+    row = conn.execute(
+        "SELECT * FROM sending_domains WHERE id=? AND "
+        "(owner_email = ? OR owner_email IS NULL)", (domain_id, owner)).fetchone()
+    if row is None:
+        raise ApiError(404, "domain not found")
+    d = dict(row)
+    override_sel = opt_str(body, "dkim_selector")
+    selector = override_sel or d.get("dkim_selector")
+    result = dns_checks.verify_domain(d["domain"], dkim_selector=selector)
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    verified_at = now if result.get("connected") else None
+    conn.execute(
+        "UPDATE sending_domains SET last_checked_at=?, verified_at=?, "
+        "dkim_selector=COALESCE(?, dkim_selector) WHERE id=?",
+        (now, verified_at, override_sel, domain_id))
+    dbmod.safe_commit(conn)
+    result["verified_at"] = verified_at
+    result["last_checked_at"] = now
+    return 200, result
 
 
 def domain_records(conn, params, body):

@@ -104,6 +104,7 @@ ROUTES = [
     ("GET",    r"^/api/domains$", api.domains_list),
     ("POST",   r"^/api/domains$", api.domain_create),
     ("DELETE", r"^/api/domains/(?P<domain_id>\d+)$", api.domain_delete),
+    ("POST",   r"^/api/domains/(?P<domain_id>\d+)/verify$", api.domain_verify),
     ("GET",    r"^/api/domain-records$", api.domain_records),
     ("GET",    r"^/api/readiness$", api.readiness_get),
     ("POST",   r"^/api/readiness/smtp-check$", api.readiness_smtp_check),
