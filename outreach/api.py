@@ -678,12 +678,14 @@ def ai_key_set(conn, params, body):
     """Store the acting member's own Anthropic API key (encrypted). The key is
     write-only: it is never returned by any endpoint."""
     from . import drafter
-    key = opt_str(body, "api_key")
-    if not key:
-        raise ApiError(400, "'api_key' is required")
+    # A blank key is allowed only to change provider/model on an existing key;
+    # set_key enforces that a first-time setup must include a key.
+    key = opt_str(body, "api_key") or ""
     model = opt_str(body, "model")
+    provider = opt_str(body, "provider")
     try:
-        drafter.set_key(conn, models.current_actor(), key, model=model or None)
+        drafter.set_key(conn, models.current_actor(), key,
+                        model=model or None, provider=provider or None)
     except drafter.DraftError as e:
         raise ApiError(400, str(e))
     return 200, drafter.key_status(conn, models.current_actor())

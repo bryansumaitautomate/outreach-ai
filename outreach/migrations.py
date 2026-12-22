@@ -211,6 +211,19 @@ def _m9_campaigns_owner(conn: sqlite3.Connection) -> None:
 
 
 # Ordered list: (version, name, callable). Append-only.
+def _m11_ai_keys_provider(conn: sqlite3.Connection) -> None:
+    """Per-member AI keys gained a provider column (Anthropic / OpenRouter /
+    any OpenAI-compatible endpoint). Ensure the table and column exist."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_keys ("
+        "owner_email TEXT PRIMARY KEY, secret_ref TEXT NOT NULL, "
+        "provider TEXT, model TEXT, hint TEXT, "
+        "created_at TEXT NOT NULL DEFAULT (datetime('now')), "
+        "updated_at TEXT NOT NULL DEFAULT (datetime('now')))")
+    if "provider" not in _table_columns(conn, "ai_keys"):
+        conn.execute("ALTER TABLE ai_keys ADD COLUMN provider TEXT")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -222,6 +235,7 @@ MIGRATIONS = [
     (8, "mailboxes_and_secrets", _m8_mailboxes_and_secrets),
     (9, "campaigns.owner_email", _m9_campaigns_owner),
     (10, "company_contact.owner_email", _m10_company_contact_owner),
+    (11, "ai_keys.provider", _m11_ai_keys_provider),
 ]
 
 

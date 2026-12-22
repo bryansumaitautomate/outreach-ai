@@ -1049,7 +1049,7 @@ class AIDraftEndpointTest(ServerTestBase):
             "PUT", "/api/ai/key", {"api_key": "sk-ant-not-real-123456"})
         self.assertEqual(status, 200)
         saved = drafter._make_client
-        drafter._make_client = lambda api_key, model: (
+        drafter._make_client = lambda api_key, model, provider="anthropic": (
             lambda system, prompt: '{"subject":"Hi there","body":"A short body."}')
         try:
             status, body, _, _ = self.post(f"/api/messages/{mid}/draft", {})

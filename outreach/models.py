@@ -464,14 +464,15 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     else:
         contacts = list_contacts(conn, limit=100000)
 
-    ai_on, ai_key, ai_model, drafter = False, None, None, None
+    ai_on, ai_key, ai_model, ai_provider, drafter = False, None, None, None, None
     if use_ai:
         from . import drafter as _drafter
         drafter = _drafter
         if ai_client is not None:          # tests inject a client directly
             ai_on = True
         elif drafter.is_enabled(conn):     # acting member's own stored key
-            ai_key, ai_model = drafter._key_and_model(conn, current_actor())
+            ai_key, ai_model, ai_provider = drafter._key_and_model(
+                conn, current_actor())
             ai_on = bool(ai_key)
 
     sup_emails, sup_domains = suppression_sets(conn)
@@ -504,7 +505,8 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             try:
                 ai = drafter.draft_fields(ct, company or {}, campaign,
                                           step_number, api_key=ai_key,
-                                          model=ai_model, client=ai_client)
+                                          model=ai_model, provider=ai_provider,
+                                          client=ai_client)
                 subject, body = ai["subject"], ai["body"]
                 note["ai"] = True
                 ai_written += 1

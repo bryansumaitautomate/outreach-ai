@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE TABLE IF NOT EXISTS ai_keys (
     owner_email TEXT PRIMARY KEY,
     secret_ref  TEXT NOT NULL,
+    provider    TEXT,
     model       TEXT,
     hint        TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),

@@ -299,7 +299,10 @@ class BatchReviewApproveSendTest(unittest.TestCase):
             models.upsert_contact(self.conn, {"company_id": co, "first_name": n,
                                               "email": f"{n.lower()}@co.test"})
             for n in ("Ann", "Ben", "Cal")]
-        self.camp = models.create_campaign(self.conn, {"name": "Camp"})
+        # Equal quiet bounds = never quiet, so the send pass is independent of
+        # the wall-clock time the test runs at.
+        self.camp = models.create_campaign(self.conn, {
+            "name": "Camp", "quiet_start": "00:00", "quiet_end": "00:00"})
         models.set_steps(self.conn, self.camp,
                          [{"step_number": 1, "subject": "Hi {{first_name}}",
                            "body": "Hello {{first_name}}", "wait_days": 0}])
@@ -438,10 +441,56 @@ class AiBulkDraftTest(unittest.TestCase):
         self.assertEqual(st["hint"], "3456")
         self.assertEqual(st["model"], "m")
         self.assertNotIn("sk-ant-secret-123456", str(st))   # plaintext never leaks
-        key, model = self.drafter._key_and_model(self.conn, owner)
-        self.assertEqual((key, model), ("sk-ant-secret-123456", "m"))
+        key, model, provider = self.drafter._key_and_model(self.conn, owner)
+        self.assertEqual((key, model, provider),
+                         ("sk-ant-secret-123456", "m", "anthropic"))
         self.drafter.clear_key(self.conn, owner)
         self.assertFalse(self.drafter.is_enabled(self.conn))
+
+    def test_openrouter_provider_and_free_default_model(self):
+        """OpenRouter is stored as the provider, defaults to a free model, and
+        the model/provider can be changed later without re-entering the key."""
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        owner = "rep2@acme.test"
+        models.set_actor(owner)
+        self.addCleanup(lambda: models.set_actor(None))
+        self.drafter.set_key(self.conn, owner, "sk-or-free-key-0001",
+                             provider="openrouter")
+        st = self.drafter.key_status(self.conn, owner)
+        self.assertEqual(st["provider"], "openrouter")
+        self.assertIn(":free", st["model"])                 # free default model
+        key, model, provider = self.drafter._key_and_model(self.conn, owner)
+        self.assertEqual(provider, "openrouter")
+        # Change the model with a blank key: keeps the stored key, updates model.
+        self.drafter.set_key(self.conn, owner, "", model="x/y:free",
+                             provider="openrouter")
+        key2, model2, _ = self.drafter._key_and_model(self.conn, owner)
+        self.assertEqual((key2, model2), ("sk-or-free-key-0001", "x/y:free"))
+
+    def test_openrouter_client_parses_openai_shape(self):
+        """The OpenRouter/OpenAI-compatible client reads choices[].message.content."""
+        captured = {}
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self):
+                return (b'{"choices":[{"message":{"content":'
+                        b'"{\\"subject\\":\\"Hey\\",\\"body\\":\\"Short note.\\"}"}}]}')
+        import urllib.request as u
+        orig = u.urlopen
+        u.urlopen = lambda req, timeout=None: (captured.update(
+            url=req.full_url, auth=req.headers.get("Authorization")), FakeResp())[1]
+        try:
+            client = self.drafter._make_client("sk-or-xyz", "m/n:free", "openrouter")
+            out = self.drafter.draft_fields({"first_name": "Al"}, {}, {"name": "Co"},
+                                            client=client)
+        finally:
+            u.urlopen = orig
+        self.assertEqual(out["subject"], "Hey")
+        self.assertIn("openrouter.ai", captured["url"])
+        self.assertEqual(captured["auth"], "Bearer sk-or-xyz")
 
 
 class EnrichTest(unittest.TestCase):

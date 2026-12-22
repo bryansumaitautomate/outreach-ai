@@ -26,6 +26,25 @@ from . import db as dbmod
 
 _REF_PREFIX = "ai"
 
+# Supported providers. OpenRouter (and any OpenAI-compatible endpoint) lets a
+# member use a FREE model with their own key; Anthropic is pay-per-use.
+_PROVIDERS = ("anthropic", "openrouter")
+_DEFAULT_MODEL = {
+    "anthropic": None,  # falls back to config.AI_MODEL
+    # A free OpenRouter model by default; the member can type any model id,
+    # e.g. another ":free" model from https://openrouter.ai/models.
+    "openrouter": "meta-llama/llama-3.3-70b-instruct:free",
+}
+
+
+def _norm_provider(provider: str | None) -> str:
+    p = (provider or "anthropic").strip().lower()
+    return p if p in _PROVIDERS else "anthropic"
+
+
+def _default_model(provider: str) -> str:
+    return _DEFAULT_MODEL.get(provider) or config.AI_MODEL
+
 
 class DraftError(RuntimeError):
     """A suggestion could not be produced. Never raised past a clear user
@@ -34,32 +53,43 @@ class DraftError(RuntimeError):
 
 # -- Per-member key storage (bring-your-own-key) ---------------------------
 
-def set_key(conn, owner: str, plaintext: str, model: str | None = None) -> None:
-    """Encrypt and store a member's own API key (insert or replace). Never
-    logs or returns the plaintext."""
+def set_key(conn, owner: str, plaintext: str, model: str | None = None,
+            provider: str | None = None) -> None:
+    """Encrypt and store a member's own API key + provider (insert or replace).
+    Never logs or returns the plaintext."""
     if not owner:
         raise DraftError("sign in to save an API key")
     if not secrets.available():
         raise DraftError("credential encryption is not configured on the "
                          "server (OUTREACH_CRED_KEY) — AI keys can't be stored")
+    provider = _norm_provider(provider)
+    model = (model or "").strip() or _default_model(provider)
     plaintext = (plaintext or "").strip()
-    if len(plaintext) < 12:
-        raise DraftError("that does not look like an API key")
-    row = conn.execute("SELECT secret_ref FROM ai_keys WHERE owner_email=?",
+    row = conn.execute("SELECT secret_ref,hint FROM ai_keys WHERE owner_email=?",
                        (owner,)).fetchone()
-    ref = (row["secret_ref"] if row else None) or secrets.new_ref(_REF_PREFIX)
-    secrets.put(conn, ref, plaintext)
+    if plaintext:
+        if len(plaintext) < 12:
+            raise DraftError("that does not look like an API key")
+        ref = (row["secret_ref"] if row else None) or secrets.new_ref(_REF_PREFIX)
+        secrets.put(conn, ref, plaintext)
+        hint = plaintext[-4:]
+    else:
+        # No new key given: allowed only to change provider/model on an
+        # existing key — keep the stored ciphertext and hint.
+        if not row:
+            raise DraftError("enter your API key")
+        ref, hint = row["secret_ref"], row["hint"]
     now = models._now_iso()
     conn.execute(
-        "INSERT INTO ai_keys (owner_email,secret_ref,model,hint,created_at,"
-        "updated_at) VALUES (?,?,?,?,?,?) "
+        "INSERT INTO ai_keys (owner_email,secret_ref,provider,model,hint,"
+        "created_at,updated_at) VALUES (?,?,?,?,?,?,?) "
         "ON CONFLICT(owner_email) DO UPDATE SET secret_ref=excluded.secret_ref,"
-        " model=excluded.model, hint=excluded.hint, "
+        " provider=excluded.provider, model=excluded.model, hint=excluded.hint, "
         "updated_at=excluded.updated_at "
         # Explicit RETURNING so the Postgres shim does not append its default
         # `RETURNING id` (ai_keys has no id column; its key is owner_email).
         "RETURNING owner_email",
-        (owner, ref, (model or None), plaintext[-4:], now, now))
+        (owner, ref, provider, model, hint, now, now))
     dbmod.safe_commit(conn)
 
 
@@ -77,26 +107,33 @@ def clear_key(conn, owner: str) -> None:
 
 def key_status(conn, owner: str | None) -> dict:
     """Display-safe status for a member's key: whether one is configured, the
-    model, a last-4 hint — never the plaintext."""
-    row = (conn.execute("SELECT model,hint,updated_at FROM ai_keys "
+    provider, model, a last-4 hint — never the plaintext."""
+    row = (conn.execute("SELECT provider,model,hint,updated_at FROM ai_keys "
                         "WHERE owner_email=?", (owner,)).fetchone()
            if owner else None)
     if not row:
         return {"configured": False, "available": secrets.available(),
-                "default_model": config.AI_MODEL}
+                "provider": "anthropic", "default_model": config.AI_MODEL,
+                "providers": list(_PROVIDERS)}
+    provider = _norm_provider(row["provider"])
     return {"configured": True, "available": secrets.available(),
-            "model": row["model"] or config.AI_MODEL, "hint": row["hint"],
-            "updated_at": row["updated_at"], "default_model": config.AI_MODEL}
+            "provider": provider,
+            "model": row["model"] or _default_model(provider),
+            "hint": row["hint"], "updated_at": row["updated_at"],
+            "default_model": _default_model(provider),
+            "providers": list(_PROVIDERS)}
 
 
 def _key_and_model(conn, owner: str | None):
-    """(plaintext_key, model) for the member, or (None, default_model)."""
-    row = (conn.execute("SELECT secret_ref,model FROM ai_keys "
+    """(plaintext_key, model, provider) for the member, or (None, default, dflt)."""
+    row = (conn.execute("SELECT secret_ref,provider,model FROM ai_keys "
                         "WHERE owner_email=?", (owner,)).fetchone()
            if owner else None)
     if not row:
-        return None, config.AI_MODEL
-    return secrets.get(conn, row["secret_ref"]), (row["model"] or config.AI_MODEL)
+        return None, config.AI_MODEL, "anthropic"
+    provider = _norm_provider(row["provider"])
+    return (secrets.get(conn, row["secret_ref"]),
+            row["model"] or _default_model(provider), provider)
 
 
 def is_enabled(conn=None) -> bool:
@@ -135,11 +172,53 @@ def _prompt(contact: dict, company: dict, campaign: dict, step: int) -> str:
     return "Write the outreach email.\n" + "\n".join(lines)
 
 
-def _make_client(api_key: str, model: str | None):
-    """Build a live client bound to this member's key + model."""
+def _make_client(api_key: str, model: str | None, provider: str = "anthropic"):
+    """Build a live client bound to this member's key + model + provider."""
+    provider = _norm_provider(provider)
+    model = model or _default_model(provider)
+
     def client(system: str, prompt: str) -> str:
-        return _anthropic_call(system, prompt, api_key, model or config.AI_MODEL)
+        if provider == "openrouter":
+            return _openai_compatible_call(
+                "https://openrouter.ai/api/v1/chat/completions",
+                system, prompt, api_key, model)
+        return _anthropic_call(system, prompt, api_key, model)
     return client
+
+
+def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
+                            model: str) -> str:
+    """POST to an OpenAI-compatible chat/completions endpoint (OpenRouter and
+    friends) via stdlib urllib. Returns the assistant's text."""
+    payload = json.dumps({
+        "model": model,
+        "max_tokens": config.AI_MAX_TOKENS,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": prompt}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload, method="POST",
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {api_key}",
+            # Generic identifier only — never the member's domain/email.
+            "x-title": "Outreach",
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=config.AI_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        raise DraftError(f"model request failed: {e}") from e
+    try:
+        text = data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        err = ""
+        if isinstance(data, dict) and isinstance(data.get("error"), dict):
+            err = f" ({data['error'].get('message', '')})"
+        raise DraftError(f"unexpected response from the model{err}")
+    if not text.strip():
+        raise DraftError("empty response from the model")
+    return text
 
 
 def _anthropic_call(system: str, prompt: str, api_key: str, model: str) -> str:
@@ -198,17 +277,17 @@ def _parse(text: str) -> tuple[str, str]:
 
 def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,
                  api_key: str | None = None, model: str | None = None,
-                 client=None) -> dict:
+                 provider: str | None = None, client=None) -> dict:
     """Return an AI-written {"subject","body"} from raw context (no saved
     message needed). Used both by the per-message suggestion and by bulk
     auto-drafting. Does NOT save or approve. Raises DraftError on any failure.
     When `client` is injected (tests) it is used as-is; otherwise a live client
-    is built from `api_key` + `model`."""
+    is built from `api_key` + `model` + `provider`."""
     if client is None:
         if not api_key:
             raise DraftError("no API key configured — add yours under "
                              "My Mailbox \u2192 AI drafting")
-        client = _make_client(api_key, model)
+        client = _make_client(api_key, model, provider or "anthropic")
     text = client(_SYSTEM, _prompt(contact or {}, company or {},
                                    campaign or {}, step or 1))
     subject, body = _parse(text)
@@ -227,8 +306,9 @@ def draft_for_message(conn, message_id: int, client=None) -> dict:
     if contact.get("company_id"):
         company = models.get_company(conn, contact["company_id"]) or {}
     campaign = models.get_campaign(conn, m["campaign_id"]) or {}
-    api_key = model = None
+    api_key = model = provider = None
     if client is None:
-        api_key, model = _key_and_model(conn, models.current_actor())
+        api_key, model, provider = _key_and_model(conn, models.current_actor())
     return draft_fields(contact, company, campaign, m.get("step_number") or 1,
-                        api_key=api_key, model=model, client=client)
+                        api_key=api_key, model=model, provider=provider,
+                        client=client)

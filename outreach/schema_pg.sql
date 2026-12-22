@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE TABLE IF NOT EXISTS ai_keys (
     owner_email TEXT PRIMARY KEY,
     secret_ref  TEXT NOT NULL,
+    provider    TEXT,
     model       TEXT,
     hint        TEXT,
     created_at  TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'),
@@ -264,5 +265,13 @@ BEGIN
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'idx_campaigns_owner') THEN
         CREATE INDEX idx_campaigns_owner ON campaigns(owner_email);
+    END IF;
+
+    -- ai_keys.provider: added after ai_keys shipped, so existing prod tables
+    -- need the column. Guarded like the rest (no lock in steady state).
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'ai_keys' AND column_name = 'provider') THEN
+        ALTER TABLE ai_keys ADD COLUMN provider TEXT;
     END IF;
 END $$;
