@@ -224,6 +224,18 @@ CREATE TABLE IF NOT EXISTS ai_keys (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Per-member people-enrichment provider key (bring-your-own-key: Hunter.io
+-- etc.). Plaintext lives only in `secrets` (encrypted); this row keeps a
+-- reference, the provider, and a last-4 hint. One row per member.
+CREATE TABLE IF NOT EXISTS enrich_keys (
+    owner_email TEXT PRIMARY KEY,
+    secret_ref  TEXT NOT NULL,
+    provider    TEXT,
+    hint        TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Per-member sending identities. Credentials are NOT stored here — only
 -- metadata and a secret_ref into `secrets`. Owner-scoped by member email.
 CREATE TABLE IF NOT EXISTS mailboxes (

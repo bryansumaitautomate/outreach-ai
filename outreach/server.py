@@ -69,6 +69,9 @@ ROUTES = [
     ("GET",    r"^/api/ai/key$", api.ai_key_get),
     ("PUT",    r"^/api/ai/key$", api.ai_key_set),
     ("DELETE", r"^/api/ai/key$", api.ai_key_delete),
+    ("GET",    r"^/api/enrich/key$", api.enrich_key_get),
+    ("PUT",    r"^/api/enrich/key$", api.enrich_key_set),
+    ("DELETE", r"^/api/enrich/key$", api.enrich_key_delete),
     ("POST",   r"^/api/prospect/search$", api.prospect_search),
     ("POST",   r"^/api/prospect/import$", api.prospect_import),
     # My Mailbox: per-member sending identities (owner-scoped in the handlers).

@@ -524,6 +524,100 @@ class AiBulkDraftTest(unittest.TestCase):
         self.assertEqual(self.drafter._norm_provider("nope"), "anthropic")
 
 
+class PeopleFinderTest(unittest.TestCase):
+    """BYOK people enrichment (Hunter.io et al): key storage mirrors AI keys,
+    and find_for_company returns review-only suggestions via an injected
+    search (no network)."""
+
+    def setUp(self):
+        from outreach import peoplefinder
+        self.pf = peoplefinder
+        self.conn = make_conn()
+        self.cid = models.upsert_company(self.conn, {"name": "Acme",
+                                                     "domain": "acme.test"})
+
+    def test_key_roundtrip_status_and_clear(self):
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        owner = "rep@acme.test"
+        models.set_actor(owner)
+        self.addCleanup(lambda: models.set_actor(None))
+        self.assertFalse(self.pf.is_enabled(self.conn, owner))
+        self.pf.set_key(self.conn, owner, "hunter-key-abcd1234", provider="hunter")
+        self.assertTrue(self.pf.is_enabled(self.conn, owner))
+        st = self.pf.key_status(self.conn, owner)
+        self.assertTrue(st["configured"])
+        self.assertEqual(st["provider"], "hunter")
+        self.assertEqual(st["hint"], "1234")
+        self.assertNotIn("hunter-key-abcd1234", str(st))  # plaintext never leaks
+        self.pf.clear_key(self.conn, owner)
+        self.assertFalse(self.pf.is_enabled(self.conn, owner))
+
+    def test_find_for_company_without_key_is_noop(self):
+        models.set_actor("nokey@acme.test")
+        self.addCleanup(lambda: models.set_actor(None))
+        r = self.pf.find_for_company(self.conn, self.cid)
+        self.assertFalse(r["configured"])
+        self.assertEqual(r["suggestions"], [])
+
+    def test_find_for_company_maps_and_dedupes(self):
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        owner = "rep@acme.test"
+        models.set_actor(owner)
+        self.addCleanup(lambda: models.set_actor(None))
+        self.pf.set_key(self.conn, owner, "hunter-key-abcd1234")
+        captured = {}
+
+        def fake_search(provider, domain, api_key, limit):
+            captured.update(provider=provider, domain=domain, api_key=api_key)
+            return [
+                {"first_name": "Lee", "last_name": "Ng", "title": "CMO",
+                 "email": "lee@acme.test", "confidence": 95, "source": "Hunter.io"},
+                {"first_name": "Lee", "last_name": "Ng", "title": "CMO",
+                 "email": "lee@acme.test", "confidence": 95, "source": "Hunter.io"},
+            ]
+        r = self.pf.find_for_company(self.conn, self.cid, search_fn=fake_search)
+        self.assertTrue(r["configured"])
+        self.assertEqual(captured["domain"], "acme.test")
+        self.assertEqual(captured["api_key"], "hunter-key-abcd1234")
+        self.assertEqual(len(r["suggestions"]), 1)  # deduped by email
+        self.assertEqual(r["suggestions"][0]["email"], "lee@acme.test")
+        self.assertIn("existing", r["suggestions"][0])
+
+    def test_hunter_parse_and_auth_errors(self):
+        import urllib.request as u
+        import urllib.error
+        ok_body = (b'{"data":{"emails":[{"value":"a@x.io","first_name":"A",'
+                   b'"last_name":"B","position":"VP","confidence":80}]}}')
+        class R:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return ok_body
+        seen = {}
+        orig = u.urlopen
+        u.urlopen = lambda req, timeout=None: (seen.update(url=req.full_url), R())[1]
+        try:
+            people = self.pf._hunter_domain_search("x.io", "key-123456789", 10)
+        finally:
+            u.urlopen = orig
+        self.assertIn("api.hunter.io", seen["url"])
+        self.assertEqual(people[0]["email"], "a@x.io")
+        self.assertEqual(people[0]["title"], "VP")
+        # A 401 becomes a clean ProviderError (not a traceback).
+        def boom(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "no", {}, None)
+        u.urlopen = boom
+        try:
+            with self.assertRaises(self.pf.ProviderError):
+                self.pf._hunter_domain_search("x.io", "bad", 10)
+        finally:
+            u.urlopen = orig
+
+
 class ProspectTest(unittest.TestCase):
     """OpenStreetMap prospecting: geocode + Overpass parsing, keyword filter,
     dedup, and import-as-companies — all with a mock fetcher (no network)."""

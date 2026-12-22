@@ -267,13 +267,36 @@ def contact_reverify(conn, params, body, contact_id: int):
 def company_enrich(conn, params, body, company_id: int):
     """Read the company's own website and SUGGEST contacts for review. Saves
     nothing, sends nothing. Returns suggestions + notes + pages read."""
-    from . import enrich
+    from . import enrich, peoplefinder
     try:
         result = enrich.enrich_company(conn, company_id)
     except KeyError:
         raise ApiError(404, "company not found")
     except enrich.EnrichError as e:
         raise ApiError(400, str(e))
+    # Augment with the member's bring-your-own-key data provider (e.g.
+    # Hunter.io), if they've configured one. Provider suggestions are merged
+    # into the same review-before-save list, de-duplicated against the ones
+    # already found on the website. A provider failure is reported, not fatal.
+    try:
+        extra = peoplefinder.find_for_company(conn, company_id)
+    except peoplefinder.ProviderError as e:
+        result.setdefault("notes", []).append(f"enrichment provider: {e}")
+        extra = {"configured": False, "suggestions": []}
+    if extra.get("configured"):
+        have = {(s.get("email") or "").strip().lower()
+                for s in result["suggestions"] if s.get("email")}
+        added = 0
+        for s in extra["suggestions"]:
+            em = (s.get("email") or "").strip().lower()
+            if em and em in have:
+                continue
+            if em:
+                have.add(em)
+            result["suggestions"].append(s)
+            added += 1
+        result["provider"] = extra.get("provider_label") or extra.get("provider")
+        result["provider_added"] = added
     return 200, result
 
 
@@ -695,6 +718,34 @@ def ai_key_delete(conn, params, body):
     """Remove the acting member's stored AI key."""
     from . import drafter
     drafter.clear_key(conn, models.current_actor())
+    return 200, {"ok": True, "configured": False}
+
+
+def enrich_key_get(conn, params, body):
+    """Display-safe status of the acting member's people-enrichment provider
+    key — never the plaintext."""
+    from . import peoplefinder
+    return 200, peoplefinder.key_status(conn, models.current_actor())
+
+
+def enrich_key_set(conn, params, body):
+    """Store the acting member's own enrichment-provider API key (encrypted,
+    write-only). A blank key only changes the provider on an existing key."""
+    from . import peoplefinder
+    key = opt_str(body, "api_key") or ""
+    provider = opt_str(body, "provider")
+    try:
+        peoplefinder.set_key(conn, models.current_actor(), key,
+                             provider=provider or None)
+    except peoplefinder.ProviderError as e:
+        raise ApiError(400, str(e))
+    return 200, peoplefinder.key_status(conn, models.current_actor())
+
+
+def enrich_key_delete(conn, params, body):
+    """Remove the acting member's stored enrichment-provider key."""
+    from . import peoplefinder
+    peoplefinder.clear_key(conn, models.current_actor())
     return 200, {"ok": True, "configured": False}
 
 

@@ -1078,6 +1078,25 @@ class AIDraftEndpointTest(ServerTestBase):
         self.assertEqual(status, 200)
         self.assertFalse(self.get("/api/ai/key")[1]["configured"])
 
+    def test_enrich_key_routes_store_and_clear(self):
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        status, body, _, _ = self.get("/api/enrich/key")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["configured"])
+        self.assertIn("hunter", body["providers"])
+        status, body, _, _ = self.request(
+            "PUT", "/api/enrich/key",
+            {"api_key": "hunter-not-real-445566", "provider": "hunter"})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["configured"])
+        self.assertEqual(body["hint"], "5566")
+        self.assertNotIn("445566", json.dumps(body))  # plaintext never leaks
+        status, _, _, _ = self.request("DELETE", "/api/enrich/key")
+        self.assertEqual(status, 200)
+        self.assertFalse(self.get("/api/enrich/key")[1]["configured"])
+
 
 class MailboxEndpointTest(ServerTestBase):
     """My Mailbox endpoints. Transport is mocked (the server runs in-process,

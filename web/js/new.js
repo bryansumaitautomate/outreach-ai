@@ -350,6 +350,13 @@ NV.settings = async (el) => {
   const provOpts = aiProvs.map((p) => `<option value="${p}"${p === aiProv ? " selected" : ""}>${esc(provLabel(p))}</option>`).join("");
   const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
   const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
+  const enr = await api("/api/enrich/key").catch(() => ({ configured: false, available: false, providers: ["hunter"], provider_meta: {} }));
+  const enrProv = enr.provider || "hunter";
+  const enrMeta = enr.provider_meta || {};
+  const enrLabel = (p) => (enrMeta[p] && enrMeta[p].label) || p;
+  const enrOpts = (enr.providers || ["hunter"]).map((p) =>
+    `<option value="${p}"${p === enrProv ? " selected" : ""}>${esc(enrLabel(p))}</option>`).join("");
+  const enrKeyUrl = (enrMeta[enrProv] && enrMeta[enrProv].key_url) || "https://hunter.io/api-keys";
   el.innerHTML = wrap(`
     ${wHead("Settings", "Your workspace preferences.")}
 
@@ -396,6 +403,32 @@ NV.settings = async (el) => {
           <div class="w-row">
             <button class="btn primary" id="ai_save">${ai.configured ? "Save changes" : "Save key"}</button>
             ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
+          </div>`}
+      </div>
+    </div>
+
+    <div class="w-panel">
+      <div class="w-panel-head"><h2>People enrichment</h2></div>
+      <div class="w-panel-body">
+        <p class="w-muted" style="margin:0 0 14px">
+          Find real contacts (names, titles, verified emails) at a company using your
+          own data-provider key. Suggestions always go through review before saving —
+          nothing is saved or emailed automatically.</p>
+        ${!enr.available ? `
+          <div class="w-note warn">${wic("send")}<div>Key storage isn’t configured on this server yet.
+            Ask the operator to set an encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
+        : `
+          ${enr.configured ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>Configured —
+            <strong>${esc(enrLabel(enrProv))}</strong>, key ending <code>…${esc(enr.hint || "")}</code>.</div></div>` : ""}
+          <div class="w-field"><label class="w-label" for="enr_provider">Provider</label>
+            <select id="enr_provider">${enrOpts}</select></div>
+          <div class="w-field"><label class="w-label" for="enr_key">${enr.configured ? "Replace API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
+            <input type="password" id="enr_key" autocomplete="new-password" placeholder="${enr.configured ? "leave blank to keep the current key" : "your provider API key"}">
+            <p class="w-hint" id="enr_hint">Get a key from <a href="${esc(enrKeyUrl)}" target="_blank" rel="noopener noreferrer">${esc(enrLabel(enrProv))} ↗</a> — a free tier is available. Only the company domain and your key are sent; never your own details.</p></div>
+          <div class="w-note warn" style="margin-bottom:14px">${wic("review")}<div>You’re responsible for a lawful basis to contact enriched people (e.g. GDPR / CAN-SPAM) and for honoring opt-outs. Suppressed addresses are never emailed.</div></div>
+          <div class="w-row">
+            <button class="btn primary" id="enr_save">${enr.configured ? "Save changes" : "Save key"}</button>
+            ${enr.configured ? `<button class="btn danger" id="enr_remove">Remove key</button>` : ""}
           </div>`}
       </div>
     </div>
@@ -485,6 +518,30 @@ NV.settings = async (el) => {
       await api("/api/ai/key", { method: "DELETE" });
       if (typeof refreshAiStatus === "function") await refreshAiStatus();
       toast("AI key removed", "ok"); NV.settings(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+
+  // People enrichment provider key (BYOK)
+  if ($("#enr_provider")) $("#enr_provider").addEventListener("change", (e) => {
+    const m = enrMeta[e.target.value] || {};
+    const h = $("#enr_hint");
+    if (h && m.key_url) h.innerHTML = `Get a key from <a href="${esc(m.key_url)}" target="_blank" rel="noopener noreferrer">${esc(m.label || e.target.value)} ↗</a> — a free tier is available. Only the company domain and your key are sent; never your own details.`;
+  });
+  if ($("#enr_save")) $("#enr_save").addEventListener("click", async () => {
+    const key = ($("#enr_key") && $("#enr_key").value.trim()) || "";
+    const provider = ($("#enr_provider") && $("#enr_provider").value) || "hunter";
+    if (!key && !enr.configured) return toast("Enter your API key", "bad");
+    try {
+      await api("/api/enrich/key", { method: "PUT", body: { api_key: key || undefined, provider } });
+      toast("Enrichment provider saved", "ok"); NV.settings(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  if ($("#enr_remove")) $("#enr_remove").addEventListener("click", async () => {
+    if (!(await confirmDialog("Remove your saved enrichment key? Enrichment falls back to reading company websites only.",
+      { title: "Remove enrichment key", confirmLabel: "Remove", danger: true }))) return;
+    try {
+      await api("/api/enrich/key", { method: "DELETE" });
+      toast("Enrichment key removed", "ok"); NV.settings(el);
     } catch (e) { toast(e.message, "bad"); }
   });
 };
@@ -1158,7 +1215,7 @@ NV.companies = async (el) => {
 };
 
 async function enrichCompany(id, name) {
-  openModal(`Find contacts — ${name}`, `<div class="w-note">${wic("search")}<div>Reading the company’s website…</div></div>`);
+  openModal(`Find contacts — ${name}`, `<div class="w-note">${wic("search")}<div>Finding contacts…</div></div>`);
   let r;
   try { r = await api(`/api/companies/${id}/enrich`, { body: {} }); }
   catch (e) { $("#modalBody").innerHTML = `<div class="w-note bad">${wic("search")}<div>${esc(e.message)}</div></div>
@@ -1172,15 +1229,22 @@ async function enrichCompany(id, name) {
   }
   const items = sugg.map((p, i) => {
     const nm = `${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(unnamed)";
-    const host = (() => { try { return new URL(p.source).hostname; } catch (e) { return p.source || ""; } })();
+    const src = p.source || "";
+    const isUrl = /^https?:\/\//i.test(src);
+    const host = isUrl ? ((() => { try { return new URL(src).hostname; } catch (e) { return src; } })()) : "";
+    const conf = (p.confidence != null && p.confidence !== "") ? ` · ${esc(String(p.confidence))}% confidence` : "";
+    const srcLine = isUrl
+      ? `Found on <a href="${esc(src)}" target="_blank" rel="noopener noreferrer">${esc(host)} ↗</a>`
+      : `Via ${esc(src || "provider")}${conf}`;
     return `<label class="w-li" style="align-items:flex-start;cursor:pointer">
       <input type="checkbox" class="w-ck en-ck" data-i="${i}" ${p.existing ? "disabled" : "checked"} style="margin-top:3px">
       <span class="w-grow"><span class="w-li-main">${esc(nm)}${p.existing ? ' <span class="w-faint">(already saved)</span>' : ""}</span>
         <div class="w-li-sub">${esc(p.title || "—")}${p.email ? " · " + esc(p.email) : ""}</div>
-        <div class="w-li-sub">Found on <a href="${esc(p.source)}" target="_blank" rel="noopener noreferrer">${esc(host)} ↗</a></div></span></label>`;
+        <div class="w-li-sub">${srcLine}</div></span></label>`;
   }).join("");
+  const provNote = r.provider ? ` Includes ${esc(String(r.provider_added || 0))} from ${esc(r.provider)} (your key).` : "";
   $("#modalBody").innerHTML = `
-    <div class="w-note warn" style="margin-bottom:12px">${wic("search")}<div>${esc(r.disclaimer || "Review before saving.")}</div></div>
+    <div class="w-note warn" style="margin-bottom:12px">${wic("search")}<div>${esc(r.disclaimer || "Review before saving.")}${provNote}</div></div>
     <div class="w-panel w-panel-body flush" style="margin-bottom:14px"><div class="w-list">${items}</div></div>
     <div class="modal-actions"><button class="btn" id="en_cancel">Cancel</button>
       <button class="btn primary" id="en_save">Save selected</button></div>`;

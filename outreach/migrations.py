@@ -224,6 +224,18 @@ def _m11_ai_keys_provider(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_keys ADD COLUMN provider TEXT")
 
 
+def _m12_enrich_keys(conn: sqlite3.Connection) -> None:
+    """Per-member people-enrichment provider key (bring-your-own-key, e.g.
+    Hunter.io). Plaintext lives only in `secrets`; this table keeps a ref,
+    the provider and a last-4 hint. Additive; one row per member."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS enrich_keys ("
+        "owner_email TEXT PRIMARY KEY, secret_ref TEXT NOT NULL, "
+        "provider TEXT, hint TEXT, "
+        "created_at TEXT NOT NULL DEFAULT (datetime('now')), "
+        "updated_at TEXT NOT NULL DEFAULT (datetime('now')))")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -236,6 +248,7 @@ MIGRATIONS = [
     (9, "campaigns.owner_email", _m9_campaigns_owner),
     (10, "company_contact.owner_email", _m10_company_contact_owner),
     (11, "ai_keys.provider", _m11_ai_keys_provider),
+    (12, "enrich_keys", _m12_enrich_keys),
 ]
 
 
