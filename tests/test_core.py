@@ -684,6 +684,39 @@ class ProspectTest(unittest.TestCase):
         with self.assertRaises(self.prospect.ProspectError):
             self.prospect.discover("", "Nowhereville", 10, fetch=fetch)
 
+    def test_geocode_falls_back_to_photon(self):
+        # Nominatim blocks the caller (raises); Photon resolves the place via
+        # its "extent" [west, north, east, south] and discovery still works.
+        photon = {"features": [{"properties": {"extent": [-97.9, 30.5, -97.5, 30.1]}}]}
+        over = self._overpass("Acme")
+
+        def fetch(url, timeout=None):
+            if url.startswith(self.prospect.NOMINATIM_URL):
+                raise self.prospect.ProspectError("the map service is busy (HTTP 403)")
+            if url.startswith(self.prospect.PHOTON_URL):
+                return photon
+            return over
+
+        res = self.prospect.discover("", "Austin", 10, fetch=fetch)
+        self.assertEqual([c["name"] for c in res["candidates"]], ["Acme"])
+        # Bounding box came back as (south, west, north, east).
+        self.assertEqual(res["place_box"], [30.1, -97.9, 30.5, -97.5])
+
+    def test_geocode_photon_point_without_extent(self):
+        # Photon returns only a point; geocode pads it into a usable box.
+        photon = {"features": [{"geometry": {"type": "Point",
+                                             "coordinates": [-97.7, 30.3]}}]}
+
+        def fetch(url, timeout=None):
+            if url.startswith(self.prospect.NOMINATIM_URL):
+                return []                      # not found on Nominatim
+            return photon
+
+        box = self.prospect.geocode("Austin", fetch=fetch)
+        south, west, north, east = box
+        self.assertLess(south, 30.3) and self.assertGreater(north, 30.3)
+        self.assertLess(west, -97.7) and self.assertGreater(east, -97.7)
+
     def test_query_is_injection_safe(self):
         # A keyword with QL metacharacters is sanitized to [a-z0-9 ].
         q = self.prospect._overpass_query((1.0, 2.0, 3.0, 4.0),

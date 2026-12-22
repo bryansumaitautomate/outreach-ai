@@ -1,9 +1,12 @@
 """Prospecting via OpenStreetMap — find companies by what + where (no API key).
 
-Two free OSM services, used read-only:
-  * Nominatim (geocoding) turns a place name into a bounding box.
+Free, read-only services:
+  * Geocoding turns a place name into a bounding box — Nominatim first, then
+    Photon (Komoot) as a fallback on independent infrastructure, since public
+    Nominatim often blocks cloud / datacenter IPs.
   * Overpass API returns named businesses (office / shop / craft / company)
-    inside that box, optionally narrowed by a keyword on the name.
+    inside that box, optionally narrowed by a keyword on the name — tried
+    across several mirrors.
 
 It returns CANDIDATES for review (name, website domain, city, category,
 address, source) — it never saves on its own; the caller imports the selected
@@ -25,11 +28,17 @@ import urllib.request
 
 # Fixed, public service endpoints (never user-controlled → no SSRF surface).
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-# Several Overpass mirrors: the main instance is often at capacity (502/429),
-# so we try them in order and fall back to the next on failure.
+# Photon (Komoot) is a second, independent geocoder on different infrastructure.
+# Nominatim frequently blocks datacenter / cloud IPs (so geocoding fails from a
+# serverless host even though Overpass works); Photon usually still answers, so
+# we fall back to it. Open, no API key.
+PHOTON_URL = "https://photon.komoot.io/api/"
+# Several Overpass mirrors: the main instance is often at capacity (502/429) or
+# blocks cloud IPs, so we try them in order and fall back to the next.
 OVERPASS_ENDPOINTS = (
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.osm.ch/api/interpreter",
     "https://overpass-api.de/api/interpreter",
 )
 OVERPASS_URL = OVERPASS_ENDPOINTS[0]  # kept for reference/back-compat
@@ -106,23 +115,64 @@ def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT,
         raise ProspectError(f"map service returned invalid data: {e}") from e
 
 
-def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
-    """Resolve a place name to a (south, west, north, east) bounding box via
-    Nominatim. Raises ProspectError if it can't be found."""
-    place = (place or "").strip()
-    if not place:
-        raise ProspectError("a location is required (city, region or country)")
-    fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT, retries=2))
+def _geocode_nominatim(place: str, fetch) -> tuple | None:
     q = urllib.parse.urlencode({"q": place, "format": "jsonv2", "limit": "1"})
     data = fetch(f"{NOMINATIM_URL}?{q}")
     if not isinstance(data, list) or not data:
-        raise ProspectError(f"couldn't find a place called '{place}'")
+        return None
     bb = data[0].get("boundingbox")  # [south, north, west, east] as strings
     try:
         south, north, west, east = (float(x) for x in bb)
     except (TypeError, ValueError):
-        raise ProspectError("the location lookup returned no usable area")
+        return None
     return south, west, north, east
+
+
+def _geocode_photon(place: str, fetch) -> tuple | None:
+    q = urllib.parse.urlencode({"q": place, "limit": "1"})
+    data = fetch(f"{PHOTON_URL}?{q}")
+    feats = data.get("features") if isinstance(data, dict) else None
+    if not feats:
+        return None
+    feat = feats[0] or {}
+    ext = (feat.get("properties") or {}).get("extent")  # [west, north, east, south]
+    try:
+        if ext and len(ext) == 4:
+            west, north, east, south = (float(x) for x in ext)
+            return south, west, north, east
+        coords = (feat.get("geometry") or {}).get("coordinates")  # [lon, lat]
+        if coords and len(coords) == 2:
+            lon, lat = float(coords[0]), float(coords[1])
+            pad = 0.15  # ~15 km box around a point with no extent
+            return lat - pad, lon - pad, lat + pad, lon + pad
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
+    """Resolve a place name to a (south, west, north, east) bounding box.
+
+    Tries Nominatim first, then Photon (Komoot) on different infrastructure —
+    so geocoding still works when one blocks the caller's IP. Raises
+    ProspectError only if neither can resolve the place."""
+    place = (place or "").strip()
+    if not place:
+        raise ProspectError("a location is required (city, region or country)")
+    fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT, retries=2))
+    last_err: Exception | None = None
+    for resolver in (_geocode_nominatim, _geocode_photon):
+        try:
+            box = resolver(place, fetch)
+        except ProspectError as e:
+            last_err = e
+            continue
+        if box:
+            return box
+    if last_err:
+        # Both reachable attempts failed upstream — surface the reason.
+        raise last_err
+    raise ProspectError(f"couldn't find a place called '{place}'")
 
 
 _KW_SANITIZE = re.compile(r"[^a-z0-9 ]+")
