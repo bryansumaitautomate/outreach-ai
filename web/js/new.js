@@ -544,7 +544,7 @@ NV.assistant = async (el) => {
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
         </button>
       </form>
-      <p class="nova-foot">Shift + Enter for a new line · Emails require your approval in Review.</p>`
+      <p class="nova-foot">Shift + Enter for a new line · Nova acts on its own, but asks before deleting or sending.</p>`
       : '<a class="btn primary" href="#/ai">Connect your AI key to chat with Nova</a>'}
     </div></section>`;
 
@@ -652,23 +652,11 @@ NV.assistant = async (el) => {
       ? `<div class="nova-acts">${m.actions.map((a, i) =>
           `<button class="btn sm" data-act="${i}">${esc(novaActLabel(a))}</button>`).join("")}</div>`
       : "";
-    // Intent lead-in ("I'll …") + a collapsible steps trace, so you can see
-    // how Nova is thinking before the final answer.
+    // Intent lead-in ("I'll …") before the final answer.
     const intentHtml = m.intent
       ? `<div class="nova-intent">${fmtNova(m.intent)}</div>` : "";
-    const steps = m.steps || [];
-    const stepsHtml = steps.length ? `
-      <div class="nova-steps">
-        <button class="nova-steps-head" type="button" aria-expanded="false">
-          <span class="nova-chev">${wic("chevron")}</span>
-          <span>${steps.length} step${steps.length > 1 ? "s" : ""}</span>
-          ${m.secs != null ? `<span class="nova-sdot">·</span><span>${m.secs}s</span>` : ""}
-          <span class="nova-trace">Trace</span>
-        </button>
-        <ol class="nova-steps-list" hidden>${steps.map((s) => `<li>${fmtNova(s)}</li>`).join("")}</ol>
-      </div>` : "";
     return `<div class="nova-msg ${who}">
-      <div class="nova-body">${intentHtml}${stepsHtml}<div class="nova-text">${fmtNova(m.content)}</div>${acts}</div>
+      <div class="nova-body">${intentHtml}<div class="nova-text">${fmtNova(m.content)}</div>${acts}</div>
     </div>`;
   };
 
@@ -683,16 +671,8 @@ NV.assistant = async (el) => {
       if (!m) return;
       // Action buttons.
       if (m.actions) $$("[data-act]", node).forEach((btn) => {
-        btn.addEventListener("click", () => runNovaAction(m.actions[parseInt(btn.dataset.act, 10)]));
-      });
-      // Steps trace toggle.
-      const head = node.querySelector(".nova-steps-head");
-      if (head) head.addEventListener("click", () => {
-        const list = node.querySelector(".nova-steps-list");
-        const open = list.hidden;
-        list.hidden = !open;
-        head.setAttribute("aria-expanded", String(open));
-        head.closest(".nova-steps").classList.toggle("open", open);
+        const i = parseInt(btn.dataset.act, 10);
+        btn.addEventListener("click", () => runNovaAction(m.actions[i], i));
       });
     });
     scroll();
@@ -739,13 +719,26 @@ NV.assistant = async (el) => {
     }
   }
 
-  // Nova now carries out its own write actions server-side (see
-  // api._execute_nova_actions) — the only actions that reach the UI are
-  // navigation links, which move the user and so stay a click.
-  function runNovaAction(a) {
+  // Nova runs its plain writes itself (server-side). What reaches the UI is
+  // either a navigation link, or a destructive/outbound action that needs an
+  // explicit confirm — on confirm the server performs exactly that one action.
+  async function runNovaAction(a, index) {
     if (!a) return;
     if (a.type === "navigate") { location.hash = a.href; return; }
     if (a.type === "find_people") { location.hash = `#/company/${a.company_id}`; return; }
+    const spec = novaConfirmSpec(a);
+    if (!spec) return;
+    if (!(await confirmDialog(spec.msg, { confirmLabel: spec.label, danger: spec.danger }))) return;
+    lock(true);
+    try {
+      const chat = await api(path + "/" + current, {
+        body: { workspace, length: messages.length, confirm: index }, timeout: 90000
+      });
+      threads = [{ id: chat.id, title: chat.title }, ...threads.filter(t => t.id !== chat.id)];
+      show(chat);
+      if (typeof refreshReviewBadge === "function") refreshReviewBadge();
+    } catch (e) { toast(e.message, "bad"); }
+    finally { lock(false); }
   }
 
   if (input) {
@@ -780,16 +773,35 @@ function fmtNova(text) {
     .replace(/\n/g, "<br>");
 }
 
+// Label for the buttons that still reach the UI: navigation links, and the
+// destructive / outbound actions that need an explicit confirm.
 function novaActLabel(a) {
-  if (a.type === "create_list") return `＋ Create list “${a.name}”`;
-  if (a.type === "create_campaign") return `＋ Create campaign “${a.name}”`;
-  if (a.type === "generate_drafts") return `✎ Draft emails for “${a.campaign_name}”`;
-  if (a.type === "set_campaign_from") return `✉ Set “${a.campaign_name}” sender to ${a.from_email}`;
-  if (a.type === "set_campaign_status") return `${a.status === "active" ? "▶ Activate" : "⏸ Pause"} “${a.campaign_name}”`;
-  if (a.type === "find_people") return `🔎 Find people at “${a.company_name}”`;
-  if (a.type === "suppress_address") return `⛔ Never email ${a.email}`;
   if (a.type === "navigate") return `→ ${a.label || a.href}`;
+  if (a.type === "find_people") return `🔎 Find people at “${a.company_name}”`;
+  if (a.type === "delete_list") return `🗑 Delete list “${a.list_name}”`;
+  if (a.type === "delete_contact") return `🗑 Delete ${a.contact_name || "contact"}`;
+  if (a.type === "delete_campaign") return `🗑 Delete campaign “${a.campaign_name}”`;
+  if (a.type === "suppress_address") return `⛔ Never email ${a.email}`;
+  if (a.type === "approve_and_send") return `✉ Approve & send “${a.campaign_name}”`;
   return a.type;
+}
+
+// Confirm dialog copy for each destructive / outbound action.
+function novaConfirmSpec(a) {
+  switch (a.type) {
+    case "delete_list":
+      return { msg: `Permanently delete the list “${a.list_name}”? Contacts stay; only the list is removed.`, label: "Delete list", danger: true };
+    case "delete_contact":
+      return { msg: `Permanently delete ${a.contact_name || "this contact"}?`, label: "Delete contact", danger: true };
+    case "delete_campaign":
+      return { msg: `Permanently delete the campaign “${a.campaign_name}” and its drafts?`, label: "Delete campaign", danger: true };
+    case "suppress_address":
+      return { msg: `Add ${a.email} to your suppression list? It will never be emailed.`, label: "Suppress", danger: true };
+    case "approve_and_send":
+      return { msg: `Approve every pending draft in “${a.campaign_name}” and send them live now? This sends real email and can't be undone.`, label: "Approve & send", danger: true };
+    default:
+      return null;
+  }
 }
 
 /* =====================================================================

@@ -846,60 +846,121 @@ def enrich_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
-def _execute_nova_actions(conn, actions):
-    """Nova acts on its own: perform each proposed WRITE action now, server-side,
-    inside the acting member's workspace scope — no human click required.
+def _run_nova_action(conn, a):
+    """Carry out ONE Nova action server-side, in the acting member's scope, and
+    return a short human note of what happened. Covers both the plain writes and
+    (once the user has confirmed them) the destructive / outbound actions."""
+    t = a.get("type")
+    if t == "create_list":
+        list_create(conn, {}, {"name": a["name"]})
+        return f"Created the list \u201c{a['name']}\u201d."
+    if t == "rename_list":
+        models.rename_contact_list(conn, a["list_id"], a["name"])
+        return f"Renamed the list to \u201c{a['name']}\u201d."
+    if t == "delete_list":
+        models.delete_contact_list(conn, a["list_id"])
+        return f"Deleted the list \u201c{a['list_name']}\u201d."
+    if t == "add_to_list":
+        if a.get("all"):
+            ids = [c["id"] for c in models.list_contacts(conn, limit=100000)]
+        elif a.get("company_id"):
+            ids = [c["id"] for c in models.list_contacts(
+                conn, company_id=a["company_id"], limit=100000)]
+        else:
+            ids = a.get("contact_ids") or []
+        added = models.add_contacts_to_list(conn, a["list_id"], ids) if ids else 0
+        return (f"Added {added} contact{'s' if added != 1 else ''} to "
+                f"\u201c{a['list_name']}\u201d." if added else
+                f"No new contacts to add to \u201c{a['list_name']}\u201d "
+                f"(they were already on it, or none matched).")
+    if t == "remove_from_list":
+        models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
+        return f"Removed that contact from \u201c{a['list_name']}\u201d."
+    if t == "create_contact":
+        contact_create(conn, {}, {k: a[k] for k in
+                                  ("first_name", "last_name", "email", "company_id")
+                                  if a.get(k)})
+        who = (f"{a['first_name']} {a.get('last_name','')}".strip()
+               or a.get("email") or "the contact")
+        return f"Added {who} to your contacts."
+    if t == "delete_contact":
+        models.delete_contact(conn, a["contact_id"])
+        return f"Deleted the contact {a.get('contact_name') or ''}.".strip()
+    if t == "create_campaign":
+        campaign_create(conn, {}, {"name": a["name"]})
+        return f"Created the campaign \u201c{a['name']}\u201d."
+    if t == "rename_campaign":
+        campaign_update(conn, {}, {"name": a["name"]}, a["campaign_id"])
+        return f"Renamed the campaign to \u201c{a['name']}\u201d."
+    if t == "delete_campaign":
+        models.delete_campaign(conn, a["campaign_id"])
+        return f"Deleted the campaign \u201c{a['campaign_name']}\u201d."
+    if t == "generate_drafts":
+        _, r = campaign_review(conn, {}, {}, a["campaign_id"])
+        made = r.get("drafted", 0)
+        return (f"Drafted {made} email{'s' if made != 1 else ''} for "
+                f"\u201c{a['campaign_name']}\u201d \u2014 waiting for your "
+                f"approval in Review." if made else
+                f"\u201c{a['campaign_name']}\u201d already has drafts for everyone "
+                f"eligible \u2014 they're in Review.")
+    if t == "set_campaign_from":
+        campaign_update(conn, {}, {"from_email": a["from_email"],
+                                   "from_name": a.get("from_name", "")},
+                        a["campaign_id"])
+        return (f"Set the sender for \u201c{a['campaign_name']}\u201d to "
+                f"{a['from_email']}.")
+    if t == "set_campaign_status":
+        campaign_update(conn, {}, {"status": a["status"]}, a["campaign_id"])
+        return ((f"Activated \u201c{a['campaign_name']}\u201d \u2014 approved emails "
+                 f"will send on the next worker run.") if a["status"] == "active"
+                else f"Paused \u201c{a['campaign_name']}\u201d.")
+    if t == "approve_and_send":
+        # Approve every pending draft at its current revision/recipient, then send
+        # live. The user confirmed this action, which stands in for per-item review.
+        cid = a["campaign_id"]
+        msgs = models.list_messages(conn, campaign_id=cid, limit=100000)
+        items = [{"id": m["id"], "expected_revision": m["revision"],
+                  "expected_recipient": (m.get("email") or "").strip().lower()}
+                 for m in msgs if m["status"] == "pending_approval"]
+        if not items:
+            return (f"\u201c{a['campaign_name']}\u201d has no pending drafts to send "
+                    f"\u2014 draft some first.")
+        _, r = campaign_approve_send(conn, {}, {"live": True, "items": items}, cid)
+        held = len(r.get("held_review") or [])
+        return (f"Approved and sent {r.get('sent', 0)} email"
+                f"{'s' if r.get('sent', 0) != 1 else ''} for "
+                f"\u201c{a['campaign_name']}\u201d."
+                + (f" {held} were held (changed since drafting)." if held else ""))
+    if t == "suppress_address":
+        suppressions_create(conn, {}, {"email": a["email"], "reason": "nova"})
+        return f"{a['email']} is now suppressed \u2014 it will never be emailed."
+    return None
 
-    The human review/approval/send gate is deliberately untouched: nothing here
-    sends email or approves a draft. The riskiest things Nova can do are create a
-    draft (which lands in Review like any other) or activate a campaign (which
-    only lets ALREADY-approved emails send on the next worker run). Navigation
-    actions move the user rather than write, so they are handed back to the UI as
-    links instead of being executed. Returns (notes, nav_actions)."""
-    notes, nav = [], []
+
+def _execute_nova_actions(conn, actions):
+    """Split Nova's actions into what runs now vs. what waits for a confirm.
+
+    Plain writes execute immediately (returned as notes). Destructive/outbound
+    actions (assistant.CONFIRM_TYPES) and navigation (assistant.NAV_TYPES) are
+    handed back to the UI as pending actions — the client renders a confirm
+    button or a link, and a confirmed action comes back via ``confirm`` below.
+    Returns (notes, pending_actions)."""
+    from . import assistant
+    notes, pending = [], []
     for a in actions:
         t = a.get("type")
+        if t in assistant.CONFIRM_TYPES or t in assistant.NAV_TYPES:
+            pending.append(a)
+            continue
         try:
-            if t in ("navigate", "find_people"):
-                nav.append(a)
-                continue
-            if t == "create_list":
-                list_create(conn, {}, {"name": a["name"]})
-                notes.append(f"Created the list \u201c{a['name']}\u201d.")
-            elif t == "create_campaign":
-                campaign_create(conn, {}, {"name": a["name"]})
-                notes.append(f"Created the campaign \u201c{a['name']}\u201d.")
-            elif t == "generate_drafts":
-                _, r = campaign_review(conn, {}, {}, a["campaign_id"])
-                made = r.get("drafted", 0)
-                notes.append(
-                    f"Drafted {made} email{'s' if made != 1 else ''} for "
-                    f"\u201c{a['campaign_name']}\u201d \u2014 waiting for your "
-                    f"approval in Review." if made else
-                    f"\u201c{a['campaign_name']}\u201d already has drafts for "
-                    f"everyone eligible \u2014 they're in Review.")
-            elif t == "set_campaign_from":
-                campaign_update(conn, {}, {"from_email": a["from_email"],
-                                           "from_name": a.get("from_name", "")},
-                                a["campaign_id"])
-                notes.append(f"Set the sender for \u201c{a['campaign_name']}\u201d "
-                             f"to {a['from_email']}.")
-            elif t == "set_campaign_status":
-                campaign_update(conn, {}, {"status": a["status"]}, a["campaign_id"])
-                notes.append(
-                    (f"Activated \u201c{a['campaign_name']}\u201d. Approved emails "
-                     f"will send on the next worker run \u2014 each was still "
-                     f"approved by you in Review.") if a["status"] == "active"
-                    else f"Paused \u201c{a['campaign_name']}\u201d.")
-            elif t == "suppress_address":
-                suppressions_create(conn, {}, {"email": a["email"], "reason": "nova"})
-                notes.append(f"{a['email']} is now suppressed \u2014 it will never "
-                             f"be emailed.")
+            note = _run_nova_action(conn, a)
+            if note:
+                notes.append(note)
         except ApiError as e:
             notes.append(f"Couldn't complete that step: {e.message}")
         except Exception as e:  # keep one bad action from sinking the whole turn
             notes.append(f"Couldn't complete that step: {e}")
-    return notes, nav
+    return notes, pending
 
 
 def assistant_threads(conn, user_id, method, thread_id, body):
@@ -940,13 +1001,24 @@ def assistant_threads(conn, user_id, method, thread_id, body):
     if body.get("workspace") != scope[1]:
         raise ApiError(409, "Workspace changed. Reload before continuing.")
 
-    if thread_id and "action" in body:
-        index = opt_int(body, "action")
-        actions = messages[-1].get("actions", [])
-        if index is None or index >= len(actions):
+    if thread_id and "confirm" in body:
+        # The user clicked "confirm" on a destructive / outbound action Nova
+        # offered. Execute exactly that one, now, and drop it from the pending set.
+        index = opt_int(body, "confirm")
+        actions = messages[-1].get("actions", []) if messages else []
+        if index is None or index < 0 or index >= len(actions):
             raise ApiError(400, "Invalid action")
-        messages[-1]["actions"] = []
-        messages.append({"role": "assistant", "content": req_str(body, "note", max_key="notes")})
+        try:
+            note = _run_nova_action(conn, actions[index]) or "Done."
+        except ApiError as e:
+            note = f"Couldn't complete that: {e.message}"
+        except Exception as e:
+            note = f"Couldn't complete that: {e}"
+        # Drop the confirmed action but keep any siblings still awaiting a click,
+        # and record the outcome on the same message so those buttons stay put.
+        messages[-1]["actions"] = [x for i, x in enumerate(actions) if i != index]
+        messages[-1]["content"] = (messages[-1].get("content", "")
+                                   + "\n\n\u2022 " + note).strip()
     else:
         text = req_str(body, "text", max_key="nova_text")
         if not thread_id:
@@ -954,15 +1026,15 @@ def assistant_threads(conn, user_id, method, thread_id, body):
         messages.append({"role": "user", "content": text})
         start = monotonic()
         _, result = assistant_chat(conn, {}, {"messages": messages[-20:]})
-        # Nova executes its own write actions now — no confirm button. Navigation
-        # actions stay as links for the UI. The review/approval/send gate is intact.
-        notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
+        # Plain writes run now; destructive/outbound + navigation come back as
+        # pending actions the UI confirms or links to.
+        notes, pending = _execute_nova_actions(conn, result.get("actions") or [])
         reply = result.get("reply") or "…"
         if notes:
             reply = (reply + "\n\n" + "\n".join("\u2022 " + n for n in notes)).strip()
         messages.append({"role": "assistant", "content": reply,
                          "intent": result.get("intent"), "steps": result.get("steps") or [],
-                         "actions": nav_actions,
+                         "actions": pending,
                          "secs": max(1, round(monotonic() - start))})
 
     data = json.dumps(messages)

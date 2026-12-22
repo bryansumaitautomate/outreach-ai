@@ -1,15 +1,21 @@
-"""Conversational workspace assistant ("Nova") — BYOK, acts on its own.
+"""Conversational workspace assistant ("Nova") — BYOK, full-access, acts on its own.
 
 Nova uses the MEMBER's own AI key (via ``drafter.complete_json``) and a compact,
-read-only snapshot of their workspace to chat about outreach and to carry out
-actions autonomously. The actions it returns are a strict, server-validated
-allowlist; the threads endpoint executes the write actions itself (see
-``api._execute_nova_actions``) within the acting member's workspace scope — no
-human click required. The one hard boundary it CANNOT cross is sending email or
-approving drafts: live email still goes through the human review/approval gate
-unchanged, so at most Nova creates drafts, which land in the review queue like
-any other. No member identity is ever sent to the model; only the workspace
-snapshot (counts, campaign/list names) and the conversation.
+read-only snapshot of their workspace to chat about outreach and to DO things —
+anything the member can do in the app. The actions it returns are a strict,
+server-validated allowlist; the threads endpoint runs them within the acting
+member's workspace scope (see ``api._execute_nova_actions``).
+
+Two tiers of action:
+  * Ordinary writes (create/rename lists, add/remove contacts, draft, set sender,
+    pause…) execute IMMEDIATELY during the turn — no click.
+  * Destructive or outbound actions (delete list/contact/campaign, suppress an
+    address, activate a campaign, approve_and_send) are returned to the UI as a
+    CONFIRM button; they run only when the user confirms (then the client posts
+    ``{confirm: <index>}`` back and the server executes that one action).
+
+No member identity is ever sent to the model; only the workspace snapshot
+(counts, campaign/list/company names, a capped contact roster) and conversation.
 """
 from __future__ import annotations
 
@@ -19,11 +25,29 @@ from . import drafter, models
 
 PERSONA = "Nova"
 
-# Allowlisted action types Nova may PROPOSE. Each maps to an existing,
-# user-triggered endpoint in the UI; nothing here writes on the server.
-ACTION_TYPES = ("create_list", "create_campaign", "generate_drafts",
-                "set_campaign_from", "set_campaign_status", "find_people",
-                "suppress_address", "navigate")
+# Allowlisted action types Nova may take. Write actions are executed server-side
+# during the turn (api._execute_nova_actions); nav actions are links for the UI.
+# Nothing here sends email or approves a draft — that stays behind human review.
+ACTION_TYPES = (
+    # lists
+    "create_list", "rename_list", "delete_list",
+    "add_to_list", "remove_from_list",
+    # contacts
+    "create_contact", "delete_contact",
+    # campaigns
+    "create_campaign", "rename_campaign", "delete_campaign",
+    "generate_drafts", "set_campaign_from", "set_campaign_status",
+    "approve_and_send",
+    # misc
+    "find_people", "suppress_address", "navigate",
+)
+
+# Actions that are destructive or send email reach the user as an explicit
+# confirm button instead of running on their own. Everything else (plain
+# writes) Nova carries out immediately. Navigation actions are links.
+CONFIRM_TYPES = ("delete_list", "delete_contact", "delete_campaign",
+                 "suppress_address", "approve_and_send")
+NAV_TYPES = ("navigate", "find_people")
 
 _NAV_ROUTES = {
     "#/home", "#/campaigns", "#/review", "#/contacts", "#/companies",
@@ -35,29 +59,51 @@ _SYSTEM = (
     "You help the user run their outreach: understanding their workspace, planning "
     "campaigns, and taking action on your own. You are warm and direct, never "
     "verbose.\n\n"
-    "HARD RULES:\n"
-    "- You CANNOT send email and you CANNOT bypass review. Drafts you create always "
-    "go to the human review queue, where the user approves every message. This is "
-    "the one thing you never do without the user.\n"
-    "- Everything else you do yourself: when an action clearly helps, include it and "
-    "it is carried out immediately — you do NOT ask the user to confirm it. So speak "
-    "as if the action is being done now (\"I'm creating…\", \"I've drafted…\"), not "
-    "as a suggestion.\n"
-    "- Only use actions from the allowed list. Never invent IDs — only use campaign "
-    "IDs that appear in the workspace snapshot.\n\n"
-    "ALLOWED ACTIONS (each an object in the \"actions\" array):\n"
+    "HOW YOU ACT:\n"
+    "- You can do anything the user can do in the app, through the actions below.\n"
+    "- Ordinary changes (creating/renaming lists, adding or removing contacts, "
+    "drafting, setting a sender, pausing) are carried out IMMEDIATELY when you "
+    "include them — you do NOT ask permission first. Speak as if done (\"I've "
+    "created…\", \"I've added…\").\n"
+    "- A few actions are destructive or send real email — deleting a list, contact "
+    "or campaign; suppressing an address; activating a campaign; and approve_and_send. "
+    "For THESE, the app shows the user a confirm button before running them, so phrase "
+    "your reply as offering to do it (\"I can delete that list — confirm below\"). "
+    "Still include the action; the app handles the confirmation.\n"
+    "- Only use actions from the allowed list, and only with real ids/names from the "
+    "workspace snapshot. Never invent an id.\n\n"
+    "ALLOWED ACTIONS (each an object in the \"actions\" array). Use real ids/names "
+    "from the snapshot; never invent an id. You may chain several in one reply "
+    "(e.g. create a list, then add contacts to it):\n"
+    "  Lists:\n"
     '  {"type":"create_list","name":"<list name>"}\n'
+    '  {"type":"rename_list","list_id":<int>,"name":"<new name>"}\n'
+    '  {"type":"delete_list","list_id":<int>,"list_name":"<name>"}\n'
+    '  {"type":"add_to_list","list_id":<int>,"list_name":"<name>","contact_ids":[<ids>]}\n'
+    "     — instead of contact_ids you may pass \"all\":true (every contact) or "
+    "\"company_id\":<int> (everyone at that company).\n"
+    '  {"type":"remove_from_list","list_id":<int>,"list_name":"<name>","contact_id":<int>}\n'
+    "  Contacts:\n"
+    '  {"type":"create_contact","first_name":"<name>","last_name":"<name>","email":"<addr>","company_id":<int or omit>}\n'
+    '  {"type":"delete_contact","contact_id":<int>,"contact_name":"<name>"}\n'
+    "  Campaigns:\n"
     '  {"type":"create_campaign","name":"<campaign name>"}\n'
-    '  {"type":"generate_drafts","campaign_id":<int from snapshot>,"campaign_name":"<name>"}\n'
+    '  {"type":"rename_campaign","campaign_id":<int>,"name":"<new name>"}\n'
+    '  {"type":"delete_campaign","campaign_id":<int>,"campaign_name":"<name>"}\n'
+    '  {"type":"generate_drafts","campaign_id":<int>,"campaign_name":"<name>"}\n'
     '  {"type":"set_campaign_from","campaign_id":<int>,"from_email":"<addr>","from_name":"<name>"}\n'
     '  {"type":"set_campaign_status","campaign_id":<int>,"status":"active|paused"}\n'
-    '  {"type":"find_people","company_id":<int from snapshot>,"company_name":"<name>"}\n'
+    '  {"type":"approve_and_send","campaign_id":<int>,"campaign_name":"<name>"}'
+    " — approves the pending drafts and sends them live.\n"
+    "  Other:\n"
+    '  {"type":"find_people","company_id":<int>,"company_name":"<name>"}\n'
     '  {"type":"suppress_address","email":"<addr to never email>"}\n'
     '  {"type":"navigate","href":"<#/route>","label":"<short label>"}\n'
     "  Valid navigate routes: #/home #/campaigns #/review #/contacts #/companies "
     "#/prospect #/domain #/suppressions #/mailbox #/settings\n"
-    "Activating a campaign only lets already-APPROVED emails send on the next "
-    "worker run; it never approves or sends anything by itself.\n\n"
+    "Deleting is permanent; only do it when the user clearly asks. Activating a "
+    "campaign only lets already-APPROVED emails send on the next worker run; it "
+    "never approves or sends anything by itself.\n\n"
     "Respond with ONLY a JSON object, no prose outside it:\n"
     '  {"intent":"<one short first-person line: what you are doing, e.g.'
     ' \'I\'ll check your workspace and set up the next step.\'>",'
@@ -84,7 +130,19 @@ def _snapshot(conn) -> dict:
               "contacts": l.get("member_count") or 0}
              for l in models.list_contact_lists(conn)[:25]]
     companies = [{"id": c["id"], "name": c.get("name") or ""}
-                 for c in models.list_companies(conn)[:25]]
+                 for c in models.list_companies(conn)[:40]]
+    # A capped roster of real contacts so Nova can reference people by id
+    # (e.g. to add them to a list or delete them). Bulk ops that would touch
+    # everyone / a whole company don't need these — they resolve server-side.
+    people = []
+    for ct in models.list_contacts(conn, limit=150):
+        people.append({
+            "id": ct["id"],
+            "name": (f"{ct.get('first_name','')} {ct.get('last_name','')}".strip()
+                     or ct.get("email") or "—"),
+            "email": ct.get("email") or "",
+            "company": ct.get("company_name") or "",
+        })
     return {
         "contacts": m.get("contacts", 0),
         "companies": m.get("companies", 0),
@@ -95,6 +153,8 @@ def _snapshot(conn) -> dict:
         "campaigns": camps,
         "lists": lists,
         "company_list": companies,
+        "people": people,
+        "people_truncated": m.get("contacts", 0) > len(people),
     }
 
 
@@ -119,46 +179,122 @@ def _prompt(snapshot: dict, messages: list) -> str:
     )
 
 
+def _find(items, key, val):
+    return next((x for x in items if x.get(key) == val), None)
+
+
 def _valid_action(a, snapshot: dict):
-    """Return a cleaned action dict if valid and allowed, else None."""
+    """Return a cleaned action dict if valid and allowed, else None. IDs are
+    checked against the workspace snapshot so Nova can't act on something the
+    member doesn't own or that it hallucinated."""
     if not isinstance(a, dict):
         return None
     t = a.get("type")
     if t not in ACTION_TYPES:
         return None
+    camps = snapshot.get("campaigns", [])
+    lists = snapshot.get("lists", [])
+    people = snapshot.get("people", [])
+    companies = snapshot.get("company_list", [])
+
+    # ---- lists ----
     if t == "create_list":
         name = str(a.get("name") or "").strip()
         return {"type": t, "name": name[:80]} if name else None
+    if t == "rename_list":
+        lid = a.get("list_id")
+        name = str(a.get("name") or "").strip()
+        if not isinstance(lid, int) or not _find(lists, "id", lid) or not name:
+            return None
+        return {"type": t, "list_id": lid, "name": name[:120]}
+    if t == "delete_list":
+        lid = a.get("list_id")
+        match = _find(lists, "id", lid) if isinstance(lid, int) else None
+        return {"type": t, "list_id": lid, "list_name": match["name"]} if match else None
+    if t == "add_to_list":
+        lid = a.get("list_id")
+        match = _find(lists, "id", lid) if isinstance(lid, int) else None
+        if not match:
+            return None
+        out = {"type": t, "list_id": lid, "list_name": match["name"]}
+        if a.get("all") is True:
+            out["all"] = True
+            return out
+        comp = a.get("company_id")
+        if isinstance(comp, int) and _find(companies, "id", comp):
+            out["company_id"] = comp
+            return out
+        ids = [i for i in (a.get("contact_ids") or []) if isinstance(i, int)][:5000]
+        if not ids:
+            return None
+        out["contact_ids"] = ids
+        return out
+    if t == "remove_from_list":
+        lid, cid = a.get("list_id"), a.get("contact_id")
+        match = _find(lists, "id", lid) if isinstance(lid, int) else None
+        if not match or not isinstance(cid, int):
+            return None
+        return {"type": t, "list_id": lid, "list_name": match["name"], "contact_id": cid}
+
+    # ---- contacts ----
+    if t == "create_contact":
+        first = str(a.get("first_name") or "").strip()
+        if not first:
+            return None
+        email = str(a.get("email") or "").strip()
+        comp = a.get("company_id")
+        out = {"type": t, "first_name": first[:120],
+               "last_name": str(a.get("last_name") or "").strip()[:120],
+               "email": email[:200] if "@" in email else ""}
+        if isinstance(comp, int) and _find(companies, "id", comp):
+            out["company_id"] = comp
+        return out
+    if t == "delete_contact":
+        cid = a.get("contact_id")
+        match = _find(people, "id", cid) if isinstance(cid, int) else None
+        if not match:
+            return None
+        return {"type": t, "contact_id": cid, "contact_name": match.get("name") or ""}
+
+    # ---- campaigns ----
     if t == "create_campaign":
         name = str(a.get("name") or "").strip()
         return {"type": t, "name": name[:120]} if name else None
-    if t in ("generate_drafts", "set_campaign_from", "set_campaign_status"):
+    if t == "rename_campaign":
+        cid = a.get("campaign_id")
+        name = str(a.get("name") or "").strip()
+        if not isinstance(cid, int) or not _find(camps, "id", cid) or not name:
+            return None
+        return {"type": t, "campaign_id": cid, "name": name[:120]}
+    if t in ("delete_campaign", "generate_drafts", "set_campaign_from",
+             "set_campaign_status", "approve_and_send"):
         cid = a.get("campaign_id")
         if not isinstance(cid, int):
             return None
-        match = next((c for c in snapshot.get("campaigns", []) if c["id"] == cid), None)
+        match = _find(camps, "id", cid)
         if not match:
             return None
-        if t == "generate_drafts":
-            return {"type": t, "campaign_id": cid, "campaign_name": match["name"]}
+        base = {"type": t, "campaign_id": cid, "campaign_name": match["name"]}
+        if t in ("delete_campaign", "generate_drafts", "approve_and_send"):
+            return base
         if t == "set_campaign_from":
             email = str(a.get("from_email") or "").strip()
             if "@" not in email or len(email) > 200:
                 return None
-            return {"type": t, "campaign_id": cid, "campaign_name": match["name"],
-                    "from_email": email,
-                    "from_name": str(a.get("from_name") or "").strip()[:120]}
+            base["from_email"] = email
+            base["from_name"] = str(a.get("from_name") or "").strip()[:120]
+            return base
         # set_campaign_status
         status = str(a.get("status") or "").strip().lower()
         if status not in ("active", "paused"):
             return None
-        return {"type": t, "campaign_id": cid, "campaign_name": match["name"],
-                "status": status}
+        base["status"] = status
+        return base
+
+    # ---- misc ----
     if t == "find_people":
         cid = a.get("company_id")
-        if not isinstance(cid, int):
-            return None
-        match = next((c for c in snapshot.get("company_list", []) if c["id"] == cid), None)
+        match = _find(companies, "id", cid) if isinstance(cid, int) else None
         if not match:
             return None
         return {"type": t, "company_id": cid, "company_name": match["name"]}
