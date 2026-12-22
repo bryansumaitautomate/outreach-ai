@@ -2193,7 +2193,7 @@ function domainProviderModal(dom, catalog, secretsOk) {
   const recRows = (recs) => (recs && recs.length)
     ? `<div class="w-provrecs">${recs.map((r) => `
         <div class="w-provrec">
-          <span class="w-provrec-tag">${esc(r.label || r.type)} · ${esc(r.type)}</span>
+          <span class="w-provrec-tag">${esc(r.label || r.type)} · ${esc(r.type)}${r.status ? ` <span class="w-status ${r.status === "verified" ? "sent" : (r.status === "failed" ? "warn" : "neutral")}" style="margin-left:6px">${esc(r.status)}</span>` : ""}</span>
           <div class="w-provrec-kv"><span class="w-muted">Name</span><code>${esc(r.name)}</code></div>
           <div class="w-provrec-kv"><span class="w-muted">Value</span><code>${esc(r.value)}</code></div>
           ${r.priority != null ? `<div class="w-provrec-kv"><span class="w-muted">Priority</span><code>${esc(String(r.priority))}</code></div>` : ""}

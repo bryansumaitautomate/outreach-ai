@@ -1268,6 +1268,15 @@ def domain_provider_refresh(conn, params, body, domain_id: int):
         res = providers.refresh_domain(provider, creds, d.get("provider_remote_id"))
     except providers.ProviderError as e:
         raise ApiError(400, str(e))
+    # Diagnostic (no secrets — DNS record names/statuses are public data): shows
+    # exactly what the provider reports so a stuck "pending" can be pinpointed.
+    try:
+        print(f"[provider] refresh domain={d.get('domain')} provider={provider} "
+              f"remote_id={d.get('provider_remote_id')} status={res.get('status')} "
+              f"records={[(r.get('label'), r.get('name'), r.get('status')) for r in (res.get('records') or [])]}",
+              flush=True)
+    except Exception:
+        pass
     now = _now_stamp()
     verified_at = now if res.get("status") == "verified" else None
     conn.execute(
