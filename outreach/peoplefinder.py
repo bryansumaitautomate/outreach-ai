@@ -29,6 +29,8 @@ _TIMEOUT = 20
 _PROVIDERS = {
     "hunter": ("Hunter.io", "api.hunter.io",
                "https://hunter.io/api-keys"),
+    "apollo": ("Apollo.io", "api.apollo.io",
+               "https://developer.apollo.io/keys/"),
 }
 DEFAULT_PROVIDER = "hunter"
 
@@ -140,6 +142,24 @@ def _http_get_json(url: str) -> tuple[int, dict]:
         raise ProviderError(f"could not reach the enrichment provider: {e}")
 
 
+def _http_post_json(url: str, payload: dict, headers: dict) -> tuple[int, dict]:
+    body = json.dumps(payload).encode("utf-8")
+    h = {"User-Agent": "outreach-ai", "Accept": "application/json",
+         "Content-Type": "application/json"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=body, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return e.code, {}
+    except Exception as e:
+        raise ProviderError(f"could not reach the enrichment provider: {e}")
+
+
 def _hunter_domain_search(domain: str, api_key: str, limit: int) -> list[dict]:
     """Hunter.io domain-search -> normalized people suggestions.
     Only the domain + key leave this app; never a member's identity."""
@@ -170,9 +190,47 @@ def _hunter_domain_search(domain: str, api_key: str, limit: int) -> list[dict]:
     return people
 
 
+def _apollo_domain_search(domain: str, api_key: str, limit: int) -> list[dict]:
+    """Apollo.io People Search -> normalized suggestions. Header-auth POST.
+
+    Only the company domain + key leave this app. Apollo may return masked
+    emails (e.g. 'email_not_unlocked@domain.com') on plans without unlock
+    credits; those still provide names/titles for the review-before-save flow,
+    and we drop the placeholder email so nothing bogus is saved."""
+    payload = {"q_organization_domains_list": [domain],
+               "page": 1, "per_page": max(1, min(limit, 25))}
+    status, data = _http_post_json("https://api.apollo.io/api/v1/mixed_people/search",
+                                   payload, {"X-Api-Key": api_key})
+    if status in (401, 403):
+        raise ProviderError("the enrichment provider rejected the API key")
+    if status == 429:
+        raise ProviderError("enrichment rate limit or quota reached on your key")
+    if status >= 400:
+        msg = (data.get("error") or data.get("message")
+               or f"provider error (HTTP {status})")
+        raise ProviderError(str(msg)[:200])
+    people = []
+    for e in (data.get("people") or []):
+        if not isinstance(e, dict):
+            continue
+        email = (e.get("email") or "").strip()
+        if "email_not_unlocked" in email.lower() or email.lower() == "null":
+            email = ""
+        people.append({
+            "first_name": (e.get("first_name") or "").strip(),
+            "last_name": (e.get("last_name") or "").strip(),
+            "title": (e.get("title") or "").strip(),
+            "email": email,
+            "source": "Apollo.io",
+        })
+    return people
+
+
 def _search(provider: str, domain: str, api_key: str, limit: int) -> list[dict]:
     if provider == "hunter":
         return _hunter_domain_search(domain, api_key, limit)
+    if provider == "apollo":
+        return _apollo_domain_search(domain, api_key, limit)
     raise ProviderError(f"unknown enrichment provider: {provider}")
 
 

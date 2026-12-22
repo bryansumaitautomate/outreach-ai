@@ -617,6 +617,49 @@ class PeopleFinderTest(unittest.TestCase):
         finally:
             u.urlopen = orig
 
+    def test_apollo_parse_masks_locked_email_and_auth_errors(self):
+        import urllib.request as u
+        import urllib.error
+        ok_body = (b'{"people":[{"first_name":"Dana","last_name":"Lee",'
+                   b'"title":"Head of Growth","email":"dana@x.io"},'
+                   b'{"first_name":"Sam","last_name":"Roe","title":"CEO",'
+                   b'"email":"email_not_unlocked@domain.com"}]}')
+        class R:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return ok_body
+        seen = {}
+        orig = u.urlopen
+        u.urlopen = lambda req, timeout=None: (
+            seen.update(url=req.full_url, key=req.get_header("X-api-key"),
+                        method=req.get_method()), R())[1]
+        try:
+            people = self.pf._apollo_domain_search("x.io", "apollo-key-123456", 10)
+        finally:
+            u.urlopen = orig
+        self.assertIn("api.apollo.io", seen["url"])
+        self.assertEqual(seen["method"], "POST")
+        self.assertEqual(seen["key"], "apollo-key-123456")   # header auth
+        self.assertEqual(people[0]["email"], "dana@x.io")
+        self.assertEqual(people[0]["title"], "Head of Growth")
+        self.assertEqual(people[1]["email"], "")              # locked email dropped
+        self.assertEqual(people[1]["first_name"], "Sam")      # name still kept
+        # A 403 becomes a clean ProviderError.
+        def boom(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 403, "no", {}, None)
+        u.urlopen = boom
+        try:
+            with self.assertRaises(self.pf.ProviderError):
+                self.pf._apollo_domain_search("x.io", "bad", 10)
+        finally:
+            u.urlopen = orig
+
+    def test_apollo_is_listed_as_a_provider(self):
+        self.assertIn("apollo", self.pf._PROVIDERS)
+        meta = self.pf._provider_meta()
+        self.assertEqual(meta["apollo"]["label"], "Apollo.io")
+
 
 class ProspectTest(unittest.TestCase):
     """OpenStreetMap prospecting: geocode + Overpass parsing, keyword filter,
