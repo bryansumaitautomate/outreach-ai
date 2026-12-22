@@ -356,48 +356,61 @@ NV.home = async (el) => {
   const hour = new Date().getHours();
   const greet = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
 
-  // Hero — the single next action, prominent.
+  const dateLine = new Date().toLocaleDateString(undefined,
+    { weekday: "long", month: "long", day: "numeric" });
+
+  // Hero — the single next action, prominent and calm.
   const hero = `
-    <div class="w-hero ${next.done ? "done" : ""}">
-      <span class="w-hero-ic">${wic(next.ic)}</span>
-      <div class="w-grow">
-        <div class="w-hero-eyebrow">${next.done ? "You’re all caught up" : "Your next step"}</div>
-        <div class="w-hero-title">${esc(next.title)}</div>
-        <div class="w-hero-desc">${esc(next.desc)}</div>
+    <div class="w-hero2 ${next.done ? "done" : ""}">
+      <div class="w-hero2-main">
+        <span class="w-hero2-eyebrow">${next.done ? "All caught up" : "Your next step"}</span>
+        <h2 class="w-hero2-title">${esc(next.title)}</h2>
+        <p class="w-hero2-desc">${esc(next.desc)}</p>
+        <a class="btn primary w-hero2-cta" href="${next.href}">${esc(next.cta)} →</a>
       </div>
-      <a class="btn primary w-hero-cta" href="${next.href}">${esc(next.cta)}</a>
+      <span class="w-hero2-ic">${wic(next.ic)}</span>
     </div>`;
 
-  // Metric cards — each links to its screen.
-  const metric = (ic, n, k, href, tone) => `
-    <a class="w-metric ${tone || ""}" href="${href}">
-      <span class="w-metric-ic">${wic(ic)}</span>
-      <span class="w-metric-n">${n}</span>
-      <span class="w-metric-k">${esc(k)}</span>
-    </a>`;
-  const metrics = `<div class="w-metrics">
-    ${metric("users", contacts, "Contacts", "#/contacts", "")}
-    ${metric("review", pending, pending === 1 ? "Needs review" : "Need review", "#/review", pending ? "warn" : "")}
-    ${metric("send", sent, sentLabel, "#/campaigns", "")}
-    ${metric("check", replied, "Replied", "#/campaigns", replied ? "ok" : "")}
+  // Four quiet stat chips.
+  const stat = (n, k, href, tone) => `
+    <a class="w-stat2 ${tone || ""}" href="${href}">
+      <span class="w-stat2-n">${n}</span><span class="w-stat2-k">${esc(k)}</span></a>`;
+  const statsRow = `<div class="w-stats2">
+    ${stat(contacts, "Contacts", "#/contacts", "")}
+    ${stat(pending, pending === 1 ? "Needs review" : "Need review", "#/review", pending ? "warn" : "")}
+    ${stat(sent, sentLabel, "#/campaigns", "")}
+    ${stat(replied, "Replied", "#/campaigns", replied ? "ok" : "")}
   </div>`;
 
-  // Outreach funnel — only once something has sent.
-  const replyPct = sent ? Math.round((replied / sent) * 100) : 0;
-  const funnelCard = sent > 0 ? `
-    <div class="w-sec"><h2>Outreach so far</h2>
-      <div class="w-panel"><div class="w-panel-body">
-        <div class="w-row" style="align-items:baseline"><span class="w-grow w-li-sub">Reply rate</span>
-          <strong style="font-size:18px">${replyPct}%</strong></div>
-        <div class="w-meter"><span style="width:${Math.max(replyPct, 2)}%"></span></div>
-        <div class="w-funnelstats">
-          <span><strong>${sent}</strong> ${esc(sentLabel.toLowerCase())}</span>
-          <span><strong>${replied}</strong> replied</span>
-          <span><strong>${bounced}</strong> bounced</span>
-        </div>
-      </div></div></div>` : "";
+  // Richer: a real 14-day send sparkline + headline rates.
+  const days = [];
+  const today = new Date();
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date(today); d.setDate(d.getDate() - i);
+    days.push(d.toISOString().slice(0, 10));
+  }
+  const byDay = m.sent_by_day || {};
+  const maxDay = Math.max(1, ...days.map((k) => byDay[k] || 0));
+  const total14 = days.reduce((s, k) => s + (byDay[k] || 0), 0);
+  const replyRate = (m.reply_rate != null) ? m.reply_rate : (sent ? Math.round((replied / sent) * 100) : 0);
+  const bars = days.map((k) => {
+    const n = byDay[k] || 0;
+    const h = n ? Math.max(10, Math.round(100 * n / maxDay)) : 0;
+    return `<span class="w-spark-col" title="${esc(fmtDay(k))}: ${n} ${LIVE ? "sent" : "simulated"}">
+      <span class="w-spark-bar${n ? "" : " z"}" style="height:${h}%"></span></span>`;
+  }).join("");
+  const activityCard = `
+    <div class="w-card2">
+      <div class="w-card2-head"><h3>Activity</h3><span class="w-faint">last 14 days</span></div>
+      <div class="w-spark">${bars}</div>
+      <div class="w-spark-foot">
+        <span><strong>${total14}</strong> ${LIVE ? "sent" : "simulated"}</span>
+        <span><strong>${replyRate}%</strong> reply rate</span>
+        <span><strong>${bounced}</strong> bounced</span>
+      </div>
+    </div>`;
 
-  // Campaigns at a glance.
+  // Campaigns at a glance (cleaner card).
   const campRows = camps.slice(0, 5).map((c) => `
     <a class="w-camprow" href="#/campaign/${c.id}">
       <span class="w-grow"><span class="w-li-main">${esc(c.name || "Campaign")}</span>
@@ -406,30 +419,48 @@ NV.home = async (el) => {
       <span class="w-camprow-go">${wic("chevron")}</span>
     </a>`).join("");
   const campaignsCard = anyCampaign ? `
-    <div class="w-sec"><div class="w-row" style="align-items:baseline">
-        <h2 class="w-grow">Campaigns</h2><a class="w-link" href="#/campaigns">All campaigns →</a></div>
-      <div class="w-panel"><div class="w-camplist">${campRows}</div></div></div>` : "";
+    <div class="w-card2">
+      <div class="w-card2-head"><h3>Campaigns</h3><a class="w-link" href="#/campaigns">All →</a></div>
+      <div class="w-camplist">${campRows}</div>
+    </div>` : "";
 
-  // Getting started — only while incomplete.
+  // Getting started — compact, only while incomplete.
   const checklist = steps.map((s) => `
     <li class="w-check ${s.done ? "on" : ""}">
       <span class="w-check-box">${s.done ? wic("check") : ""}</span>
       <a class="w-grow" href="${s.href}">${esc(s.label)}</a>
     </li>`).join("");
-  const gettingStarted = !allDone ? `
-    <div class="w-sec"><div class="w-row" style="align-items:baseline">
-        <h2 class="w-grow">Getting started</h2><span class="w-faint">${doneCount} of ${steps.length} done</span></div>
-      <div class="w-panel"><div class="w-panel-body">
-        <div class="w-meter" style="margin-bottom:16px"><span style="width:${progressPct}%"></span></div>
-        <ul class="w-checklist">${checklist}</ul></div></div></div>` : "";
+  const gsCard = !allDone ? `
+    <div class="w-card2">
+      <div class="w-card2-head"><h3>Getting started</h3><span class="w-faint">${doneCount}/${steps.length}</span></div>
+      <div class="w-meter" style="margin:2px 0 14px"><span style="width:${progressPct}%"></span></div>
+      <ul class="w-checklist">${checklist}</ul>
+    </div>` : "";
+
+  // When fully set up, the side column shows a quiet "what's next" card.
+  const sideDone = `
+    <div class="w-card2">
+      <div class="w-card2-head"><h3>Shortcuts</h3></div>
+      <ul class="w-checklist">
+        <li class="w-check on"><span class="w-check-box">${wic("review")}</span><a class="w-grow" href="#/review">Review queue</a></li>
+        <li class="w-check on"><span class="w-check-box">${wic("users")}</span><a class="w-grow" href="#/contacts">Add contacts</a></li>
+        <li class="w-check on"><span class="w-check-box">${wic("shield")}</span><a class="w-grow" href="#/domain">Sending domains</a></li>
+      </ul>
+    </div>`;
 
   el.innerHTML = wrap(`
-    ${wHead(`${greet}${firstName ? ", " + esc(firstName) : ""}`, "Here’s where things stand, and what to do next.")}
+    ${wHead(`${greet}${firstName ? ", " + esc(firstName) : ""}`, esc(dateLine))}
     ${hero}
-    ${metrics}
-    ${funnelCard}
-    ${campaignsCard}
-    ${gettingStarted}
+    ${statsRow}
+    <div class="w-home-cols">
+      <div class="w-home-main">
+        ${activityCard}
+        ${campaignsCard}
+      </div>
+      <div class="w-home-side">
+        ${allDone ? sideDone : gsCard}
+      </div>
+    </div>
   `);
 };
 NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
