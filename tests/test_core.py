@@ -3816,12 +3816,21 @@ class ProvidersTest(unittest.TestCase):
         import json
         from outreach import providers
         cat = providers.catalog()
-        self.assertEqual([c["id"] for c in cat],
-                         ["resend", "postmark", "sendgrid", "ses"])
-        self.assertEqual(cat[0]["kind"], "api")
-        self.assertEqual(providers.CATALOG["sendgrid"]["kind"], "smtp")
+        ids = [c["id"] for c in cat]
+        # The two API-wired providers come first, in this order.
+        self.assertEqual(ids[:2], ["resend", "postmark"])
+        self.assertEqual([cat[0]["kind"], cat[1]["kind"]], ["api", "api"])
+        # A broad set of guided-SMTP providers is offered too.
+        for pid in ("sendgrid", "ses", "mailgun", "brevo", "mailjet",
+                    "sparkpost", "smtp2go", "mandrill"):
+            self.assertIn(pid, ids)
+            self.assertEqual(providers.CATALOG[pid]["kind"], "smtp")
+            self.assertIn("host", providers.CATALOG[pid]["smtp"])  # SMTP hint present
+        # Exactly the api providers report as api-connected.
         self.assertTrue(providers.is_api_provider("resend"))
+        self.assertTrue(providers.is_api_provider("postmark"))
         self.assertFalse(providers.is_api_provider("sendgrid"))
+        self.assertFalse(providers.is_api_provider("mailgun"))
         self.assertEqual(providers.key_field_names("postmark"),
                          ["account_token", "server_token"])
         # The catalog declares key FIELDS (name/label/help) but never a value.

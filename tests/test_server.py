@@ -920,7 +920,9 @@ class DomainProviderApiTest(ServerTestBase):
         status, body, _, _ = self.get("/api/providers")
         self.assertEqual(status, 200)
         ids = [p["id"] for p in body["providers"]]
-        self.assertEqual(ids, ["resend", "postmark", "sendgrid", "ses"])
+        self.assertEqual(ids[:2], ["resend", "postmark"])     # API providers first
+        for pid in ("sendgrid", "ses", "mailgun", "brevo"):
+            self.assertIn(pid, ids)                           # more are offered
         self.assertTrue(body["providers"][0]["steps"])        # guided setup present
 
     def test_connect_hides_key_then_refresh_verifies(self):

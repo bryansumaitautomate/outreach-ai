@@ -336,12 +336,126 @@ CATALOG = {
             "Come back and open My Mailbox → Connect a mailbox, using the SES SMTP endpoint for your region.",
         ],
     },
+    "mailgun": {
+        "label": "Mailgun", "kind": "smtp",
+        "signup_url": "https://signup.mailgun.com/new/signup",
+        "docs_url": "https://documentation.mailgun.com/docs/mailgun/user-manual/sending-messages/#smtp-relay",
+        "blurb": "Developer-friendly, pay-as-you-go. Verify the domain in "
+                 "Mailgun, then connect its SMTP relay here as a mailbox.",
+        "smtp": {"host": "smtp.mailgun.org", "port": 587, "security": "starttls",
+                 "user": "postmaster@yourdomain.com",
+                 "password_help": "Mailgun → Sending → Domain settings → SMTP "
+                                  "credentials (use smtp.eu.mailgun.org in the "
+                                  "EU region)."},
+        "steps": [
+            "In Mailgun, add your domain (Sending → Domains → Add New Domain).",
+            "Publish the TXT/MX/CNAME records Mailgun lists at your DNS host, then verify in Mailgun.",
+            "Open Domain settings → SMTP credentials and copy the login + password.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host smtp.mailgun.org (or smtp.eu.mailgun.org), port 587 (STARTTLS).",
+        ],
+    },
+    "brevo": {
+        "label": "Brevo (Sendinblue)", "kind": "smtp",
+        "signup_url": "https://www.brevo.com/",
+        "docs_url": "https://help.brevo.com/hc/en-us/articles/7924908994450",
+        "blurb": "Generous free tier. Authenticate the domain in Brevo, then "
+                 "connect its SMTP relay here as a mailbox.",
+        "smtp": {"host": "smtp-relay.brevo.com", "port": 587,
+                 "security": "starttls", "user": "your Brevo login email",
+                 "password_help": "Brevo → SMTP & API → SMTP → your SMTP key "
+                                  "(not your account password)."},
+        "steps": [
+            "In Brevo, open Senders, Domains & Dedicated IPs → Domains → authenticate your domain.",
+            "Add the DKIM/Brevo-code records at your DNS host, then verify in Brevo.",
+            "Open SMTP & API → SMTP and copy your login + SMTP key.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host smtp-relay.brevo.com, port 587 (STARTTLS).",
+        ],
+    },
+    "mailjet": {
+        "label": "Mailjet", "kind": "smtp",
+        "signup_url": "https://www.mailjet.com/",
+        "docs_url": "https://documentation.mailjet.com/hc/en-us/articles/360043229473",
+        "blurb": "Simple SMTP relay. Authenticate the domain in Mailjet, then "
+                 "connect it here as a mailbox.",
+        "smtp": {"host": "in-v3.mailjet.com", "port": 587, "security": "starttls",
+                 "user": "your Mailjet API key",
+                 "password_help": "Username = your API Key, password = your "
+                                  "Secret Key (Account → API Key Management)."},
+        "steps": [
+            "In Mailjet, open Account → Sender domains & addresses and add/authenticate your domain.",
+            "Publish the SPF/DKIM records Mailjet shows at your DNS host, then validate in Mailjet.",
+            "Open Account → API Key Management and copy your API Key + Secret Key.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host in-v3.mailjet.com, port 587 (STARTTLS); username = API Key, password = Secret Key.",
+        ],
+    },
+    "sparkpost": {
+        "label": "SparkPost", "kind": "smtp",
+        "signup_url": "https://www.sparkpost.com/",
+        "docs_url": "https://developers.sparkpost.com/api/smtp/",
+        "blurb": "High-deliverability SMTP relay. Verify the sending domain in "
+                 "SparkPost, then connect it here as a mailbox.",
+        "smtp": {"host": "smtp.sparkpostmail.com", "port": 587,
+                 "security": "starttls", "user": "SMTP_Injection",
+                 "password_help": "Username is the literal 'SMTP_Injection'; "
+                                  "password = an API key with Send permission "
+                                  "(use smtp.eu.sparkpostmail.com in the EU)."},
+        "steps": [
+            "In SparkPost, open Configuration → Sending Domains and add your domain.",
+            "Publish the DKIM/SPF records at your DNS host, then verify in SparkPost.",
+            "Create an API key (Configuration → API Keys) with Send permission.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host smtp.sparkpostmail.com, port 587; username 'SMTP_Injection', password = API key.",
+        ],
+    },
+    "smtp2go": {
+        "label": "SMTP2GO", "kind": "smtp",
+        "signup_url": "https://www.smtp2go.com/",
+        "docs_url": "https://support.smtp2go.com/hc/en-gb/articles/223216988-SMTP-Settings",
+        "blurb": "Straightforward SMTP relay with a free tier. Verify the "
+                 "sender domain, then connect it here as a mailbox.",
+        "smtp": {"host": "mail.smtp2go.com", "port": 587, "security": "starttls",
+                 "user": "your SMTP2GO username",
+                 "password_help": "Settings → Users → SMTP user: username + "
+                                  "password (ports 587, 2525 or 8025 also work)."},
+        "steps": [
+            "In SMTP2GO, open Sending → Verified Senders → Sender Domains and add your domain.",
+            "Publish the CNAME records at your DNS host, then verify in SMTP2GO.",
+            "Open Settings → Users and create/copy an SMTP username + password.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host mail.smtp2go.com, port 587 (STARTTLS).",
+        ],
+    },
+    "mandrill": {
+        "label": "Mailchimp Transactional (Mandrill)", "kind": "smtp",
+        "signup_url": "https://mailchimp.com/features/transactional-email/",
+        "docs_url": "https://mailchimp.com/developer/transactional/docs/smtp-integration/",
+        "blurb": "Mailchimp's transactional relay. Verify + authenticate the "
+                 "domain in Mandrill, then connect it here as a mailbox.",
+        "smtp": {"host": "smtp.mandrillapp.com", "port": 587,
+                 "security": "starttls", "user": "your Mailchimp account email",
+                 "password_help": "Password = any Mandrill API key (Settings → "
+                                  "SMTP & API Info)."},
+        "steps": [
+            "In Mandrill, open Settings → Domains and add + verify your sending domain.",
+            "Add the SPF/DKIM records at your DNS host, then verify in Mandrill.",
+            "Open Settings → SMTP & API Info and create an API key.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host smtp.mandrillapp.com, port 587; username = your account email, password = API key.",
+        ],
+    },
 }
 
 
 def catalog() -> list[dict]:
-    """Provider list for the UI picker (no secrets). Order: api first."""
-    order = ["resend", "postmark", "sendgrid", "ses"]
+    """Provider list for the UI picker (no secrets). API providers first, then
+    the guided-SMTP ones."""
+    order = ["resend", "postmark", "sendgrid", "ses", "mailgun", "brevo",
+             "mailjet", "sparkpost", "smtp2go", "mandrill"]
+    # Any provider added to CATALOG but missing from `order` still shows, last.
+    order += [k for k in CATALOG if k not in order]
     return [dict(CATALOG[k], id=k) for k in order if k in CATALOG]
 
 
