@@ -21,10 +21,26 @@ from __future__ import annotations
 import json
 import re
 import socket
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def _log(msg: str) -> None:
+    """Diagnostic line to stderr (shows in Vercel runtime logs). No secrets."""
+    try:
+        print(f"[prospect] {msg}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _host(url: str) -> str:
+    try:
+        return urllib.parse.urlparse(url).hostname or url
+    except ValueError:
+        return url
 
 # Fixed, public service endpoints (never user-controlled → no SSRF surface).
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
@@ -83,6 +99,7 @@ def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT,
                 raw = resp.read(MAX_BYTES + 1)
             break
         except urllib.error.HTTPError as e:
+            _log(f"{_host(url)} HTTP {e.code} (attempt {attempt + 1}/{retries + 1})")
             if e.code in _RETRY_STATUS and not last:
                 time.sleep(0.4 * (attempt + 1))
                 continue
@@ -90,12 +107,14 @@ def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT,
                 f"the map service is busy (HTTP {e.code}) — please try again "
                 "in a moment") from e
         except (TimeoutError, socket.timeout) as e:
+            _log(f"{_host(url)} timeout (attempt {attempt + 1}/{retries + 1})")
             if not last:
                 time.sleep(0.4 * (attempt + 1))
                 continue
             raise ProspectError(_TIMEOUT_MSG) from e
         except (urllib.error.URLError, OSError) as e:
             reason = getattr(e, "reason", None)
+            _log(f"{_host(url)} URLError: {reason!r} (attempt {attempt + 1}/{retries + 1})")
             if isinstance(reason, (TimeoutError, socket.timeout)):
                 if not last:
                     time.sleep(0.4 * (attempt + 1))
@@ -162,13 +181,17 @@ def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
     fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT, retries=2))
     last_err: Exception | None = None
     for resolver in (_geocode_nominatim, _geocode_photon):
+        name = resolver.__name__.replace("_geocode_", "")
         try:
             box = resolver(place, fetch)
         except ProspectError as e:
+            _log(f"geocode via {name} failed: {e}")
             last_err = e
             continue
         if box:
+            _log(f"geocode via {name} OK")
             return box
+        _log(f"geocode via {name}: no result")
     if last_err:
         # Both reachable attempts failed upstream — surface the reason.
         raise last_err
@@ -236,8 +259,11 @@ def _overpass_fetch(query: str, fetch) -> object:
     last: Exception | None = None
     for endpoint in OVERPASS_ENDPOINTS:
         try:
-            return fetch(f"{endpoint}?{params}")
+            data = fetch(f"{endpoint}?{params}")
+            _log(f"overpass via {_host(endpoint)} OK")
+            return data
         except ProspectError as e:
+            _log(f"overpass via {_host(endpoint)} failed: {e}")
             last = e
     raise last or ProspectError("could not reach the map service")
 
