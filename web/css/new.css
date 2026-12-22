@@ -229,7 +229,7 @@ body[data-ui="new"] .nova-mascot:hover {
   border-color: rgba(143,131,255,.35);
 }
 body[data-ui="new"] .nova-mascot:hover .nova-bot-float { animation-duration: 1.4s; }
-body[data-ui="new"] .nova-bot { width: 92px; height: 106px; overflow: visible; }
+body[data-ui="new"] .nova-bot { width: 108px; height: 108px; overflow: visible; filter: drop-shadow(0 6px 10px rgba(74,44,194,.28)); }
 body[data-ui="new"] .nova-mascot-name {
   font-weight: 800; font-size: 15px; color: var(--w-ink);
   background: linear-gradient(135deg, #8f83ff, #5a46d6);
@@ -252,21 +252,20 @@ body[data-ui="new"] .nova-mascot-bubble::after {
 }
 body[data-theme="dark"] .nova-mascot-bubble { background: #1b1e3a; color: #c9c0ff; }
 
-/* --- movement — the fuzzy little creature is always gently alive --- */
-.nova-bot-float { animation: novaFloat 3.2s ease-in-out infinite; transform-origin: 80px 100px; }
-.nova-bot-arm { animation: novaWave 2.4s ease-in-out infinite; transform-origin: 118px 106px; }
-.nova-tuft { animation: novaWiggle 3s ease-in-out infinite; transform-origin: 80px 36px; }
-.nova-bot-eyes { animation: novaBlink 4.2s ease-in-out infinite; transform-origin: 80px 92px; }
-.nova-bot-shadow { fill: rgba(90,70,214,.16); animation: novaShadow 3.2s ease-in-out infinite; transform-origin: 80px 170px; }
-@keyframes novaFloat { 0%,100% { transform: translateY(0) rotate(-1.5deg); } 50% { transform: translateY(-7px) rotate(1.5deg); } }
-@keyframes novaWave { 0%,58%,100% { transform: rotate(0deg); } 70% { transform: rotate(-20deg); } 82% { transform: rotate(10deg); } }
-@keyframes novaWiggle { 0%,100% { transform: rotate(-5deg); } 50% { transform: rotate(6deg); } }
-@keyframes novaBlink { 0%,92%,100% { transform: scaleY(1); } 96% { transform: scaleY(.1); } }
-@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: .5; } 50% { transform: scaleX(.82); opacity: .35; } }
+/* --- movement — the fuzzy blob gently breathes; its eyes track you --- */
+.nova-bot-float { animation: novaFloat 3.4s ease-in-out infinite; transform-origin: 100px 110px; }
+.nova-eyes {
+  transform: translate(var(--nova-ex, 0px), var(--nova-ey, 0px));
+  transition: transform .22s cubic-bezier(.22,.7,.3,1);
+}
+.nova-eyes-inner { animation: novaBlink 4.6s ease-in-out infinite; transform-origin: 100px 108px; }
+.nova-bot-shadow { fill: rgba(74,44,194,.18); animation: novaShadow 3.4s ease-in-out infinite; transform-origin: 100px 184px; }
+@keyframes novaFloat { 0%,100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-6px) scale(1.015); } }
+@keyframes novaBlink { 0%,93%,100% { transform: scaleY(1); } 96.5% { transform: scaleY(.08); } }
+@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: .55; } 50% { transform: scaleX(.84); opacity: .4; } }
 @keyframes novaBubble { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 @media (prefers-reduced-motion: reduce) {
-  .nova-bot-float, .nova-bot-arm, .nova-tuft, .nova-bot-eyes,
-  .nova-bot-shadow, .nova-mascot-bubble { animation: none !important; }
+  .nova-bot-float, .nova-eyes-inner, .nova-bot-shadow, .nova-mascot-bubble { animation: none !important; }
 }
 
 /* Collapse / expand control pinned at the bottom of the rail. */
@@ -292,7 +291,7 @@ body[data-ui="new"] .nav-collapse .ic { width: 20px; height: 20px; transition: t
   body[data-ui="new"].nav-collapsed .nova-mascot-name,
   body[data-ui="new"].nav-collapsed .nova-mascot-sub,
   body[data-ui="new"].nav-collapsed .nova-mascot-bubble { display: none; }
-  body[data-ui="new"].nav-collapsed .nova-bot { width: 40px; height: 46px; }
+  body[data-ui="new"].nav-collapsed .nova-bot { width: 46px; height: 46px; }
   body[data-ui="new"].nav-collapsed .ws-switch { display: none !important; }
   body[data-ui="new"].nav-collapsed .nav-collapse { justify-content: center; font-size: 0; padding: 10px; }
   /* A small count dot still shows on the Review item when collapsed. */

@@ -25,72 +25,55 @@
   // this before any script, so CSS never paints the legacy look first.
   document.body.dataset.ui = "new";
 
-  // A spiky, furry silhouette (Grok-style fuzzy companion). Generated so the
-  // fur reads as real hair rather than a smooth blob: alternating long/short
-  // radial points around an egg, with a little jitter so it isn't mechanical.
-  const furPath = (cx, cy, rx, ry, spikes, depth) => {
-    const n = spikes * 2;
+  // Rounded-polygon path (very round corners) → the soft 3D blob silhouette.
+  const roundedPoly = (pts, r) => {
+    const n = pts.length, unit = (a, b) => {
+      const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1;
+      return { x: dx / L, y: dy / L };
+    };
     let d = "";
     for (let i = 0; i < n; i++) {
-      const a = (Math.PI * 2 * i) / n - Math.PI / 2;
-      const jig = 1 + (i % 3 === 0 ? 0.04 : -0.02);
-      const rr = (i % 2 === 0 ? 1 : 1 - depth) * jig;
-      const x = cx + Math.cos(a) * rx * rr;
-      const y = cy + Math.sin(a) * ry * rr;
-      d += (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+      const p0 = pts[(i - 1 + n) % n], p1 = pts[i], p2 = pts[(i + 1) % n];
+      const v1 = unit(p1, p0), v2 = unit(p1, p2);
+      const a = { x: p1.x + v1.x * r, y: p1.y + v1.y * r };
+      const b = { x: p1.x + v2.x * r, y: p1.y + v2.y * r };
+      d += (i ? `L${a.x.toFixed(1)} ${a.y.toFixed(1)}` : `M${a.x.toFixed(1)} ${a.y.toFixed(1)}`)
+         + `Q${p1.x} ${p1.y} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
     }
     return d + "Z";
   };
-  const NOVA_FUR = furPath(80, 96, 62, 66, 26, 0.17);
-  const NOVA_BELLY = furPath(80, 104, 40, 42, 22, 0.1);
+  // A rounded triangle, point down — the shape from the reference.
+  const NOVA_TRI = roundedPoly([{ x: 42, y: 64 }, { x: 158, y: 64 }, { x: 100, y: 170 }], 40);
 
-  // Nova's mascot — a friendly, animated furry creature that sits at the top of
-  // the sidebar and opens the assistant. It's our AI, so it leads.
+  // Nova's mascot — a soft, fuzzy 3D blob (real fur via SVG turbulence, round
+  // 3D shading) with two simple pill eyes that follow the cursor and blink.
   const NOVA_MASCOT = `
     <a href="#/assistant" class="nova-mascot" data-view="assistant" aria-label="Open Nova, your AI assistant">
       <span class="nova-mascot-bubble" aria-hidden="true">Click me!</span>
-      <svg class="nova-bot" viewBox="0 0 160 184" fill="none" aria-hidden="true">
+      <svg class="nova-bot" viewBox="0 0 200 200" fill="none" aria-hidden="true">
         <defs>
-          <linearGradient id="novaBotG" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#9a8dff"/><stop offset="1" stop-color="#5a46d6"/>
-          </linearGradient>
-          <linearGradient id="novaBellyG" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#cfc8ff"/><stop offset="1" stop-color="#a89bff"/>
-          </linearGradient>
+          <radialGradient id="novaBodyG" cx="40%" cy="30%" r="78%">
+            <stop offset="0" stop-color="#bcacff"/>
+            <stop offset="52%" stop-color="#7c5ef2"/>
+            <stop offset="100%" stop-color="#4a2cc2"/>
+          </radialGradient>
+          <filter id="novaFur" x="-28%" y="-28%" width="156%" height="156%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.74" numOctaves="2" seed="4" result="n"/>
+            <feDisplacementMap in="SourceGraphic" in2="n" scale="17" xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
         </defs>
-        <ellipse class="nova-bot-shadow" cx="80" cy="170" rx="42" ry="7"/>
+        <ellipse class="nova-bot-shadow" cx="100" cy="184" rx="54" ry="9"/>
         <g class="nova-bot-float">
-          <!-- a wiggly cowlick tuft of fur -->
-          <path class="nova-tuft" d="M80 34c-5-10 2-20 0-26 6 5 7 13 10 16 3-6 10-8 14-8-4 5-5 12-3 17z"
-                fill="url(#novaBotG)"/>
-          <!-- two ear tufts -->
-          <path d="M40 46c-10-8-16-22-12-30 7 6 16 10 22 20z" fill="url(#novaBotG)"/>
-          <path d="M120 46c10-8 16-22 12-30-7 6-16 10-22 20z" fill="url(#novaBotG)"/>
-          <!-- furry body -->
-          <path d="${NOVA_FUR}" fill="url(#novaBotG)"/>
-          <!-- lighter belly fur -->
-          <path d="${NOVA_BELLY}" fill="url(#novaBellyG)" opacity="0.85"/>
-          <!-- feet -->
-          <ellipse cx="60" cy="158" rx="13" ry="9" fill="url(#novaBotG)"/>
-          <ellipse cx="100" cy="158" rx="13" ry="9" fill="url(#novaBotG)"/>
-          <!-- waving furry arm -->
-          <g class="nova-bot-arm">
-            <path d="M118 104c14-2 24-8 30-16-2 10-8 20-18 24z" fill="url(#novaBotG)"/>
+          <g filter="url(#novaFur)">
+            <path d="${NOVA_TRI}" fill="url(#novaBodyG)"/>
+            <ellipse cx="78" cy="78" rx="30" ry="20" fill="#fff" opacity="0.16"/>
           </g>
-          <!-- face: big eyes that blink + pupils + shine -->
-          <g class="nova-bot-eyes">
-            <ellipse class="nova-eye" cx="63" cy="92" rx="12" ry="14" fill="#fff"/>
-            <ellipse class="nova-eye" cx="97" cy="92" rx="12" ry="14" fill="#fff"/>
-            <circle class="nova-pupil" cx="65" cy="94" r="6" fill="#2a2150"/>
-            <circle class="nova-pupil" cx="95" cy="94" r="6" fill="#2a2150"/>
-            <circle cx="67" cy="91" r="2" fill="#fff"/>
-            <circle cx="97" cy="91" r="2" fill="#fff"/>
+          <g class="nova-eyes" id="novaEyes">
+            <g class="nova-eyes-inner">
+              <rect x="83" y="96" width="11" height="25" rx="5.5" fill="#fbfbf2" transform="rotate(-8 88.5 108)"/>
+              <rect x="106" y="96" width="11" height="25" rx="5.5" fill="#fbfbf2" transform="rotate(8 111.5 108)"/>
+            </g>
           </g>
-          <!-- cheeks + smile + little nose -->
-          <circle cx="50" cy="108" r="6" fill="#ff9ecf" opacity="0.65"/>
-          <circle cx="110" cy="108" r="6" fill="#ff9ecf" opacity="0.65"/>
-          <path d="M70 110 Q80 120 90 110" stroke="#2a2150" stroke-width="3.2" stroke-linecap="round"/>
-          <circle cx="80" cy="104" r="2.6" fill="#2a2150"/>
         </g>
       </svg>
       <span class="nova-mascot-name">Nova</span>
@@ -155,6 +138,37 @@
     try { on = localStorage.getItem(NAV_COLLAPSE_KEY) === "1"; } catch (e) {}
     document.body.classList.toggle("nav-collapsed", on);
   }
+  // Make Nova feel alive: the eyes follow the pointer (and drift back to centre
+  // when it's still). Pure translate on the eye group, in SVG user units.
+  let _novaWired = false;
+  function wireNovaMascot() {
+    if (_novaWired || !sidenav) return;
+    const eyes = sidenav.querySelector("#novaEyes");
+    const bot = sidenav.querySelector(".nova-bot");
+    if (!eyes || !bot) return;
+    _novaWired = true;
+    const R = 8;                 // max eye travel, in viewBox units
+    let idle = 0;
+    const set = (x, y) => {
+      eyes.style.setProperty("--nova-ex", x.toFixed(1) + "px");
+      eyes.style.setProperty("--nova-ey", y.toFixed(1) + "px");
+    };
+    document.addEventListener("pointermove", (e) => {
+      const r = bot.getBoundingClientRect();
+      if (!r.width) return;
+      const dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
+      const dy = (e.clientY - (r.top + r.height / 2)) / (r.height / 2);
+      const m = Math.min(1, Math.hypot(dx, dy)), a = Math.atan2(dy, dx);
+      set(Math.cos(a) * m * R, Math.sin(a) * m * R);
+      idle = 0;
+    }, { passive: true });
+    // Gentle look-around when nothing is moving.
+    setInterval(() => {
+      if (++idle < 3) return;            // only after ~3s of stillness
+      set((Math.random() * 2 - 1) * R * 0.7, (Math.random() * 2 - 1) * R * 0.6);
+    }, 1000);
+  }
+
   function wireNavCollapse() {
     // Give each item a tooltip for the collapsed (icon-only) rail.
     if (sidenav) sidenav.querySelectorAll(".nav-item").forEach((a) => {
@@ -216,6 +230,7 @@
       sidenav.innerHTML = NEW_NAV;
       _builtMode = "new";
       wireNavCollapse();
+      wireNovaMascot();
       applyNavCollapsed();
       if (typeof ME !== "undefined" && ME && typeof refreshReviewBadge === "function") {
         refreshReviewBadge();   // repopulate the new sidebar's Review count
