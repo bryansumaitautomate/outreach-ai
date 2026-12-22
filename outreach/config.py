@@ -94,6 +94,14 @@ CRED_KEY = (os.environ.get("OUTREACH_CRED_KEY", "").strip() or SECRET_KEY)
 # is the sleep (seconds) for the standalone loop runner on a persistent host.
 WORKER_TOKEN = os.environ.get("OUTREACH_WORKER_TOKEN", "").strip()
 WORKER_INTERVAL = int(os.environ.get("OUTREACH_WORKER_INTERVAL", "300") or "300")
+# Bulk-sending pacing. WORKER_BATCH caps how many emails ONE sender account
+# sends in a single pass, so large campaigns drip across passes instead of
+# blasting at once (better deliverability; shorter DB write-lock). SENDER_DAILY_CAP
+# is a safety ceiling per sender account per day ACROSS all its campaigns, so a
+# Gmail/Workspace account can't be pushed past its provider limit (Gmail ~500,
+# Workspace ~2000) and get throttled or suspended. 0 disables a cap.
+WORKER_BATCH = int(os.environ.get("OUTREACH_WORKER_BATCH", "25") or "25")
+SENDER_DAILY_CAP = int(os.environ.get("OUTREACH_SENDER_DAILY_CAP", "400") or "400")
 
 # Inbound delivery-event webhook (bounces / spam complaints). The PUBLIC
 # endpoint stays DISABLED until BOTH are set: a provider this build knows how

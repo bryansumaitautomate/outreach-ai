@@ -229,6 +229,8 @@ function statusPill(status, live) {
 const HELD_REASON = {
   quiet_hours: "held for quiet hours — will go out after the quiet window",
   daily_limit: "held — daily sending limit reached for today",
+  daily_limit_reached: "held — daily sending limit reached for today",
+  rate_capped: "paced for bulk sending — continues automatically on the next pass",
   suppressed: "recipient is suppressed or opted out",
   not_approved: "not approved yet",
   recipient_changed: "recipient address changed since review",

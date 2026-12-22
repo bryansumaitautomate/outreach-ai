@@ -767,6 +767,37 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual((nxt.hour, nxt.minute), (8, 0))
         self.assertEqual(nxt.day, 2)
 
+    def _n_approved(self, n):
+        return [{"id": i, "status": "approved",
+                 "approved_at": "2026-03-01T10:00:00",
+                 "approved_recipient": f"a{i}@x.example", "email": f"a{i}@x.example",
+                 "revision": 1, "scheduled_at": None} for i in range(n)]
+
+    def test_max_send_caps_pass_as_rate_capped(self):
+        d = scheduler.evaluate(
+            self._n_approved(5), now=self.NOW, quiet_start="20:00",
+            quiet_end="08:00", daily_limit=100, already_sent_today=0,
+            suppressed_emails=set(), suppressed_domains=set(), max_send=2)
+        self.assertEqual(sum(1 for x in d if x.sendable), 2)
+        self.assertEqual(sum(1 for x in d if x.reason == "rate_capped"), 3)
+
+    def test_max_send_none_means_no_extra_cap(self):
+        d = scheduler.evaluate(
+            self._n_approved(5), now=self.NOW, quiet_start="20:00",
+            quiet_end="08:00", daily_limit=100, already_sent_today=0,
+            suppressed_emails=set(), suppressed_domains=set(), max_send=None)
+        self.assertEqual(sum(1 for x in d if x.sendable), 5)
+
+    def test_daily_limit_wins_over_max_send(self):
+        # daily limit is the harder ceiling; overflow reads daily_limit_reached,
+        # not the softer rate_capped.
+        d = scheduler.evaluate(
+            self._n_approved(5), now=self.NOW, quiet_start="20:00",
+            quiet_end="08:00", daily_limit=1, already_sent_today=0,
+            suppressed_emails=set(), suppressed_domains=set(), max_send=10)
+        self.assertEqual(sum(1 for x in d if x.sendable), 1)
+        self.assertEqual(sum(1 for x in d if x.reason == "daily_limit_reached"), 4)
+
     def test_evidence_required_for_approved(self):
         d = self._eval([
             {"id": 1, "status": "approved", "approved_at": "2026-03-01T10:00:00",
@@ -2244,6 +2275,59 @@ class WorkerTest(unittest.TestCase):
         mid = models.list_messages(self.conn, campaign_id=camp)[0]["id"]
         models.approve_message(self.conn, mid, 1, f"p@{status}.example")
         return camp, mid
+
+    def _active_bulk(self, n):
+        """One ACTIVE campaign with n approved messages, no quiet hours, a
+        daily limit well above n so only the bulk caps can bind."""
+        cid = models.upsert_company(self.conn, {"name": "Bulk",
+                                                "domain": "bulk.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": "bulk", "status": "active", "daily_limit": 1000,
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        for i in range(n):
+            models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                              "email": f"p{i}@bulk.example"})
+        models.generate_messages(self.conn, camp)
+        for m in models.list_messages(self.conn, campaign_id=camp):
+            models.approve_message(self.conn, m["id"], m["revision"], m["email"])
+        return camp
+
+    def test_worker_batch_paces_bulk_across_passes(self):
+        from outreach import worker, config
+        self._active_bulk(5)
+        ob, oc = config.WORKER_BATCH, config.SENDER_DAILY_CAP
+        config.WORKER_BATCH, config.SENDER_DAILY_CAP = 2, 0  # drip 2/pass, no day cap
+        try:
+            r1 = worker.run_once(self.conn, live=False, poll=False)
+            self.assertEqual(r1["sent"], 2)
+            self.assertEqual(r1["held"].get("rate_capped"), 3)
+            self.assertEqual(worker.run_once(self.conn, live=False, poll=False)["sent"], 2)
+            self.assertEqual(worker.run_once(self.conn, live=False, poll=False)["sent"], 1)
+            self.assertEqual(worker.run_once(self.conn, live=False, poll=False)["sent"], 0)
+            sent = sum(1 for m in models.list_messages(self.conn) if m["status"] == "sent")
+            self.assertEqual(sent, 5)
+        finally:
+            config.WORKER_BATCH, config.SENDER_DAILY_CAP = ob, oc
+
+    def test_worker_sender_daily_cap_across_passes(self):
+        from outreach import worker, config
+        self._active_bulk(5)
+        ob, oc = config.WORKER_BATCH, config.SENDER_DAILY_CAP
+        config.WORKER_BATCH, config.SENDER_DAILY_CAP = 0, 3  # no batch, 3/day ceiling
+        try:
+            self.assertEqual(worker.run_once(self.conn, live=False, poll=False)["sent"], 3)
+            r2 = worker.run_once(self.conn, live=False, poll=False)
+            self.assertEqual(r2["sent"], 0)  # day ceiling reached
+            self.assertEqual(r2["held"].get("rate_capped"), 2)
+        finally:
+            config.WORKER_BATCH, config.SENDER_DAILY_CAP = ob, oc
+
+    def test_sent_today_by_owner_counts_sends(self):
+        from outreach import worker
+        self._active_bulk(2)
+        worker.run_once(self.conn, live=False, poll=False)
+        self.assertEqual(models.sent_today_by_owner(self.conn).get(""), 2)
 
     def test_worker_sends_active_campaigns_only(self):
         from outreach import worker

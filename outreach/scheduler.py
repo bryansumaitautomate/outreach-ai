@@ -123,7 +123,7 @@ def _has_evidence(value) -> bool:
 
 def evaluate(messages, *, now, quiet_start, quiet_end, daily_limit,
              already_sent_today, suppressed_emails, suppressed_domains,
-             tz=None):
+             tz=None, max_send=None):
     """Decide which approved messages may be 'sent' right now.
 
     `messages` is an iterable of dicts with keys: id, status, email,
@@ -156,9 +156,20 @@ def evaluate(messages, *, now, quiet_start, quiet_end, daily_limit,
 
     Returns a list of SendDecision in input order. Honors remaining daily
     capacity (daily_limit - already_sent_today).
+
+    `max_send` (optional) is an extra ceiling on how many messages this ONE
+    pass may send, applied on top of the daily limit. It is how bulk sending is
+    paced: the worker passes a per-pass batch size and the sender account's
+    remaining daily budget, so a large campaign drips across passes and never
+    pushes a mailbox past its provider limit. Overflow is held
+    ('rate_capped') — recoverable: the next pass continues from where this
+    one stopped. None means no extra ceiling (daily limit only).
     """
     decisions: list[SendDecision] = []
     remaining = max(0, daily_limit - already_sent_today)
+    # Separate budget for this pass's pacing cap, so overflow reads as
+    # 'rate_capped' (paced, resumes next pass) rather than 'daily_limit_reached'.
+    batch_remaining = max(0, int(max_send)) if max_send is not None else None
     quiet = is_within_quiet_hours(now, quiet_start, quiet_end, tz)
 
     for m in messages:
@@ -185,7 +196,12 @@ def evaluate(messages, *, now, quiet_start, quiet_end, daily_limit,
         if remaining <= 0:
             decisions.append(SendDecision(mid, False, "daily_limit_reached"))
             continue
+        if batch_remaining is not None and batch_remaining <= 0:
+            decisions.append(SendDecision(mid, False, "rate_capped"))
+            continue
         remaining -= 1
+        if batch_remaining is not None:
+            batch_remaining -= 1
         decisions.append(SendDecision(mid, True, "ok"))
 
     return decisions

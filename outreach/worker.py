@@ -79,7 +79,26 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
     held: dict[str, int] = {}
     per = []
     any_live = False
+    # Bulk-sending pacing, enforced per SENDER ACCOUNT (campaign owner), since
+    # each member sends from their own default mailbox:
+    #   * WORKER_BATCH caps how many this account sends in THIS pass (drip), and
+    #   * SENDER_DAILY_CAP caps its total for the whole day across campaigns.
+    # 0 disables either. The per-campaign daily_limit still applies underneath.
+    batch = config.WORKER_BATCH
+    day_cap = config.SENDER_DAILY_CAP
+    sent_today = models.sent_today_by_owner(conn) if day_cap else {}
+    batch_left: dict[str, int] = {}
+    day_left: dict[str, int] = {}
     for c in campaigns:
+        owner = c.get("owner_email") or ""
+        caps = []
+        if batch:
+            batch_left.setdefault(owner, batch)
+            caps.append(batch_left[owner])
+        if day_cap:
+            day_left.setdefault(owner, max(0, day_cap - sent_today.get(owner, 0)))
+            caps.append(day_left[owner])
+        max_send = min(caps) if caps else None
         if live is None:
             send_fn, label = _sender_for(conn, c)
         else:
@@ -91,8 +110,13 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
                 send_fn, label = None, "simulation"
         if send_fn is not None:
             any_live = True
-        r = models.run_send_simulation(conn, c["id"], send_fn=send_fn)
+        r = models.run_send_simulation(conn, c["id"], send_fn=send_fn,
+                                       max_send=max_send)
         sent += r["sent"]
+        if batch:
+            batch_left[owner] -= r["sent"]
+        if day_cap:
+            day_left[owner] -= r["sent"]
         for k, v in r["held"].items():
             held[k] = held.get(k, 0) + v
         per.append({"campaign_id": c["id"], "name": c.get("name"),

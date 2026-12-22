@@ -1074,7 +1074,7 @@ def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
 
 
 def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
-                        send_fn=None) -> dict:
+                        send_fn=None, max_send: int | None = None) -> dict:
     """Run a dispatch pass honoring all safeguards.
 
     When ``send_fn`` is None (the default) nothing goes on the wire — this is
@@ -1141,7 +1141,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             quiet_start=campaign["quiet_start"], quiet_end=campaign["quiet_end"],
             daily_limit=campaign["daily_limit"], already_sent_today=already,
             suppressed_emails=sup_emails, suppressed_domains=sup_domains,
-            tz=quiet_tz,
+            tz=quiet_tz, max_send=max_send,
         )
         by_id = {m["id"]: m for m in msgs}
         sent, held = 0, {}
@@ -1185,6 +1185,27 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             else:
                 held["stale_state"] = held.get("stale_state", 0) + 1
     return {"sent": sent, "held": held, "simulated": send_fn is None}
+
+
+def sent_today_by_owner(conn, day: str | None = None) -> dict:
+    """Count messages marked 'sent' today (UTC calendar day) per campaign
+    owner, across ALL of that owner's campaigns.
+
+    The worker uses this as a per-sender-account daily ceiling: each member
+    sends from their own default mailbox, so capping by owner keeps one
+    mailbox from being pushed past its provider's daily limit (and throttled
+    or suspended) no matter how many campaigns it runs. Coarse by design —
+    a UTC day, owner-level — it is a safety ceiling on top of each campaign's
+    own daily_limit, not a replacement for it."""
+    day = day or datetime.now(timezone.utc).date().isoformat()
+    rows = conn.execute(
+        "SELECT IFNULL(c.owner_email,'') AS owner, COUNT(*) AS n "
+        "FROM messages m JOIN campaigns c ON c.id=m.campaign_id "
+        "WHERE m.status='sent' AND substr(IFNULL(m.sent_at,''),1,10)=? "
+        "GROUP BY IFNULL(c.owner_email,'')",
+        (day,),
+    ).fetchall()
+    return {r["owner"]: int(r["n"]) for r in rows}
 
 
 # --------------------------------------------------------------------------

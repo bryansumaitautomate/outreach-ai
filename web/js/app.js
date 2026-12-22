@@ -43,6 +43,7 @@ const AI_DEFAULT_MODEL = {
   groq: "llama-3.3-70b-versatile",
   google: "gemini-2.0-flash",
   deepseek: "deepseek-chat",
+  xai: "grok-3-mini",
 };
 const AI_PROVIDER_LABEL = {
   anthropic: "Anthropic / Claude (pay per use)",
@@ -51,6 +52,7 @@ const AI_PROVIDER_LABEL = {
   groq: "Groq (free tier, fast)",
   google: "Google Gemini (free tier)",
   deepseek: "DeepSeek (low cost)",
+  xai: "xAI / Grok (pay per use)",
 };
 // Common models per provider for the dropdown (first = default). Editable via
 // the "Custom…" option, since model ids change over time.
@@ -64,6 +66,7 @@ const AI_MODELS = {
          "mixtral-8x7b-32768"],
   google: ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"],
   deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  xai: ["grok-3-mini", "grok-3", "grok-2-1212"],
 };
 function aiModelOptions(provider, current) {
   const list = AI_MODELS[provider] || [];
@@ -79,6 +82,7 @@ const AI_PROVIDER_HINT = {
   groq: `Free key at <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">Groq ↗</a> — generous free tier.`,
   google: `Free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio ↗</a> — free tier for Gemini.`,
   deepseek: `Key from <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer">DeepSeek ↗</a> — low cost.`,
+  xai: `Key from <a href="https://console.x.ai" target="_blank" rel="noopener noreferrer">xAI Console ↗</a>. Billed by xAI; a Grok/X subscription is separate and does not grant API access.`,
 };
 let LIVE = false;         // set from /api/meta on boot; when true, drop "simulation" labels
 let MX_VERIFY = false;    // set from /api/meta on boot; true when DNS/MX checks are live

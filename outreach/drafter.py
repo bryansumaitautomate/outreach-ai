@@ -43,6 +43,8 @@ _OPENAI_COMPAT = {
                    "chat/completions", "gemini-2.0-flash", True),
     "deepseek":   ("https://api.deepseek.com/chat/completions",
                    "deepseek-chat", False),
+    "xai":        ("https://api.x.ai/v1/chat/completions",
+                   "grok-3-mini", False),
 }
 _PROVIDERS = ("anthropic",) + tuple(_OPENAI_COMPAT)
 _DEFAULT_MODEL = {"anthropic": None,  # falls back to config.AI_MODEL
