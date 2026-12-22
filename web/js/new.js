@@ -316,6 +316,14 @@ NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
    Settings — appearance (view switch) + where other tools live
    ===================================================================== */
 NV.settings = async (el) => {
+  const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
+  const aiProv = ai.provider || "anthropic";
+  const aiProvs = ai.providers || ["anthropic", "openrouter"];
+  const aiModel = ai.model || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[aiProv] : "") || "";
+  const provLabel = (p) => (typeof AI_PROVIDER_LABEL !== "undefined" && AI_PROVIDER_LABEL[p]) || p;
+  const provOpts = aiProvs.map((p) => `<option value="${p}"${p === aiProv ? " selected" : ""}>${esc(provLabel(p))}</option>`).join("");
+  const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
+  const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
   el.innerHTML = wrap(`
     ${wHead("Settings", "Your workspace preferences.")}
 
@@ -339,10 +347,30 @@ NV.settings = async (el) => {
     <div class="w-panel">
       <div class="w-panel-head"><h2>AI drafting</h2></div>
       <div class="w-panel-body">
-        <p class="w-muted" style="margin:0 0 12px">
+        <p class="w-muted" style="margin:0 0 14px">
           Optionally let AI write first-draft emails using your own API key
           (a free provider works). Drafts still go through review — AI never sends.</p>
-        <button class="btn" data-legacy="#/mailbox">Open AI drafting settings</button>
+        ${!ai.available ? `
+          <div class="w-note warn">${wic("send")}<div>Key storage isn’t configured on this server yet.
+            Ask the operator to set an encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
+        : `
+          ${ai.configured ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>Configured —
+            <strong>${esc(provLabel(aiProv))}</strong>, key ending <code>…${esc(ai.hint || "")}</code>, model <code>${esc(aiModel)}</code>.</div></div>` : ""}
+          <div class="w-grid2">
+            <div class="w-field"><label class="w-label" for="ai_provider">Provider</label>
+              <select id="ai_provider">${provOpts}</select></div>
+            <div class="w-field"><label class="w-label" for="ai_model_select">Model</label>
+              <select id="ai_model_select">${modelOpts}</select>
+              <input type="text" id="ai_model_custom" placeholder="type a model id"
+                style="margin-top:6px;${inList ? "display:none" : ""}" value="${inList ? "" : esc(aiModel)}"></div>
+          </div>
+          <div class="w-field"><label class="w-label" for="ai_key">${ai.configured ? "Replace API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
+            <input type="password" id="ai_key" autocomplete="new-password" placeholder="${ai.configured ? "leave blank to keep the current key" : "sk-… your provider key"}">
+            <p class="w-hint" id="ai_hint"></p></div>
+          <div class="w-row">
+            <button class="btn primary" id="ai_save">${ai.configured ? "Save changes" : "Save key"}</button>
+            ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
+          </div>`}
       </div>
     </div>
 
@@ -364,7 +392,7 @@ NV.settings = async (el) => {
   `);
   $("#setLegacy").addEventListener("click", () => window.OutreachUI.switchTo("legacy"));
   $$('[data-legacy]', el).forEach((b) => b.addEventListener("click", () => {
-    location.hash = b.dataset.legacy;   // mailbox exists in the new view
+    location.hash = b.dataset.legacy;
   }));
   // Theme picker
   const paint = () => $$("#themePick [data-theme-set]", el).forEach((b) =>
@@ -373,6 +401,53 @@ NV.settings = async (el) => {
     window.OutreachUI.setTheme(b.dataset.themeSet); paint();
   }));
   paint();
+
+  // AI drafting: provider hint, model dropdown (+ custom), save / remove.
+  const aiHintEl = $("#ai_hint", el);
+  const setHint = () => {
+    const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
+    if (aiHintEl) aiHintEl.innerHTML = (typeof AI_PROVIDER_HINT !== "undefined" && AI_PROVIDER_HINT[p]) || "Your key is encrypted and never shown again.";
+  };
+  const modelToggle = () => {
+    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
+    if (sel && custom) custom.style.display = sel.value === "__custom__" ? "" : "none";
+  };
+  const chosenModel = () => {
+    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
+    if (!sel) return "";
+    return sel.value === "__custom__" ? (custom ? custom.value.trim() : "") : sel.value;
+  };
+  if ($("#ai_model_select")) $("#ai_model_select").addEventListener("change", modelToggle);
+  if ($("#ai_provider")) $("#ai_provider").addEventListener("change", (e) => {
+    const sel = $("#ai_model_select");
+    if (sel && typeof aiModelOptions === "function") {
+      sel.innerHTML = aiModelOptions(e.target.value, (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[e.target.value] : "") || "");
+    }
+    modelToggle(); setHint();
+  });
+  setHint(); modelToggle();
+  if ($("#ai_save")) $("#ai_save").addEventListener("click", async () => {
+    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
+    const model = chosenModel();
+    const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
+    if (!key && !ai.configured) return toast("Enter your API key", "bad");
+    if ($("#ai_model_select") && $("#ai_model_select").value === "__custom__" && !model)
+      return toast("Type a model id, or pick one from the list", "bad");
+    try {
+      await api("/api/ai/key", { method: "PUT", body: { api_key: key || undefined, model: model || undefined, provider } });
+      if (typeof refreshAiStatus === "function") await refreshAiStatus();
+      toast("AI drafting settings saved", "ok"); NV.settings(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
+  if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
+    if (!(await confirmDialog("Remove your saved AI key? AI drafting turns off for your account; your campaigns and template drafts are unaffected.",
+      { title: "Remove AI key", confirmLabel: "Remove", danger: true }))) return;
+    try {
+      await api("/api/ai/key", { method: "DELETE" });
+      if (typeof refreshAiStatus === "function") await refreshAiStatus();
+      toast("AI key removed", "ok"); NV.settings(el);
+    } catch (e) { toast(e.message, "bad"); }
+  });
 };
 
 /* =====================================================================
@@ -438,9 +513,9 @@ function mbConnectForm() {
           <p class="w-hint">Paste the app password from Google. It’s encrypted on the server and never shown again.</p>
           <div class="w-field-err"></div></div>
 
-        <details class="w-adv">
-          <summary>Advanced — mail server settings</summary>
-          <p class="w-hint" style="margin:0 0 12px">Prefilled for Gmail / Google Workspace. Change these only if your provider differs.</p>
+        <div class="w-subhead">Mail server settings</div>
+        <p class="w-hint" style="margin:0 0 12px">Prefilled for Gmail / Google Workspace. Change these only if your provider differs.</p>
+        <div class="w-server-fields">
           <div class="w-grid2">
             <div class="w-field"><label class="w-label" for="nmb_smtphost">SMTP host</label>
               <input type="text" id="nmb_smtphost" value="smtp.gmail.com"><div class="w-field-err"></div></div>
@@ -455,7 +530,7 @@ function mbConnectForm() {
             <div class="w-field"><label class="w-label" for="nmb_imapport">IMAP port</label>
               <input type="number" id="nmb_imapport" value="993"></div>
           </div>
-        </details>
+        </div>
 
         <div class="w-row" style="margin-top:6px">
           <button class="btn primary" id="mbConnect">Connect &amp; verify</button>
@@ -508,10 +583,10 @@ NV.mailbox = async (el) => {
   }).join("");
 
   const addMore = `
-    <div class="w-sec"><details class="w-adv" style="border:0;padding:0">
-      <summary style="color:var(--w-accent)">Connect another mailbox</summary>
-      <div style="margin-top:12px">${mbConnectForm()}</div>
-    </details></div>`;
+    <div class="w-sec">
+      <div class="w-subhead" style="margin-bottom:4px">Connect another mailbox</div>
+      ${mbConnectForm()}
+    </div>`;
 
   el.innerHTML = wrap(wHead("My Mailbox", "The email account you send from and check for replies.") + cards + addMore);
   wireConnect(el);
