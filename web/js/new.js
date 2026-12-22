@@ -921,6 +921,39 @@ NV.campaign = async (el, id) => {
         <div class="w-hint" style="margin-top:6px">Pick a list to draft only for those contacts. <a href="#/contacts">Manage lists</a></div></div>`
     : `<div class="w-hint" style="margin:0 0 12px">Tip: group people into a list in <a href="#/contacts">Contacts</a> to target just that folder.</div>`;
 
+  // People in this campaign — one row per contact who has a draft, with their
+  // furthest-along status. Multi-step contacts show a step count.
+  const msgChip = (s) => {
+    const map = {
+      pending_approval: ["review", "Needs review"], approved: ["neutral", "Approved"],
+      scheduled: ["scheduled", "Scheduled"], sent: ["sent", LIVE ? "Sent" : "Sent (sim)"],
+      replied: ["replied", "Replied"], bounced: ["bounced", "Bounced"],
+    };
+    const [cls, lbl] = map[s] || ["neutral", s || "—"];
+    return `<span class="w-status ${cls}">${esc(lbl)}</span>`;
+  };
+  const RANK = { replied: 6, bounced: 5, sent: 4, scheduled: 3, approved: 2, pending_approval: 1 };
+  const byContact = {};
+  msgs.forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
+  const peopleCount = Object.keys(byContact).length;
+  const recipients = total === 0 ? "" : (() => {
+    const rows = Object.keys(byContact).map((k) => {
+      const list = byContact[k];
+      const lead = list.slice().sort((a, b) => (a.step_number || 0) - (b.step_number || 0))[0];
+      const best = list.slice().sort((a, b) => (RANK[b.status] || 0) - (RANK[a.status] || 0))[0];
+      const name = `${lead.first_name || ""} ${lead.last_name || ""}`.trim() || lead.email || "(no name)";
+      const steps = list.length > 1 ? `<span class="w-faint"> · ${list.length} steps</span>` : "";
+      return `<tr><td><span class="w-li-main">${esc(name)}</span>${steps}</td>
+        <td>${esc(lead.company_name || "—")}</td>
+        <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
+        <td>${msgChip(best.status)}</td></tr>`;
+    }).join("");
+    return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
+      <div class="w-panel w-panel-body flush"><table class="w-table">
+        <thead><tr><th>Contact</th><th>Company</th><th>Email</th><th>Status</th></tr></thead>
+        <tbody>${rows}</tbody></table></div></div>`;
+  })();
+
   const results = total === 0 ? "" : `
     <div class="w-sec"><h2>Results</h2>
       <div class="w-panel"><ul class="w-list">
@@ -969,6 +1002,7 @@ NV.campaign = async (el, id) => {
         <div class="w-progress" id="cgBar" hidden style="margin-top:12px"><span></span></div>
       </div></div>
     </div>
+    ${recipients}
     ${results}
   `);
 
