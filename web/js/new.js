@@ -1227,43 +1227,64 @@ NV.contacts = async (el) => {
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const q = params.get("q") || "";
   const listId = params.get("list_id") || "";
+  const showAll = params.get("all") === "1";
+  // A folder is "open" when we're inside All contacts, inside a list, or
+  // searching. Otherwise the page shows ONLY the folders (contacts live inside).
+  const inside = showAll || !!listId || !!q;
+
+  // Lists always; contacts only when a folder is open (+ a count for the All
+  // tile). The All-tile count comes from a lightweight unfiltered fetch.
   const qs = [];
   if (q) qs.push("q=" + encodeURIComponent(q));
   if (listId) qs.push("list_id=" + encodeURIComponent(listId));
-  const [data, listData] = await Promise.all([
-    api("/api/contacts" + (qs.length ? "?" + qs.join("&") : "")).catch(() => ({ contacts: [] })),
+  const [listData, countData, data] = await Promise.all([
     api("/api/lists").catch(() => ({ lists: [] })),
+    api("/api/contacts").catch(() => ({ contacts: [] })),               // total → All badge
+    inside ? api("/api/contacts" + (qs.length ? "?" + qs.join("&") : "")).catch(() => ({ contacts: [] }))
+           : Promise.resolve({ contacts: [] }),
   ]);
   const rows = data.contacts || [];
   const lists = listData.lists || [];
+  const allCount = (countData.contacts || []).length;
   const activeList = lists.find((l) => String(l.id) === String(listId));
 
-  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "The people you’ll reach. Group them into lists, then target a campaign at a list.")}</div>
+  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "The people you’ll reach, in folders. Open a folder to see who’s inside; target a campaign at a list.")}</div>
     <button class="btn" id="ctListNew">New list</button>
     <button class="btn" data-legacy="#/data">Import CSV</button>
     <button class="btn primary" id="ctNew">Add contact</button></div>`;
 
   // Folder tiles (All + each list). Each list folder is a drop target — drag
-  // contacts onto it to add them. Clicking a folder filters the table.
-  const folder = (id, label, count, on, drop, icon) =>
-    `<a class="w-folder${on ? " on" : ""}" href="#/contacts${id ? "?list_id=" + id : ""}"${drop ? ` data-drop="${id}"` : ""} title="${esc(label)}">
+  // contacts onto it to add them. Clicking a folder opens it.
+  const folder = (href, label, count, on, drop, icon) =>
+    `<a class="w-folder${on ? " on" : ""}" href="${href}"${drop ? ` data-drop="${drop}"` : ""} title="${esc(label)}">
       <span class="w-folder-tile">${wic(icon || "folder")}${count != null ? `<span class="w-folder-badge">${count}</span>` : ""}</span>
       <span class="w-folder-name">${esc(label)}</span></a>`;
   const foldersBar = `<div class="w-folders">
-      ${folder("", "All contacts", null, !listId, false, "users")}
-      ${lists.map((l) => folder(l.id, l.name, l.member_count, String(l.id) === String(listId), true, "folder")).join("")}
+      ${folder("#/contacts?all=1", "All contacts", allCount, showAll, "", "users")}
+      ${lists.map((l) => folder("#/contacts?list_id=" + l.id, l.name, l.member_count, String(l.id) === String(listId), String(l.id), "folder")).join("")}
       <button class="w-folder w-folder-add" id="ctFolderNew" title="Create a list">
         <span class="w-folder-tile w-folder-tile-add">+</span>
         <span class="w-folder-name">New list</span></button>
-    </div>
-    ${lists.length ? `<p class="w-hint" style="margin:-4px 0 18px">Tip: drag a contact onto a folder to add it to that list.</p>` : ""}`;
+    </div>`;
 
-  let body;
-  if (!rows.length && !q && !listId) {
-    body = `<div class="w-panel">${emptyState("users", "No contacts yet",
-      "Add the people you want to email. You can add them one at a time, import a spreadsheet, or discover companies and pull in their contacts.",
-      '<button class="btn primary" id="ctNew2">Add your first contact</button> <a class="btn" href="#/prospect">Find prospects</a>')}</div>`;
+  let body = "";
+  if (!inside) {
+    // Folder home — no contacts shown here.
+    body = lists.length
+      ? `<p class="w-hint" style="margin:-2px 0 0">Open a folder to see its contacts. Drag a contact from inside <strong>All contacts</strong> onto a list to add it.</p>`
+      : (allCount === 0
+          ? `<div class="w-panel" style="margin-top:4px">${emptyState("users", "No contacts yet",
+              "Add the people you want to email — one at a time, by importing a spreadsheet, or by finding companies.",
+              '<button class="btn primary" id="ctNew2">Add your first contact</button> <a class="btn" href="#/prospect">Find prospects</a>')}</div>`
+          : `<p class="w-hint" style="margin:-2px 0 0">Open <strong>All contacts</strong> to see everyone, or make a list to group people.</p>`);
   } else {
+    const title = showAll ? "All contacts" : (activeList ? activeList.name : (q ? `Search: “${esc(q)}”` : "Contacts"));
+    const sub = showAll ? `${allCount}` : (activeList ? `${activeList.member_count}` : `${rows.length}`);
+    const openHead = `<div class="w-row" style="align-items:center;margin:2px 0 12px">
+        <a class="w-back" href="#/contacts">${wic("back", "w-back-ic")} Folders</a>
+        <span class="w-grow" style="font-weight:700;font-size:15px;margin-left:10px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
+        ${activeList ? `<button class="btn sm ghost" id="ctListDel">Delete list</button>` : ""}
+      </div>`;
     const trs = rows.map((c) => `
       <tr class="ct-row" draggable="true" data-i="${c.id}" data-name="${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}">
         <td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}"></td>
@@ -1271,10 +1292,10 @@ NV.contacts = async (el) => {
         <td>${esc(c.email || "—")} ${c.email ? emailChip(c.email_status) : ""}</td>
         <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td>
         ${activeList ? `<td style="text-align:right"><button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button></td>` : ""}</tr>`).join("");
-    const emptyMsg = listId ? "This list has no contacts yet. Select contacts under “All contacts” and add them."
-      : `No contacts match “${esc(q)}”.`;
+    const emptyMsg = activeList ? "This list has no contacts yet. Open “All contacts” and drag people here (or use Add to list)."
+      : (q ? `No contacts match “${esc(q)}”.` : "No contacts yet.");
     const cols = activeList ? 6 : 5;
-    body = `<div class="w-panel"><div class="w-panel-body" style="padding-bottom:0">
+    body = openHead + `<div class="w-panel"><div class="w-panel-body" style="padding-bottom:0">
         <div class="w-row wrap" id="ctBulk" hidden>
           <span class="w-grow"><strong id="ctSelN">0</strong> selected</span>
           <button class="btn sm" id="ctAddToList">Add to list…</button></div>
@@ -1344,6 +1365,15 @@ NV.contacts = async (el) => {
       toast("Removed from list", "ok"); navigate();
     } catch (e) { toast(e.message, "bad"); }
   }));
+
+  // Delete the whole list (not the contacts — they stay in All contacts).
+  if ($("#ctListDel")) $("#ctListDel").addEventListener("click", async () => {
+    if (!(await confirmDialog(`Delete the list “${activeList.name}”? The contacts stay in All contacts.`))) return;
+    try {
+      await api(`/api/lists/${listId}`, { method: "DELETE" });
+      toast("List deleted", "ok"); location.hash = "#/contacts";
+    } catch (e) { toast(e.message, "bad"); }
+  });
 };
 
 function openNewList(existing) {
