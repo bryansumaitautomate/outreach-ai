@@ -202,6 +202,74 @@ body[data-ui="new"] .nav-beta {
   text-transform: uppercase; padding: 2px 6px; border-radius: 99px;
   background: var(--w-warn-soft); color: var(--w-warn); vertical-align: middle;
 }
+body[data-ui="new"] .nav-beta.nova {
+  background: linear-gradient(135deg, #8f83ff, #5a46d6); color: #fff;
+}
+/* The Nova nav item is our flagship AI — give it a quiet accent + glow dot. */
+body[data-ui="new"] .nav-item.nav-nova { color: var(--w-accent); font-weight: 650; }
+body[data-ui="new"] .nav-item.nav-nova .ic {
+  color: #6a57e6; filter: drop-shadow(0 0 5px rgba(120,100,255,.45));
+}
+
+/* =====================================================================
+   Nova mascot — a friendly animated robot at the top of the sidebar.
+   ===================================================================== */
+body[data-ui="new"] .nova-mascot {
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+  gap: 2px; padding: 10px 8px 14px; margin: 0 2px 8px;
+  border-radius: 18px; text-decoration: none; position: relative;
+  background:
+    radial-gradient(120% 90% at 50% 0%, rgba(143,131,255,.16), transparent 70%);
+  border: 1px solid transparent;
+  transition: background .15s ease, border-color .15s ease, transform .15s ease;
+}
+body[data-ui="new"] .nova-mascot:hover {
+  background:
+    radial-gradient(120% 90% at 50% 0%, rgba(143,131,255,.28), transparent 72%);
+  border-color: rgba(143,131,255,.35);
+}
+body[data-ui="new"] .nova-mascot:hover .nova-bot-float { animation-duration: 1.4s; }
+body[data-ui="new"] .nova-bot { width: 92px; height: 106px; overflow: visible; }
+body[data-ui="new"] .nova-mascot-name {
+  font-weight: 800; font-size: 15px; color: var(--w-ink);
+  background: linear-gradient(135deg, #8f83ff, #5a46d6);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+}
+body[data-ui="new"] .nova-mascot-sub {
+  font-size: 10.5px; color: var(--w-ink-3); line-height: 1.25; max-width: 150px;
+}
+body[data-ui="new"] .nova-mascot-bubble {
+  position: absolute; top: 4px; right: 10px; z-index: 2;
+  background: #fff; color: #5a46d6; font-weight: 800; font-size: 10.5px;
+  padding: 3px 8px; border-radius: 99px; border: 1px solid rgba(143,131,255,.4);
+  box-shadow: 0 4px 12px rgba(90,70,214,.22);
+  animation: novaBubble 2.6s ease-in-out infinite;
+}
+body[data-ui="new"] .nova-mascot-bubble::after {
+  content: ""; position: absolute; left: 14px; bottom: -5px; width: 9px; height: 9px;
+  background: inherit; border-right: 1px solid rgba(143,131,255,.4);
+  border-bottom: 1px solid rgba(143,131,255,.4); transform: rotate(45deg);
+}
+body[data-theme="dark"] .nova-mascot-bubble { background: #1b1e3a; color: #c9c0ff; }
+
+/* --- movement --- */
+.nova-bot-float { animation: novaFloat 3.2s ease-in-out infinite; transform-origin: 80px 90px; }
+.nova-bot-arm { animation: novaWave 2.4s ease-in-out infinite; transform-origin: 112px 123px; }
+.nova-eye { animation: novaBlink 4s ease-in-out infinite; transform-origin: center; }
+.nova-bot-tip { animation: novaGlow 1.8s ease-in-out infinite; }
+.nova-bot-heart { animation: novaBeat 1.6s ease-in-out infinite; transform-origin: 80px 140px; }
+.nova-bot-shadow { fill: rgba(90,70,214,.16); animation: novaShadow 3.2s ease-in-out infinite; }
+@keyframes novaFloat { 0%,100% { transform: translateY(0) rotate(-1deg); } 50% { transform: translateY(-7px) rotate(1deg); } }
+@keyframes novaWave { 0%,60%,100% { transform: rotate(0deg); } 72% { transform: rotate(-22deg); } 84% { transform: rotate(10deg); } }
+@keyframes novaBlink { 0%,92%,100% { transform: scaleY(1); } 96% { transform: scaleY(.1); } }
+@keyframes novaGlow { 0%,100% { opacity: .75; filter: drop-shadow(0 0 2px #45e6b8); } 50% { opacity: 1; filter: drop-shadow(0 0 7px #45e6b8); } }
+@keyframes novaBeat { 0%,100% { transform: scale(1); } 30% { transform: scale(1.18); } 45% { transform: scale(1); } }
+@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: .5; } 50% { transform: scaleX(.8); opacity: .35; } }
+@keyframes novaBubble { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) {
+  .nova-bot-float, .nova-bot-arm, .nova-eye, .nova-bot-tip, .nova-bot-heart,
+  .nova-bot-shadow, .nova-mascot-bubble { animation: none !important; }
+}
 
 /* Collapse / expand control pinned at the bottom of the rail. */
 body[data-ui="new"] .nav-collapse {
@@ -221,6 +289,12 @@ body[data-ui="new"] .nav-collapse .ic { width: 20px; height: 20px; transition: t
   body[data-ui="new"].nav-collapsed .nav-item .ic { font-size: 0; width: 20px; height: 20px; }
   body[data-ui="new"].nav-collapsed .nav-section,
   body[data-ui="new"].nav-collapsed .nav-beta { display: none; }
+  /* Collapsed rail: keep the little robot, drop its name/sub/bubble. */
+  body[data-ui="new"].nav-collapsed .nova-mascot { padding: 8px 4px; margin: 0 0 6px; }
+  body[data-ui="new"].nav-collapsed .nova-mascot-name,
+  body[data-ui="new"].nav-collapsed .nova-mascot-sub,
+  body[data-ui="new"].nav-collapsed .nova-mascot-bubble { display: none; }
+  body[data-ui="new"].nav-collapsed .nova-bot { width: 40px; height: 46px; }
   body[data-ui="new"].nav-collapsed .ws-switch { display: none !important; }
   body[data-ui="new"].nav-collapsed .nav-collapse { justify-content: center; font-size: 0; padding: 10px; }
   /* A small count dot still shows on the Review item when collapsed. */

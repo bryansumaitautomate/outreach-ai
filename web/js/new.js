@@ -25,7 +25,46 @@
   // this before any script, so CSS never paints the legacy look first.
   document.body.dataset.ui = "new";
 
-  const NEW_NAV = `
+  // Nova's mascot — a friendly, animated robot that sits at the top of the
+  // sidebar and opens the assistant. It's our AI, so it leads.
+  const NOVA_MASCOT = `
+    <a href="#/assistant" class="nova-mascot" data-view="assistant" aria-label="Open Nova, your AI assistant">
+      <span class="nova-mascot-bubble" aria-hidden="true">Click me!</span>
+      <svg class="nova-bot" viewBox="0 0 160 184" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="novaBotG" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#8f83ff"/><stop offset="1" stop-color="#5a46d6"/>
+          </linearGradient>
+          <radialGradient id="novaTipG" cx="0.5" cy="0.5" r="0.5">
+            <stop offset="0" stop-color="#b8ffe9"/><stop offset="1" stop-color="#36e0b0"/>
+          </radialGradient>
+        </defs>
+        <g class="nova-bot-float">
+          <ellipse class="nova-bot-shadow" cx="80" cy="172" rx="40" ry="7"/>
+          <line x1="80" y1="30" x2="80" y2="14" stroke="#8f83ff" stroke-width="4" stroke-linecap="round"/>
+          <circle class="nova-bot-tip" cx="80" cy="11" r="7" fill="url(#novaTipG)"/>
+          <rect x="30" y="28" width="100" height="80" rx="28" fill="url(#novaBotG)"/>
+          <rect x="30" y="28" width="100" height="80" rx="28" fill="#fff" opacity="0.06"/>
+          <rect x="44" y="44" width="72" height="50" rx="18" fill="#0c1030" opacity="0.9"/>
+          <g class="nova-bot-eyes" fill="#8ef0ff">
+            <rect class="nova-eye" x="58" y="60" width="12" height="14" rx="6"/>
+            <rect class="nova-eye" x="90" y="60" width="12" height="14" rx="6"/>
+          </g>
+          <path d="M66 82 Q80 92 94 82" stroke="#8ef0ff" stroke-width="3.4" stroke-linecap="round"/>
+          <rect x="48" y="112" width="64" height="46" rx="18" fill="url(#novaBotG)"/>
+          <path class="nova-bot-heart" d="M80 128c-5-6-14-3-14 4 0 6 9 10 14 14 5-4 14-8 14-14 0-7-9-10-14-4z" fill="#ff8fc7"/>
+          <g class="nova-bot-arm">
+            <rect x="108" y="118" width="30" height="10" rx="5" fill="url(#novaBotG)"/>
+            <circle cx="140" cy="123" r="8" fill="url(#novaBotG)"/>
+          </g>
+          <rect x="22" y="120" width="28" height="10" rx="5" fill="url(#novaBotG)"/>
+        </g>
+      </svg>
+      <span class="nova-mascot-name">Nova</span>
+      <span class="nova-mascot-sub">Your AI assistant — ask me anything</span>
+    </a>`;
+
+  const NEW_NAV = NOVA_MASCOT + `
     <a href="#/home" class="nav-item" data-view="home">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10"/></svg>
       Home
@@ -39,9 +78,9 @@
       Review <span class="nav-count" id="nvReviewCount" hidden>0</span>
     </a>
     <div class="nav-section">AI</div>
-    <a href="#/assistant" class="nav-item" data-view="assistant">
+    <a href="#/assistant" class="nav-item nav-nova" data-view="assistant">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>
-      Nova assistant <span class="nav-beta">Beta</span>
+      Nova assistant <span class="nav-beta nova">AI</span>
     </a>
     <a href="#/ai" class="nav-item" data-view="ai">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6l2.1 2.1m0-12.8l-2.1 2.1m-8.6 8.6l-2.1 2.1"/></svg>
@@ -672,7 +711,7 @@ NV.assistant = async (el) => {
       // Action buttons.
       if (m.actions) $$("[data-act]", node).forEach((btn) => {
         const i = parseInt(btn.dataset.act, 10);
-        btn.addEventListener("click", () => runNovaAction(m.actions[i], i));
+        btn.addEventListener("click", () => runNovaAction(m.actions[i]));
       });
     });
     scroll();
@@ -719,26 +758,13 @@ NV.assistant = async (el) => {
     }
   }
 
-  // Nova runs its plain writes itself (server-side). What reaches the UI is
-  // either a navigation link, or a destructive/outbound action that needs an
-  // explicit confirm — on confirm the server performs exactly that one action.
-  async function runNovaAction(a, index) {
+  // Nova carries out its own actions server-side and confirms destructive/
+  // outbound ones conversationally in chat (it asks, you reply "yes"). The only
+  // actions that reach the UI are navigation links, which move you.
+  function runNovaAction(a) {
     if (!a) return;
     if (a.type === "navigate") { location.hash = a.href; return; }
     if (a.type === "find_people") { location.hash = `#/company/${a.company_id}`; return; }
-    const spec = novaConfirmSpec(a);
-    if (!spec) return;
-    if (!(await confirmDialog(spec.msg, { confirmLabel: spec.label, danger: spec.danger }))) return;
-    lock(true);
-    try {
-      const chat = await api(path + "/" + current, {
-        body: { workspace, length: messages.length, confirm: index }, timeout: 90000
-      });
-      threads = [{ id: chat.id, title: chat.title }, ...threads.filter(t => t.id !== chat.id)];
-      show(chat);
-      if (typeof refreshReviewBadge === "function") refreshReviewBadge();
-    } catch (e) { toast(e.message, "bad"); }
-    finally { lock(false); }
   }
 
   if (input) {
@@ -773,42 +799,20 @@ function fmtNova(text) {
     .replace(/\n/g, "<br>");
 }
 
-// Label for the buttons that still reach the UI: navigation links, and the
-// destructive / outbound actions that need an explicit confirm.
+// The only actions that reach the UI are navigation links (Nova runs the rest
+// itself and confirms destructive ones conversationally in chat).
 function novaActLabel(a) {
-  if (a.type === "navigate") return `→ ${a.label || a.href}`;
   if (a.type === "find_people") return `🔎 Find people at “${a.company_name}”`;
-  if (a.type === "delete_list") return `🗑 Delete list “${a.list_name}”`;
-  if (a.type === "delete_contact") return `🗑 Delete ${a.contact_name || "contact"}`;
-  if (a.type === "delete_campaign") return `🗑 Delete campaign “${a.campaign_name}”`;
-  if (a.type === "suppress_address") return `⛔ Never email ${a.email}`;
-  if (a.type === "approve_and_send") return `✉ Approve & send “${a.campaign_name}”`;
+  if (a.type === "navigate") return `→ ${a.label || a.href}`;
   return a.type;
-}
-
-// Confirm dialog copy for each destructive / outbound action.
-function novaConfirmSpec(a) {
-  switch (a.type) {
-    case "delete_list":
-      return { msg: `Permanently delete the list “${a.list_name}”? Contacts stay; only the list is removed.`, label: "Delete list", danger: true };
-    case "delete_contact":
-      return { msg: `Permanently delete ${a.contact_name || "this contact"}?`, label: "Delete contact", danger: true };
-    case "delete_campaign":
-      return { msg: `Permanently delete the campaign “${a.campaign_name}” and its drafts?`, label: "Delete campaign", danger: true };
-    case "suppress_address":
-      return { msg: `Add ${a.email} to your suppression list? It will never be emailed.`, label: "Suppress", danger: true };
-    case "approve_and_send":
-      return { msg: `Approve every pending draft in “${a.campaign_name}” and send them live now? This sends real email and can't be undone.`, label: "Approve & send", danger: true };
-    default:
-      return null;
-  }
 }
 
 /* =====================================================================
    AI — the hub for everything AI: Nova, and your drafting key (BYOK).
    ===================================================================== */
-NV.ai = async (el) => {
-  const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
+// The BYOK drafting/model panel, shared by the AI page and Settings so the
+// "AI setup" lives in both places. Pass the /api/ai/key payload.
+function aiSetupPanelHtml(ai) {
   const aiProv = ai.provider || "anthropic";
   const aiProvs = ai.providers || ["anthropic", "openrouter"];
   const aiModel = ai.model || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[aiProv] : "") || "";
@@ -816,20 +820,7 @@ NV.ai = async (el) => {
   const provOpts = aiProvs.map((p) => `<option value="${p}"${p === aiProv ? " selected" : ""}>${esc(provLabel(p))}</option>`).join("");
   const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
   const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
-
-  el.innerHTML = wrap(`
-    ${wHead("AI", "Your AI assistant and drafting — all powered by your own provider key.")}
-
-    <div class="w-hero2">
-      <div class="w-hero2-main">
-        <span class="w-hero2-eyebrow">Assistant</span>
-        <h2 class="w-hero2-title">Chat with Nova</h2>
-        <p class="w-hero2-desc">Ask about your workspace, plan campaigns, and let Nova propose actions you confirm. It never sends email on its own.</p>
-        <a class="btn primary w-hero2-cta" href="#/assistant">Open Nova →</a>
-      </div>
-      <span class="w-hero2-ic">${wic("spark")}</span>
-    </div>
-
+  return `
     <div class="w-panel">
       <div class="w-panel-head"><h2>AI drafting &amp; model</h2>
         <span class="w-faint">Your key powers Nova and AI email drafts</span></div>
@@ -862,9 +853,12 @@ NV.ai = async (el) => {
             ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
           </div>`}
       </div>
-    </div>
-  `);
+    </div>`;
+}
 
+// Wire the shared AI setup panel. `rerender` re-renders the host view after a
+// save/remove (so it works identically from the AI page and from Settings).
+function wireAiSetup(el, ai, rerender) {
   const aiHintEl = $("#ai_hint", el);
   const setHint = () => {
     const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
@@ -918,7 +912,7 @@ NV.ai = async (el) => {
     try {
       await api("/api/ai/key", { method: "PUT", body: { api_key: key || undefined, model: model || undefined, provider } });
       if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI settings saved", "ok"); NV.ai(el);
+      toast("AI settings saved", "ok"); rerender();
     } catch (e) { toast(e.message, "bad"); }
   });
   if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
@@ -927,23 +921,36 @@ NV.ai = async (el) => {
     try {
       await api("/api/ai/key", { method: "DELETE" });
       if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI key removed", "ok"); NV.ai(el);
+      toast("AI key removed", "ok"); rerender();
     } catch (e) { toast(e.message, "bad"); }
   });
+}
+
+NV.ai = async (el) => {
+  const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
+  el.innerHTML = wrap(`
+    ${wHead("AI", "Your AI assistant and drafting — all powered by your own provider key.")}
+
+    <div class="w-hero2">
+      <div class="w-hero2-main">
+        <span class="w-hero2-eyebrow">Assistant</span>
+        <h2 class="w-hero2-title">Chat with Nova</h2>
+        <p class="w-hero2-desc">Ask about your workspace, plan campaigns, and let Nova do the work — it handles the actions itself and only asks before anything destructive or sent.</p>
+        <a class="btn primary w-hero2-cta" href="#/assistant">Open Nova →</a>
+      </div>
+      <span class="w-hero2-ic">${wic("spark")}</span>
+    </div>
+
+    ${aiSetupPanelHtml(ai)}
+  `);
+  wireAiSetup(el, ai, () => NV.ai(el));
 };
 
 /* =====================================================================
-   Settings — appearance (view switch) + where other tools live
+   Settings — appearance (view switch) + AI setup + where other tools live
    ===================================================================== */
 NV.settings = async (el) => {
   const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
-  const aiProv = ai.provider || "anthropic";
-  const aiProvs = ai.providers || ["anthropic", "openrouter"];
-  const aiModel = ai.model || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[aiProv] : "") || "";
-  const provLabel = (p) => (typeof AI_PROVIDER_LABEL !== "undefined" && AI_PROVIDER_LABEL[p]) || p;
-  const provOpts = aiProvs.map((p) => `<option value="${p}"${p === aiProv ? " selected" : ""}>${esc(provLabel(p))}</option>`).join("");
-  const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
-  const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
   const enr = await api("/api/enrich/key").catch(() => ({ configured: false, available: false, providers: ["hunter"], provider_meta: {} }));
   const enrProv = enr.provider || "hunter";
   const enrMeta = enr.provider_meta || {};
@@ -968,16 +975,17 @@ NV.settings = async (el) => {
     </div>
 
     <div class="w-panel">
-      <div class="w-panel-head"><h2>AI</h2></div>
-      <div class="w-panel-body">
-        <div class="w-tools">
-          <a class="w-tool" href="#/ai">${wic("spark", "w-tool-ic")}
-            <span class="w-tool-txt"><span class="w-tool-t">AI assistant &amp; drafting</span>
-              <span class="w-tool-s">${ai.configured ? "Configured — manage Nova and your drafting model" : "Set up your own AI key to power Nova and email drafts"}</span></span>
-            <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
-        </div>
+      <div class="w-panel-head"><h2>Nova &amp; AI</h2>
+        <span class="w-faint">Your flagship AI assistant and drafting key</span></div>
+      <div class="w-panel-body" style="padding-bottom:4px">
+        <a class="w-tool" href="#/assistant" style="margin-bottom:12px">${wic("spark", "w-tool-ic")}
+          <span class="w-tool-txt"><span class="w-tool-t">Chat with Nova</span>
+            <span class="w-tool-s">Your AI assistant — it runs actions itself and asks before anything destructive</span></span>
+          <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
       </div>
     </div>
+
+    ${aiSetupPanelHtml(ai)}
 
     <div class="w-panel">
       <div class="w-panel-head"><h2>People enrichment</h2></div>
@@ -1044,6 +1052,9 @@ NV.settings = async (el) => {
     window.OutreachUI.setTheme(b.dataset.themeSet); paint();
   }));
   paint();
+
+  // AI setup (shared panel) lives here in Settings too.
+  wireAiSetup(el, ai, () => NV.settings(el));
 
   // People enrichment provider key (BYOK)
   if ($("#enr_provider")) $("#enr_provider").addEventListener("change", (e) => {

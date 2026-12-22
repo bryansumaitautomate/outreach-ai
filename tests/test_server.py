@@ -1493,33 +1493,28 @@ class AssistantApiTest(ServerTestBase):
         self.assertEqual(self.request("DELETE", url)[0], 200)
         self.assertEqual(self.get(path)[1]["threads"], [])
 
-    def test_destructive_action_waits_for_confirm(self):
+    def test_action_executes_when_nova_includes_it(self):
+        # Confirmation is conversational: Nova asks in chat, and once the user
+        # agrees it includes the action, which then runs server-side — including
+        # destructive ones. (Here respond is mocked, standing in for the
+        # post-agreement turn.)
         from unittest.mock import patch
         path = "/api/assistant/threads"
         lid = self.post("/api/lists", {"name": "Scratch"})[1]["id"]
-        action = {"type": "delete_list", "list_id": lid, "list_name": "Scratch"}
         names = lambda: [l["name"] for l in self.get("/api/lists")[1]["lists"]]
+        self.assertIn("Scratch", names())
         with patch("outreach.drafter.is_enabled", return_value=True), \
                 patch("outreach.assistant.respond", return_value={
-                    "reply": "I can delete that \u2014 confirm below.",
-                    "actions": [action]}):
+                    "reply": "Done \u2014 deleted it.",
+                    "actions": [{"type": "delete_list", "list_id": lid,
+                                 "list_name": "Scratch"}]}):
             status, chat, _, _ = self.post(
-                path, {"workspace": "member@example.com", "text": "delete Scratch"})
+                path, {"workspace": "member@example.com", "text": "yes, delete it"})
             self.assertEqual(status, 200, chat)
-            url = f"{path}/{chat['id']}"
-            # A destructive action is NOT run on its own: it waits as a button and
-            # the list is untouched.
-            self.assertEqual([a["type"] for a in chat["messages"][1]["actions"]],
-                             ["delete_list"])
-            self.assertIn("Scratch", names())
-            # Confirming performs exactly that action and clears the button.
-            _, done, _, _ = self.post(
-                url, {"workspace": "member@example.com", "length": 2, "confirm": 0})
-            self.assertEqual(done["messages"][1]["actions"], [])
+            # The list is gone, and no button is left dangling in the UI.
             self.assertNotIn("Scratch", names())
-            self.assertEqual(
-                self.post(url, {"workspace": "member@example.com",
-                                "length": 2, "confirm": 9})[0], 400)
+            self.assertEqual(chat["messages"][1]["actions"], [])
+            self.assertIn("Deleted the list", chat["messages"][1]["content"])
 
     def test_requires_ai_key(self):
         status, body, _, _ = self.post(

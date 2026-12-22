@@ -938,19 +938,19 @@ def _run_nova_action(conn, a):
 
 
 def _execute_nova_actions(conn, actions):
-    """Split Nova's actions into what runs now vs. what waits for a confirm.
+    """Run Nova's actions. Confirmation is CONVERSATIONAL: the model asks the user
+    in chat before any destructive/outbound action and only includes the action
+    once the user has agreed — so by the time an action reaches here it is meant
+    to run. One action can be bulk (e.g. add every contact, send a whole
+    campaign), so a single "yes" covers thousands without per-item clicks.
 
-    Plain writes execute immediately (returned as notes). Destructive/outbound
-    actions (assistant.CONFIRM_TYPES) and navigation (assistant.NAV_TYPES) are
-    handed back to the UI as pending actions — the client renders a confirm
-    button or a link, and a confirmed action comes back via ``confirm`` below.
-    Returns (notes, pending_actions)."""
+    All actions execute immediately except navigation (assistant.NAV_TYPES), which
+    is a UI concern and handed back as a link. Returns (notes, nav_actions)."""
     from . import assistant
-    notes, pending = [], []
+    notes, nav = [], []
     for a in actions:
-        t = a.get("type")
-        if t in assistant.CONFIRM_TYPES or t in assistant.NAV_TYPES:
-            pending.append(a)
+        if a.get("type") in assistant.NAV_TYPES:
+            nav.append(a)
             continue
         try:
             note = _run_nova_action(conn, a)
@@ -960,7 +960,7 @@ def _execute_nova_actions(conn, actions):
             notes.append(f"Couldn't complete that step: {e.message}")
         except Exception as e:  # keep one bad action from sinking the whole turn
             notes.append(f"Couldn't complete that step: {e}")
-    return notes, pending
+    return notes, nav
 
 
 def assistant_threads(conn, user_id, method, thread_id, body):
@@ -1001,41 +1001,22 @@ def assistant_threads(conn, user_id, method, thread_id, body):
     if body.get("workspace") != scope[1]:
         raise ApiError(409, "Workspace changed. Reload before continuing.")
 
-    if thread_id and "confirm" in body:
-        # The user clicked "confirm" on a destructive / outbound action Nova
-        # offered. Execute exactly that one, now, and drop it from the pending set.
-        index = opt_int(body, "confirm")
-        actions = messages[-1].get("actions", []) if messages else []
-        if index is None or index < 0 or index >= len(actions):
-            raise ApiError(400, "Invalid action")
-        try:
-            note = _run_nova_action(conn, actions[index]) or "Done."
-        except ApiError as e:
-            note = f"Couldn't complete that: {e.message}"
-        except Exception as e:
-            note = f"Couldn't complete that: {e}"
-        # Drop the confirmed action but keep any siblings still awaiting a click,
-        # and record the outcome on the same message so those buttons stay put.
-        messages[-1]["actions"] = [x for i, x in enumerate(actions) if i != index]
-        messages[-1]["content"] = (messages[-1].get("content", "")
-                                   + "\n\n\u2022 " + note).strip()
-    else:
-        text = req_str(body, "text", max_key="nova_text")
-        if not thread_id:
-            title = " ".join(text.split())[:72]
-        messages.append({"role": "user", "content": text})
-        start = monotonic()
-        _, result = assistant_chat(conn, {}, {"messages": messages[-20:]})
-        # Plain writes run now; destructive/outbound + navigation come back as
-        # pending actions the UI confirms or links to.
-        notes, pending = _execute_nova_actions(conn, result.get("actions") or [])
-        reply = result.get("reply") or "…"
-        if notes:
-            reply = (reply + "\n\n" + "\n".join("\u2022 " + n for n in notes)).strip()
-        messages.append({"role": "assistant", "content": reply,
-                         "intent": result.get("intent"), "steps": result.get("steps") or [],
-                         "actions": pending,
-                         "secs": max(1, round(monotonic() - start))})
+    text = req_str(body, "text", max_key="nova_text")
+    if not thread_id:
+        title = " ".join(text.split())[:72]
+    messages.append({"role": "user", "content": text})
+    start = monotonic()
+    _, result = assistant_chat(conn, {}, {"messages": messages[-20:]})
+    # Nova carries out its actions itself (it asks in chat before anything
+    # destructive/outbound). Only navigation comes back as a UI link.
+    notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
+    reply = result.get("reply") or "…"
+    if notes:
+        reply = (reply + "\n\n" + "\n".join("\u2022 " + n for n in notes)).strip()
+    messages.append({"role": "assistant", "content": reply,
+                     "intent": result.get("intent"), "steps": result.get("steps") or [],
+                     "actions": nav_actions,
+                     "secs": max(1, round(monotonic() - start))})
 
     data = json.dumps(messages)
     updated = datetime.now(timezone.utc).isoformat()
