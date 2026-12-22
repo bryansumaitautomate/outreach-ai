@@ -741,6 +741,29 @@ class ProspectTest(unittest.TestCase):
         self.assertEqual([p["index"] for p in body["picks"]], [2, 0])
         self.assertEqual(body["evaluated"], 3)
 
+    def test_http_get_json_timeout_is_friendly(self):
+        import urllib.request as ur
+        orig = ur.urlopen
+
+        def boom(req, timeout=None):
+            raise TimeoutError("The read operation timed out")
+        ur.urlopen = boom
+        try:
+            with self.assertRaises(self.prospect.ProspectError) as cm:
+                self.prospect._http_get_json("https://overpass.example/x")
+        finally:
+            ur.urlopen = orig
+        self.assertIn("timed out", str(cm.exception))
+        self.assertIn("narrower", str(cm.exception))
+
+    def test_overpass_client_timeout_exceeds_server_timeout(self):
+        # The client must wait longer than Overpass spends server-side, or the
+        # socket aborts before a result can arrive.
+        self.assertGreater(self.prospect.OVERPASS_TIMEOUT,
+                           self.prospect.OVERPASS_SERVER_TIMEOUT)
+        self.assertIn(f"timeout:{self.prospect.OVERPASS_SERVER_TIMEOUT}",
+                      self.prospect._overpass_query((0, 0, 1, 1), "gym", 50))
+
     def test_complete_json_handles_fenced_output(self):
         from outreach import drafter
         client = lambda system, prompt: '```json\n{"keyword":"gym","location":"NYC"}\n```'

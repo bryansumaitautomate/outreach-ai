@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,13 @@ OVERPASS_URL = OVERPASS_ENDPOINTS[0]  # kept for reference/back-compat
 # Generic UA (required by Nominatim/Overpass policy); no personal/account info.
 USER_AGENT = "OutreachAI-Prospect/0.1 (OpenStreetMap company discovery)"
 DEFAULT_TIMEOUT = 18.0
+# Geocoding is quick; give it a short leash. Overpass can be slow, so its CLIENT
+# read timeout must be LONGER than the server-side [timeout:N] in the query
+# below — otherwise the socket aborts ("read operation timed out") before
+# Overpass can return, and the next mirror is tried for nothing.
+GEOCODE_TIMEOUT = 12.0
+OVERPASS_SERVER_TIMEOUT = 15   # seconds Overpass itself will spend, server-side
+OVERPASS_TIMEOUT = OVERPASS_SERVER_TIMEOUT + 10.0   # client waits a bit longer
 MAX_BYTES = 4_000_000
 # Business POI categories we treat as "companies" (OSM tag keys).
 _CATEGORY_KEYS = ("office", "shop", "craft", "company")
@@ -50,7 +58,16 @@ def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> object:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read(MAX_BYTES + 1)
+    except (TimeoutError, socket.timeout) as e:
+        raise ProspectError(
+            "the map service timed out — try a narrower location "
+            "(a city rather than a whole country or region)") from e
     except (urllib.error.URLError, OSError) as e:
+        reason = getattr(e, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            raise ProspectError(
+                "the map service timed out — try a narrower location "
+                "(a city rather than a whole country or region)") from e
         raise ProspectError(f"could not reach the map service: {e}") from e
     if len(raw) > MAX_BYTES:
         raise ProspectError("map service response too large")
@@ -66,7 +83,7 @@ def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
     place = (place or "").strip()
     if not place:
         raise ProspectError("a location is required (city, region or country)")
-    fetch = fetch or _http_get_json
+    fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT))
     q = urllib.parse.urlencode({"q": place, "format": "jsonv2", "limit": "1"})
     data = fetch(f"{NOMINATIM_URL}?{q}")
     if not isinstance(data, list) or not data:
@@ -90,7 +107,8 @@ def _overpass_query(bbox: tuple[float, float, float, float], keyword: str,
     kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
     name_filter = f'["name"~"{kw}",i]' if kw else '["name"]'
     parts = "\n  ".join(f'nwr{name_filter}["{k}"]({b});' for k in _CATEGORY_KEYS)
-    return f"[out:json][timeout:20];\n(\n  {parts}\n);\nout center {int(cap)};"
+    return (f"[out:json][timeout:{OVERPASS_SERVER_TIMEOUT}];\n(\n  {parts}\n);"
+            f"\nout center {int(cap)};")
 
 
 def _domain_from_url(url: str) -> str:
@@ -150,11 +168,14 @@ def discover(keyword: str, place: str, limit: int = 25, *,
     """Find company candidates by keyword + place. Returns
     {"candidates": [...], "place_box": [...], "scanned": n}. Does not save."""
     limit = max(1, min(int(limit or 25), 100))
-    fetch = fetch or _http_get_json
-    bbox = (geocoder or geocode)(place, fetch=fetch)
-    cap = max(50, min(limit * 5, 250))
+    # Distinct client timeouts per service when none is injected (tests inject a
+    # single fetch and it is used for both, unchanged).
+    geo_fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT))
+    over_fetch = fetch or (lambda u: _http_get_json(u, timeout=OVERPASS_TIMEOUT))
+    bbox = (geocoder or geocode)(place, fetch=geo_fetch)
+    cap = max(50, min(limit * 5, 200))
     query = _overpass_query(bbox, keyword, cap)
-    data = _overpass_fetch(query, fetch)
+    data = _overpass_fetch(query, over_fetch)
     elements = data.get("elements", []) if isinstance(data, dict) else []
     kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
     seen: set[tuple[str, str]] = set()

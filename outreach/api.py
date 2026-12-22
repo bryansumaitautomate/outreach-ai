@@ -840,7 +840,8 @@ def prospect_search(conn, params, body):
     except prospect.ProspectError as e:
         msg = str(e)
         upstream = any(s in msg for s in
-                       ("reach the map", "invalid data", "too large"))
+                       ("reach the map", "invalid data", "too large",
+                        "timed out", "map service"))
         raise ApiError(502 if upstream else 400, msg)
 
 
