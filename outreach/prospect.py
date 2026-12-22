@@ -1,0 +1,158 @@
+"""Prospecting via OpenStreetMap — find companies by what + where (no API key).
+
+Two free OSM services, used read-only:
+  * Nominatim (geocoding) turns a place name into a bounding box.
+  * Overpass API returns named businesses (office / shop / craft / company)
+    inside that box, optionally narrowed by a keyword on the name.
+
+It returns CANDIDATES for review (name, website domain, city, category,
+address, source) — it never saves on its own; the caller imports the selected
+rows via models.upsert_company (owner-scoped, deduped). No AI, no email, no
+approval bypass. The HTTP fetcher is injectable so tests run on canned JSON
+with no network.
+
+Clean-room implementation; no third-party code was copied.
+"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# Fixed, public service endpoints (never user-controlled → no SSRF surface).
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# Generic UA (required by Nominatim/Overpass policy); no personal/account info.
+USER_AGENT = "OutreachAI-Prospect/0.1 (OpenStreetMap company discovery)"
+DEFAULT_TIMEOUT = 18.0
+MAX_BYTES = 4_000_000
+# Business POI categories we treat as "companies" (OSM tag keys).
+_CATEGORY_KEYS = ("office", "shop", "craft", "company")
+
+
+class ProspectError(Exception):
+    """Discovery could not proceed. Message is safe to show the user."""
+
+
+def _http_get_json(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> object:
+    req = urllib.request.Request(url, method="GET",
+                                 headers={"User-Agent": USER_AGENT,
+                                          "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_BYTES + 1)
+    except (urllib.error.URLError, OSError) as e:
+        raise ProspectError(f"could not reach the map service: {e}") from e
+    if len(raw) > MAX_BYTES:
+        raise ProspectError("map service response too large")
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as e:
+        raise ProspectError(f"map service returned invalid data: {e}") from e
+
+
+def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
+    """Resolve a place name to a (south, west, north, east) bounding box via
+    Nominatim. Raises ProspectError if it can't be found."""
+    place = (place or "").strip()
+    if not place:
+        raise ProspectError("a location is required (city, region or country)")
+    fetch = fetch or _http_get_json
+    q = urllib.parse.urlencode({"q": place, "format": "jsonv2", "limit": "1"})
+    data = fetch(f"{NOMINATIM_URL}?{q}")
+    if not isinstance(data, list) or not data:
+        raise ProspectError(f"couldn't find a place called '{place}'")
+    bb = data[0].get("boundingbox")  # [south, north, west, east] as strings
+    try:
+        south, north, west, east = (float(x) for x in bb)
+    except (TypeError, ValueError):
+        raise ProspectError("the location lookup returned no usable area")
+    return south, west, north, east
+
+
+_KW_SANITIZE = re.compile(r"[^a-z0-9 ]+")
+
+
+def _overpass_query(bbox: tuple[float, float, float, float], keyword: str,
+                    cap: int) -> str:
+    south, west, north, east = bbox
+    b = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"  # floats only: safe
+    # Sanitize the keyword to [a-z0-9 ] before embedding — no QL injection.
+    kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
+    name_filter = f'["name"~"{kw}",i]' if kw else '["name"]'
+    parts = "\n  ".join(f'nwr{name_filter}["{k}"]({b});' for k in _CATEGORY_KEYS)
+    return f"[out:json][timeout:20];\n(\n  {parts}\n);\nout center {int(cap)};"
+
+
+def _domain_from_url(url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        url = "http://" + url
+    try:
+        host = urllib.parse.urlparse(url).hostname or ""
+    except ValueError:
+        return ""
+    return host[4:] if host.lower().startswith("www.") else host
+
+
+def _element_to_candidate(el: dict) -> dict | None:
+    tags = el.get("tags") or {}
+    name = (tags.get("name") or "").strip()
+    if not name:
+        return None
+    website = (tags.get("website") or tags.get("contact:website")
+               or tags.get("url") or "").strip()
+    category = next((tags[k] for k in _CATEGORY_KEYS if tags.get(k)
+                     and tags[k] not in ("yes", "no")), "")
+    city = (tags.get("addr:city") or tags.get("addr:town")
+            or tags.get("addr:village") or "").strip()
+    street = " ".join(x for x in (tags.get("addr:housenumber"),
+                                  tags.get("addr:street")) if x).strip()
+    address = ", ".join(x for x in (street, city,
+                                    tags.get("addr:postcode")) if x)
+    return {
+        "name": name,
+        "domain": _domain_from_url(website),
+        "website": website,
+        "industry": category.replace("_", " ") if category else "",
+        "location": city,
+        "address": address,
+        "source": "openstreetmap",
+        "osm": f"{el.get('type', '')}/{el.get('id', '')}",
+    }
+
+
+def discover(keyword: str, place: str, limit: int = 25, *,
+             geocoder=None, fetch=None) -> dict:
+    """Find company candidates by keyword + place. Returns
+    {"candidates": [...], "place_box": [...], "scanned": n}. Does not save."""
+    limit = max(1, min(int(limit or 25), 100))
+    fetch = fetch or _http_get_json
+    bbox = (geocoder or geocode)(place, fetch=fetch)
+    cap = max(50, min(limit * 5, 250))
+    query = _overpass_query(bbox, keyword, cap)
+    data = fetch(f"{OVERPASS_URL}?{urllib.parse.urlencode({'data': query})}")
+    elements = data.get("elements", []) if isinstance(data, dict) else []
+    kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for el in elements:
+        cand = _element_to_candidate(el)
+        if cand is None:
+            continue
+        # Extra client-side keyword match (name OR category), defensive.
+        if kw and kw not in cand["name"].lower() and kw not in cand["industry"].lower():
+            continue
+        key = (cand["name"].lower(), cand["domain"].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cand)
+        if len(out) >= limit:
+            break
+    return {"candidates": out, "scanned": len(elements),
+            "place_box": list(bbox)}

@@ -524,6 +524,79 @@ class AiBulkDraftTest(unittest.TestCase):
         self.assertEqual(self.drafter._norm_provider("nope"), "anthropic")
 
 
+class ProspectTest(unittest.TestCase):
+    """OpenStreetMap prospecting: geocode + Overpass parsing, keyword filter,
+    dedup, and import-as-companies — all with a mock fetcher (no network)."""
+
+    def setUp(self):
+        from outreach import prospect, api
+        self.prospect, self.api = prospect, api
+        self.conn = make_conn()
+
+    def _fetch(self, nominatim, overpass):
+        def fetch(url, timeout=None):
+            if url.startswith(self.prospect.NOMINATIM_URL):
+                return nominatim
+            return overpass
+        return fetch
+
+    def _overpass(self, *names):
+        els = []
+        for i, n in enumerate(names):
+            els.append({"type": "node", "id": i, "lat": 1.0, "lon": 2.0,
+                        "tags": {"name": n, "office": "company",
+                                 "website": f"https://www.{n.lower()}.com",
+                                 "addr:city": "Austin"}})
+        return {"elements": els}
+
+    def test_discover_parses_and_filters(self):
+        nom = [{"boundingbox": ["30.1", "30.5", "-97.9", "-97.5"]}]
+        over = self._overpass("Acme", "Globex", "Acme")  # dup name
+        res = self.prospect.discover("", "Austin", 10,
+                                     fetch=self._fetch(nom, over))
+        names = [c["name"] for c in res["candidates"]]
+        self.assertEqual(names, ["Acme", "Globex"])      # deduped
+        c0 = res["candidates"][0]
+        self.assertEqual(c0["domain"], "acme.com")       # www stripped
+        self.assertEqual(c0["location"], "Austin")
+        self.assertEqual(c0["source"], "openstreetmap")
+
+    def test_keyword_filters_client_side(self):
+        nom = [{"boundingbox": ["30.1", "30.5", "-97.9", "-97.5"]}]
+        over = self._overpass("Acme Dental", "Globex Legal")
+        res = self.prospect.discover("dental", "Austin", 10,
+                                     fetch=self._fetch(nom, over))
+        self.assertEqual([c["name"] for c in res["candidates"]], ["Acme Dental"])
+
+    def test_unknown_place_raises(self):
+        fetch = self._fetch([], {"elements": []})
+        with self.assertRaises(self.prospect.ProspectError):
+            self.prospect.discover("", "Nowhereville", 10, fetch=fetch)
+
+    def test_query_is_injection_safe(self):
+        # A keyword with QL metacharacters is sanitized to [a-z0-9 ].
+        q = self.prospect._overpass_query((1.0, 2.0, 3.0, 4.0),
+                                          'x"]);out count;//', 50)
+        self.assertIn('["name"~"x out count",i]', q)   # metachars stripped
+        self.assertNotIn('"]);', q)
+        self.assertIn("1.000000,2.000000,3.000000,4.000000", q)
+
+    def test_import_saves_companies_deduped(self):
+        models.set_actor("rep@osm.test")
+        self.addCleanup(lambda: models.set_actor(None))
+        body = {"companies": [
+            {"name": "Acme", "domain": "acme.com", "location": "Austin"},
+            {"name": "Acme", "domain": "acme.com"},   # dup -> same row
+            {"domain": "x.com"},                        # no name -> skipped
+        ]}
+        _, res = self.api.prospect_import(self.conn, {}, body)
+        self.assertEqual(res["imported"], 2)
+        self.assertEqual(res["skipped"], 1)
+        self.assertEqual(len(set(res["ids"])), 1)        # deduped to one row
+        rows = models.list_companies(self.conn, limit=100)
+        self.assertEqual([r["name"] for r in rows], ["Acme"])
+
+
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
     the insert-only save — all with mock pages, no network."""

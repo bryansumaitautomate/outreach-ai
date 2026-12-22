@@ -698,6 +698,50 @@ def ai_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
+def prospect_search(conn, params, body):
+    """Find company candidates on OpenStreetMap by keyword + location. Returns
+    candidates for review — nothing is saved here."""
+    from . import prospect
+    keyword = opt_str(body, "keyword") or ""
+    place = opt_str(body, "location") or opt_str(body, "place") or ""
+    limit = opt_int(body, "limit", lo=1, hi=100) or 25
+    if not place:
+        raise ApiError(400, "a location is required (city, region or country)")
+    try:
+        return 200, prospect.discover(keyword, place, limit)
+    except prospect.ProspectError as e:
+        msg = str(e)
+        upstream = any(s in msg for s in
+                       ("reach the map", "invalid data", "too large"))
+        raise ApiError(502 if upstream else 400, msg)
+
+
+def prospect_import(conn, params, body):
+    """Save selected OpenStreetMap candidates as companies (owner-scoped,
+    deduped by name+domain). Does not create contacts."""
+    companies = body.get("companies")
+    if not isinstance(companies, list) or not companies:
+        raise ApiError(400, "'companies' must be a non-empty list")
+    if len(companies) > 500:
+        raise ApiError(400, "too many at once (max 500)")
+    imported, ids, skipped = 0, [], 0
+    for c in companies:
+        if not isinstance(c, dict) or not (opt_str(c, "name") or ""):
+            skipped += 1
+            continue
+        cid = models.upsert_company(conn, {
+            "name": opt_str(c, "name"),
+            "domain": opt_str(c, "domain") or None,
+            "industry": opt_str(c, "industry") or None,
+            "location": opt_str(c, "location") or None,
+            "website": opt_str(c, "website") or None,
+            "signals": ["OpenStreetMap"],
+        })
+        ids.append(cid)
+        imported += 1
+    return 200, {"imported": imported, "ids": ids, "skipped": skipped}
+
+
 def message_draft(conn, params, body, message_id: int):
     """Suggest a subject/body for a draft with AI, using the acting member's own
     key. Returns the suggestion only — NOT saved and NOT approved. Saving is the

@@ -52,6 +52,26 @@ const AI_PROVIDER_LABEL = {
   google: "Google Gemini (free tier)",
   deepseek: "DeepSeek (low cost)",
 };
+// Common models per provider for the dropdown (first = default). Editable via
+// the "Custom…" option, since model ids change over time.
+const AI_MODELS = {
+  anthropic: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+  openrouter: ["meta-llama/llama-3.3-70b-instruct:free",
+               "google/gemini-2.0-flash-exp:free",
+               "deepseek/deepseek-chat:free"],
+  openai: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+  groq: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant",
+         "mixtral-8x7b-32768"],
+  google: ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"],
+  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+};
+function aiModelOptions(provider, current) {
+  const list = AI_MODELS[provider] || [];
+  const opts = list.map((m) =>
+    `<option value="${esc(m)}"${m === current ? " selected" : ""}>${esc(m)}</option>`).join("");
+  const customSel = (current && !list.includes(current)) ? " selected" : "";
+  return opts + `<option value="__custom__"${customSel}>Custom…</option>`;
+}
 const AI_PROVIDER_HINT = {
   anthropic: `Get a key from the <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">Anthropic Console ↗</a>. Billed by Anthropic.`,
   openrouter: `Free key at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">OpenRouter ↗</a>; pick a model ending in <code>:free</code> (<a href="https://openrouter.ai/models?max_price=0" target="_blank" rel="noopener noreferrer">free models ↗</a>). No cost on free models.`,
@@ -427,6 +447,76 @@ function prettyEvent(type) {
 }
 
 /* ---------------- companies ---------------- */
+
+views.prospect = async (el) => {
+  el.innerHTML = `
+    <div class="page-head"><div class="grow">
+      <h1>Find prospects</h1>
+      <p class="page-sub">Search OpenStreetMap for companies by what they do and
+      where they are, then add the ones you want. Free, no API key.</p>
+    </div></div>
+    <div class="card">
+      <div class="form-grid">
+        <div><label>What (keyword)</label><input type="text" id="pr_kw" placeholder="e.g. dentist, law firm, agency"></div>
+        <div><label>Where *</label><input type="text" id="pr_loc" placeholder="e.g. Austin, Texas"></div>
+        <div><label>Max results</label><input type="number" id="pr_limit" value="25" min="1" max="100"></div>
+      </div>
+      <div class="rc-actions"><button class="btn primary" id="pr_go">Search</button></div>
+      <p class="form-hint">Reads public business listings from OpenStreetMap.
+        Big areas can be slow; narrow the location if it times out.</p>
+    </div>
+    <div id="pr_results"></div>`;
+
+  const resultsEl = $("#pr_results");
+  $("#pr_go").addEventListener("click", async () => {
+    const keyword = $("#pr_kw").value.trim();
+    const location = $("#pr_loc").value.trim();
+    const limit = Number($("#pr_limit").value) || 25;
+    if (!location) return toast("Enter a location", "bad");
+    const btn = $("#pr_go"); btn.disabled = true; const old = btn.textContent;
+    btn.textContent = "Searching…"; resultsEl.innerHTML = '<div class="empty">Searching OpenStreetMap…</div>';
+    try {
+      const r = await api("/api/prospect/search", {body: {keyword, location, limit}});
+      renderProspects(r.candidates || []);
+    } catch (e) {
+      resultsEl.innerHTML = "";
+      toast(e.message, "bad");
+    } finally { btn.disabled = false; btn.textContent = old; }
+  });
+
+  function renderProspects(cands) {
+    if (!cands.length) {
+      resultsEl.innerHTML = '<div class="empty"><div>No companies found. Try a broader keyword or a different location.</div></div>';
+      return;
+    }
+    const rows = cands.map((c, i) => `
+      <label style="display:flex;gap:10px;align-items:flex-start;padding:9px 10px;border-bottom:1px solid var(--line);cursor:pointer">
+        <input type="checkbox" class="pr-ck" data-i="${i}" checked style="width:auto;margin-top:3px">
+        <div style="min-width:0;flex:1">
+          <div class="cell-main">${esc(c.name)}</div>
+          <div class="cell-sub">${c.domain ? `<span style="font-family:var(--mono)">${esc(c.domain)}</span> · ` : ""}${esc(c.industry || "—")}${c.location ? ` · ${esc(c.location)}` : ""}</div>
+          ${c.address ? `<div class="cell-sub">${esc(c.address)}</div>` : ""}
+        </div>
+      </label>`).join("");
+    resultsEl.innerHTML = `
+      <div class="card" style="padding:0;margin-top:14px">
+        <div class="card-head" style="padding:12px 14px"><div class="grow">
+          <h2 style="margin:0">${cands.length} found</h2></div>
+          <button class="btn primary sm" id="pr_add">Add selected to Companies</button></div>
+        <div>${rows}</div>
+      </div>`;
+    $("#pr_add").addEventListener("click", async () => {
+      const chosen = [...document.querySelectorAll(".pr-ck")]
+        .filter((c) => c.checked).map((c) => cands[Number(c.dataset.i)]);
+      if (!chosen.length) return toast("Select at least one company", "bad");
+      try {
+        const r = await api("/api/prospect/import", {body: {companies: chosen}});
+        toast(`Added ${r.imported} to Companies${r.skipped ? `, ${r.skipped} skipped` : ""}`, "ok");
+        location.hash = "#/companies";
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  }
+};
 
 views.companies = async (el, arg) => {
   if (arg) return companyDetail(el, arg);
@@ -1527,11 +1617,16 @@ views.mailbox = async (el) => {
   const provLabel = (p) => AI_PROVIDER_LABEL[p] || p;
   const provOpts = provs.map((p) =>
     `<option value="${p}"${p === curProv ? " selected" : ""}>${provLabel(p)}</option>`).join("");
-  const aiModel = esc(ai.model || AI_DEFAULT_MODEL[curProv] || "");
+  const curModel = ai.model || AI_DEFAULT_MODEL[curProv] || "";
+  const inList = (AI_MODELS[curProv] || []).includes(curModel);
   const aiFields = (keyLabel, keyPlaceholder) => `
     <div class="form-grid">
       <div><label>Provider</label><select id="ai_provider">${provOpts}</select></div>
-      <div><label>Model</label><input type="text" id="ai_model" value="${aiModel}"></div>
+      <div><label>Model</label>
+        <select id="ai_model_select">${aiModelOptions(curProv, curModel)}</select>
+        <input type="text" id="ai_model_custom" placeholder="type a model id"
+               value="${inList ? "" : esc(curModel)}"
+               style="margin-top:6px;${inList ? "display:none" : ""}"></div>
     </div>
     <div class="form-grid">
       <div style="grid-column:1/-1"><label>${keyLabel}</label>
@@ -1623,29 +1718,42 @@ views.mailbox = async (el) => {
     } catch (e) { toast(e.message, "bad"); }
   });
 
-  // AI key: provider hint + save / remove (encrypted; key never shown back)
+  // AI key: provider hint + model dropdown + save / remove (key never shown)
   const aiHint = () => {
     const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
     const hintEl = $("#ai_hint");
     if (hintEl) hintEl.innerHTML = AI_PROVIDER_HINT[p] || "";
   };
+  // Show the free-text model box only when the dropdown is on "Custom…".
+  const aiModelToggle = () => {
+    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
+    if (sel && custom) custom.style.display = sel.value === "__custom__" ? "" : "none";
+  };
+  const chosenModel = () => {
+    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
+    if (!sel) return "";
+    return sel.value === "__custom__" ? (custom ? custom.value.trim() : "") : sel.value;
+  };
+  if ($("#ai_model_select")) $("#ai_model_select").addEventListener("change", aiModelToggle);
   if ($("#ai_provider")) $("#ai_provider").addEventListener("change", (e) => {
     const p = e.target.value;
-    const modelEl = $("#ai_model");
-    // Swap the model to the new provider's default unless the user typed a
-    // custom one that isn't the other provider's default.
-    if (modelEl && (!modelEl.value.trim()
-        || Object.values(AI_DEFAULT_MODEL).includes(modelEl.value.trim()))) {
-      modelEl.value = AI_DEFAULT_MODEL[p] || "";
+    const sel = $("#ai_model_select");
+    if (sel) {                       // repopulate models for the new provider
+      sel.innerHTML = aiModelOptions(p, AI_DEFAULT_MODEL[p] || "");
     }
+    aiModelToggle();
     aiHint();
   });
   aiHint();
+  aiModelToggle();
   if ($("#ai_save")) $("#ai_save").addEventListener("click", async () => {
     const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
-    const model = ($("#ai_model") && $("#ai_model").value.trim()) || "";
+    const model = chosenModel();
     const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
     if (!key && !ai.configured) return toast("Enter your API key", "bad");
+    if ($("#ai_model_select") && $("#ai_model_select").value === "__custom__" && !model) {
+      return toast("Type a model id, or pick one from the list", "bad");
+    }
     try {
       await api("/api/ai/key", {method: "PUT",
         body: {api_key: key || undefined, model: model || undefined, provider}});
