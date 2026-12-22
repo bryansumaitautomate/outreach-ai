@@ -173,14 +173,34 @@ const WICN = {
   download: '<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/>',
   block: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
   chevron: '<path d="M9 6l6 6-6 6"/>',
+  back: '<path d="M15 6l-6 6 6 6"/>',
 };
 function wic(name, cls = "ic") {
   return `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${WICN[name] || ""}</svg>`;
 }
 
 function wrap(html) { return `<div class="w-wrap">${html}</div>`; }
+
+// Routes that have their own sidebar entry — these need no back button.
+const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "contacts", "companies", "prospect", "mailbox", "settings"];
+// For pages reached from Settings / deep links, where "back" should go.
+const NV_PARENT = {
+  guide: "settings", suppressions: "settings", domain: "settings", data: "settings", members: "settings",
+  campaign: "campaigns", company: "companies", contact: "contacts", __notfound: "home",
+};
+const NV_ROUTE_LABEL = {
+  settings: "Settings", campaigns: "Campaigns", companies: "Companies", contacts: "Contacts", home: "Home",
+};
+// Back link for any page not in the sidebar, so it's never a dead end.
+function wBack() {
+  const h = (typeof location !== "undefined" && location.hash) || "";
+  const name = (h.split("/")[1] || "home");
+  if (NV_NAV_ROUTES.includes(name)) return "";
+  const parent = NV_PARENT[name] || "home";
+  return `<a class="w-back" href="#/${parent}">${wic("back", "w-back-ic")}Back to ${esc(NV_ROUTE_LABEL[parent] || "Home")}</a>`;
+}
 function wHead(title, sub) {
-  return `<div class="w-head"><h1>${esc(title)}</h1>${sub ? `<p>${sub}</p>` : ""}</div>`;
+  return `<div class="w-head">${wBack()}<h1>${esc(title)}</h1>${sub ? `<p>${sub}</p>` : ""}</div>`;
 }
 
 // Prominent, honest mode marker shown on action screens.
