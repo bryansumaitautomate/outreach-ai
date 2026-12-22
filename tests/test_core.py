@@ -3754,11 +3754,37 @@ class ProvidersTest(unittest.TestCase):
         self.assertEqual(body["text"], "Body")
         self.assertIn("Message-ID", body["headers"])
 
-    def test_resend_error_response_raises(self):
+    def test_resend_error_surfaces_real_message(self):
         from outreach import providers
-        opener, _ = self._opener([(422, {"message": "Domain already exists"})])
-        with self.assertRaises(providers.ProviderError):
-            providers.resend_connect({"api_key": "k"}, "ex.com", _opener=opener)
+        # create 401, and the "already exists?" lookup also fails → the real
+        # Resend message must bubble up (not a generic "API error").
+        opener, _ = self._opener([(401, {"message": "API key is invalid"}),
+                                  (401, {})])
+        with self.assertRaises(providers.ProviderError) as cm:
+            providers.resend_connect({"api_key": "bad"}, "ex.com", _opener=opener)
+        self.assertIn("API key is invalid", str(cm.exception))
+
+    def test_resend_connect_adopts_existing_domain(self):
+        from outreach import providers
+        # create says it already exists → list domains, match by name, fetch it.
+        opener, _ = self._opener([
+            (422, {"name": "validation_error", "message": "Domain already exists"}),
+            (200, {"data": [{"id": "d9", "name": "ex.com", "status": "pending",
+                             "region": "us-east-1"}]}),
+            (200, {"id": "d9", "name": "ex.com", "status": "verified",
+                   "region": "us-east-1", "records": [
+                       {"record": "DKIM", "type": "TXT",
+                        "name": "resend._domainkey", "value": "p=k"}]})])
+        res = providers.resend_connect({"api_key": "k"}, "ex.com", _opener=opener)
+        self.assertEqual(res["remote_id"], "d9")
+        self.assertEqual(res["status"], "verified")
+        self.assertEqual(len(res["records"]), 1)
+
+    def test_err_includes_http_status_when_body_empty(self):
+        from outreach import providers
+        self.assertIn("HTTP 503", providers._err("Resend", {}, 503))
+        self.assertEqual(providers._err("Postmark", {"Message": "nope"}, 422),
+                         "nope")
 
     def test_postmark_connect_records_and_status(self):
         import json

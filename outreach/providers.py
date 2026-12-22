@@ -73,6 +73,32 @@ def _rec(label, rtype, name, value, ttl="Auto", priority=None, status=None) -> d
             "ttl": ttl, "priority": priority, "status": status}
 
 
+def _err(label: str, payload, status: int) -> str:
+    """Best-effort human message from a provider error body, across the shapes
+    the providers actually use. Always ends up something the user can act on —
+    never a bare 'API error' with no HTTP status to go on."""
+    if isinstance(payload, dict):
+        for k in ("message", "Message", "error_description", "detail"):
+            v = payload.get(k)
+            if isinstance(v, str) and v.strip():
+                return v
+        err = payload.get("error") or payload.get("errors")
+        if isinstance(err, str) and err.strip():
+            return err
+        if isinstance(err, list) and err and isinstance(err[0], dict):
+            v = err[0].get("message") or err[0].get("detail")
+            if isinstance(v, str) and v.strip():
+                return v
+        if isinstance(err, dict):
+            v = err.get("message") or err.get("type")
+            if isinstance(v, str) and v.strip():
+                return v
+        name = payload.get("name")
+        if isinstance(name, str) and name.strip():
+            return f"{label}: {name} (HTTP {status})"
+    return f"{label} API error (HTTP {status})"
+
+
 # ==========================================================================
 # Resend  (https://resend.com)
 # ==========================================================================
@@ -105,8 +131,27 @@ def _resend_records(records) -> list[dict]:
     return out
 
 
-def _resend_err(payload: dict) -> str:
-    return payload.get("message") or payload.get("error") or "Resend API error"
+def _resend_find_domain(creds: dict, domain: str, _opener=None) -> "dict | None":
+    """Look up a domain already present in the Resend account by name, and
+    return it in connect() shape (with its records). Used to recover when
+    create reports the domain already exists."""
+    st, p = _http("GET", f"{_RESEND_BASE}/domains", _resend_headers(creds),
+                  _opener=_opener)
+    if st >= 400:
+        return None
+    items = p.get("data") or p.get("domains") or []
+    match = next((d for d in items
+                  if (d.get("name") or "").lower() == domain.lower()), None)
+    if not match:
+        return None
+    did = match.get("id")
+    st2, full = _http("GET", f"{_RESEND_BASE}/domains/{did}",
+                      _resend_headers(creds), _opener=_opener)
+    if st2 >= 400:
+        full = match
+    return {"remote_id": did, "status": _resend_status(full.get("status")),
+            "records": _resend_records(full.get("records")),
+            "region": full.get("region") or "us-east-1"}
 
 
 def resend_connect(creds: dict, domain: str, region: str | None = None,
@@ -115,7 +160,12 @@ def resend_connect(creds: dict, domain: str, region: str | None = None,
     st, p = _http("POST", f"{_RESEND_BASE}/domains", _resend_headers(creds),
                   {"name": domain, "region": region}, _opener=_opener)
     if st >= 400:
-        raise ProviderError(_resend_err(p))
+        # Already added in this Resend account? Adopt the existing domain
+        # instead of failing — makes connect idempotent and recovers the id.
+        existing = _resend_find_domain(creds, domain, _opener=_opener)
+        if existing:
+            return existing
+        raise ProviderError(_err("Resend", p, st))
     return {"remote_id": p.get("id"), "status": _resend_status(p.get("status")),
             "records": _resend_records(p.get("records")), "region": region}
 
@@ -127,7 +177,7 @@ def resend_refresh(creds: dict, remote_id: str, _opener=None, **_) -> dict:
     st, p = _http("GET", f"{_RESEND_BASE}/domains/{remote_id}",
                   _resend_headers(creds), _opener=_opener)
     if st >= 400:
-        raise ProviderError(_resend_err(p))
+        raise ProviderError(_err("Resend", p, st))
     return {"status": _resend_status(p.get("status")),
             "records": _resend_records(p.get("records"))}
 
@@ -146,7 +196,7 @@ def resend_send(creds: dict, from_email, from_name, to, subject, text, html,
     st, p = _http("POST", f"{_RESEND_BASE}/emails", _resend_headers(creds),
                   payload, _opener=_opener)
     if st >= 400:
-        raise ProviderError(_resend_err(p))
+        raise ProviderError(_err("Resend", p, st))
     return p.get("id") or ""
 
 
@@ -168,10 +218,6 @@ def _pm_headers(token: str, content=True) -> dict:
 def _pm_send_headers(token: str) -> dict:
     return {"X-Postmark-Server-Token": token, "Accept": "application/json",
             "Content-Type": "application/json"}
-
-
-def _pm_err(payload: dict) -> str:
-    return payload.get("Message") or payload.get("message") or "Postmark API error"
 
 
 def _pm_status(p: dict) -> str:
@@ -200,7 +246,7 @@ def postmark_connect(creds: dict, domain: str, region=None, _opener=None) -> dic
                   {"Name": domain, "ReturnPathDomain": return_path},
                   _opener=_opener)
     if st >= 400:
-        raise ProviderError(_pm_err(p))
+        raise ProviderError(_err("Postmark", p, st))
     return {"remote_id": str(p.get("ID") or ""), "status": _pm_status(p),
             "records": _pm_records(p), "return_path_domain": return_path}
 
@@ -215,7 +261,7 @@ def postmark_refresh(creds: dict, remote_id: str, _opener=None, **_) -> dict:
     st, p = _http("GET", f"{_PM_BASE}/domains/{remote_id}", _pm_headers(tok),
                   _opener=_opener)
     if st >= 400:
-        raise ProviderError(_pm_err(p))
+        raise ProviderError(_err("Postmark", p, st))
     return {"status": _pm_status(p), "records": _pm_records(p)}
 
 
@@ -235,7 +281,7 @@ def postmark_send(creds: dict, from_email, from_name, to, subject, text, html,
                   _pm_send_headers(creds.get("server_token", "")), payload,
                   _opener=_opener)
     if st >= 400 or int(p.get("ErrorCode", 0) or 0) != 0:
-        raise ProviderError(_pm_err(p))
+        raise ProviderError(_err("Postmark", p, st))
     return str(p.get("MessageID") or "")
 
 
