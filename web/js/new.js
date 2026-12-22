@@ -931,12 +931,26 @@ NV.campaign = async (el, id) => {
         ${bounced ? resultRow("bounced", `${bounced} bounced`, "Address suppressed automatically.", "") : ""}
       </ul></div></div>`;
 
+  const isActive = c.status === "active";
+  const activation = `
+    <div class="w-panel"><div class="w-panel-body w-actbar w-act-${esc(c.status || "draft")}">
+      <span class="w-act-ic">${wic(isActive ? "check" : "send")}</span>
+      <div class="w-grow">
+        <div class="w-li-main">${isActive ? "Active — sending is on" : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off")}</div>
+        <div class="w-li-sub">${isActive
+          ? `Approved emails send automatically, paced, each time the sending worker runs.${approved ? ` <strong>${approved}</strong> approved and waiting to go out.` : ""} Set up a schedule (cron / n8n) so the worker runs on its own.`
+          : "Approved emails won’t send until you activate this campaign. Activating lets the sending worker send approved, due emails automatically — you still approve every email in Review first."}</div>
+      </div>
+      <button class="btn ${isActive ? "" : "primary"}" id="cgActToggle">${isActive ? "Pause" : "Activate campaign"}</button>
+    </div></div>`;
+
   el.innerHTML = wrap(`
     <div class="w-row"><div class="w-grow">${wHead(c.name, esc(c.from_name ? c.from_name + " · " : "") + esc(c.from_email || "no sender set"))}</div>
       ${campaignStatusPill(c.status)}</div>
     ${modeNote()}
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
+    ${activation}
 
     <div class="w-sec"><h2>Sequence</h2>
       <div class="w-panel"><div class="w-panel-body" id="cgSeq"></div></div></div>
@@ -1022,6 +1036,18 @@ NV.campaign = async (el, id) => {
     });
   };
   renderSeq();
+
+  // Activate / pause the campaign. Active campaigns are the only ones the
+  // sending worker will send approved emails for.
+  $("#cgActToggle").addEventListener("click", async () => {
+    const next = isActive ? "paused" : "active";
+    const b = $("#cgActToggle"); b.disabled = true;
+    try {
+      await api(`/api/campaigns/${id}`, { method: "PUT", body: { status: next } });
+      toast(next === "active" ? "Campaign activated — approved emails will send on the next worker run" : "Campaign paused", "ok");
+      navigate();
+    } catch (e) { b.disabled = false; toast(e.message, "bad"); }
+  });
 
   $("#cgGen").addEventListener("click", async () => {
     const btn = $("#cgGen"); btn.disabled = true;
@@ -1122,21 +1148,17 @@ NV.review = async (el) => {
   }).join("");
 
   const senderLine = canLive
-    ? `<div class="w-li-sub">Will send from <strong>${esc(verified.from_name ? verified.from_name + " · " : "")}${esc(verified.from_email)}</strong> — your verified mailbox.</div>`
-    : `<div class="w-li-sub">No verified mailbox yet, so this runs as a <strong>simulation</strong>. <a href="#/mailbox">Connect one</a> to send for real.</div>`;
-
-  const actions = canLive
-    ? `<button class="btn primary" id="rvSend">Approve &amp; send <span id="rvN">${msgs.length}</span> emails</button>
-       <button class="btn" id="rvSim">Simulate (no send)</button>`
-    : `<button class="btn primary" id="rvSim">Approve &amp; simulate <span id="rvN">${msgs.length}</span></button>`;
+    ? `<div class="w-li-sub">Approved emails are sent automatically from <strong>${esc(verified.from_name ? verified.from_name + " · " : "")}${esc(verified.from_email)}</strong> once their campaign is <strong>Active</strong> and the sending worker runs.</div>`
+    : `<div class="w-li-sub">No verified mailbox yet — <a href="#/mailbox">connect one</a> so approved emails can be sent. Until then, sending runs as a simulation.</div>`;
 
   el.innerHTML = wrap(`
-    ${wHead("Review queue", "Inspect each email, then approve. Approval binds to the exact wording and recipient you saw.")}
+    ${wHead("Review queue", "Inspect each email, then approve. Approval binds to the exact wording and recipient you saw — nothing is sent here.")}
     ${modeNote()}
     <div class="w-panel"><div class="w-panel-body">
       <div class="w-row wrap">
         <label class="w-row" style="gap:7px;font-size:13px"><input type="checkbox" class="w-ck" id="rvAll" checked> Select all</label>
-        <span class="w-grow"></span>${actions}
+        <span class="w-grow"></span>
+        <button class="btn primary" id="rvApprove">Approve <span id="rvN">${msgs.length}</span> selected</button>
       </div>
       ${senderLine}
       <div class="w-note" id="rvResult" hidden style="margin-top:14px"></div>
@@ -1153,48 +1175,40 @@ NV.review = async (el) => {
   $("#rvAll").addEventListener("change", (e) => { cks().forEach((c) => { c.checked = e.target.checked; }); updateN(); });
   cks().forEach((c) => c.addEventListener("change", updateN));
 
-  const run = async (live) => {
+  // Approve only — never sends. Each approval binds to the exact revision +
+  // recipient shown; a draft that changed since the screen loaded is rejected
+  // (409) and reported for re-approval. Sending is the worker's job, and only
+  // for Active campaigns.
+  const runApprove = async () => {
     const chosen = $$(".w-draft", el).filter((d) => d.querySelector(".rv-ck").checked);
     if (!chosen.length) return toast("Select at least one draft", "bad");
-    // group selected by campaign
-    const perCampaign = {};
-    chosen.forEach((d) => {
-      const cid = d.dataset.cid;
-      (perCampaign[cid] = perCampaign[cid] || []).push({
-        id: parseInt(d.dataset.mid, 10),
+    const btn = $("#rvApprove"); btn.disabled = true; const lbl = btn.textContent; btn.textContent = "Approving…";
+    const nameById = {}; msgs.forEach((m) => { nameById[m.id] = `${m.first_name || ""} ${m.last_name || ""}`.trim() || m.email; });
+    const results = await Promise.allSettled(chosen.map((d) => {
+      const id = parseInt(d.dataset.mid, 10);
+      return api(`/api/messages/${id}/approve`, { body: {
         expected_revision: parseInt(d.dataset.rev, 10),
         expected_recipient: d.dataset.rcpt,
-      });
-    });
-    const btns = $$("#rvSend, #rvSim", el); btns.forEach((b) => (b.disabled = true));
-    let sent = 0; const held = {}; const changed = [];
-    try {
-      for (const cid of Object.keys(perCampaign)) {
-        const r = await api(`/api/campaigns/${cid}/approve-send`, { body: { live, items: perCampaign[cid] } });
-        sent += r.sent || 0;
-        Object.entries(r.held || {}).forEach(([k, v]) => { held[k] = (held[k] || 0) + v; });
-        (r.held_review || []).forEach((h) => changed.push(h.id));
-      }
-    } catch (e) { btns.forEach((b) => (b.disabled = false)); return toast(e.message, "bad"); }
+      }}).then(() => ({ id, ok: true }), (e) => ({ id, ok: false, err: e.message }));
+    }));
+    const settled = results.map((r) => r.value || { ok: false });
+    const approved = settled.filter((s) => s.ok).length;
+    const failed = settled.filter((s) => !s.ok);
 
-    // Report outcome honestly.
     const box = $("#rvResult"); box.hidden = false;
-    const nameById = {}; msgs.forEach((m) => { nameById[m.id] = `${m.first_name || ""} ${m.last_name || ""}`.trim() || m.email; });
-    let lines = [];
-    if (sent) lines.push(`<strong>${sent}</strong> ${live ? "sent" : "simulated"} successfully.`);
-    const heldBits = Object.entries(held).map(([k, v]) => `${v} ${heldReasonText(k)}`);
-    if (heldBits.length) lines.push("Held: " + heldBits.join("; ") + ".");
-    if (changed.length) lines.push(`<strong>${changed.length}</strong> changed since you reviewed and were held for re-approval: ` +
-      changed.map((id) => esc(nameById[id] || ("#" + id))).join(", ") + ".");
-    box.className = "w-note " + (sent ? "ok" : (changed.length || heldBits.length ? "warn" : ""));
-    box.innerHTML = `${wic("check")}<div>${live ? "<strong>Live.</strong> " : "<strong>Simulation.</strong> No email left this machine. "}${lines.join(" ") || "Nothing to send."}</div>`;
-    toast(live ? `${sent} sent` : `${sent} simulated`, sent ? "ok" : "");
+    const lines = [];
+    if (approved) lines.push(`<strong>${approved}</strong> approved. They’ll send automatically once their campaign is <a href="#/campaigns">Active</a> and the sending worker runs.`);
+    if (failed.length) lines.push(`<strong>${failed.length}</strong> couldn’t be approved (the draft changed since you opened this — reopen to re-approve): ` +
+      failed.map((s) => esc(nameById[s.id] || ("#" + s.id))).join(", ") + ".");
+    box.className = "w-note " + (approved ? "ok" : "warn");
+    box.innerHTML = `${wic("check")}<div>${lines.join(" ") || "Nothing approved."}</div>`;
+    toast(approved ? `${approved} approved` : "Nothing approved", approved ? "ok" : "warn");
+    btn.disabled = false; btn.textContent = lbl;
     if (typeof refreshReviewBadge === "function") refreshReviewBadge();
-    setTimeout(() => navigate(), 1400);   // reload the (now shorter) queue
+    setTimeout(() => navigate(), 1600);   // reload the (now shorter) queue
   };
 
-  if ($("#rvSend")) $("#rvSend").addEventListener("click", () => run(true));
-  if ($("#rvSim")) $("#rvSim").addEventListener("click", () => run(false));
+  $("#rvApprove").addEventListener("click", runApprove);
 };
 
 /* =====================================================================
@@ -1631,8 +1645,8 @@ NV.guide = async (el) => {
       ${step(1, "Connect your mailbox", 'In <a href="#/mailbox">My Mailbox</a>, add the email you send from. Gmail/Workspace use an app password (explained there). Verify it so you can send and check replies.')}
       ${step(2, "Add contacts", 'Add people in <a href="#/contacts">Contacts</a>, import a CSV in <a href="#/data">Import/Export</a>, or discover companies in <a href="#/prospect">Find prospects</a>.')}
       ${step(3, "Create a campaign", 'In <a href="#/campaigns">Campaigns</a>, make a campaign and generate drafts for eligible contacts. Suppressed or email-less contacts are skipped.')}
-      ${step(4, "Review & approve", 'The <a href="#/review">Review queue</a> shows the exact From, To, subject and body. Approval binds to what you saw — if a draft changes, it’s held for re-approval.')}
-      ${step(5, "Send & track", 'Approve to send from your verified mailbox (or simulate if none). Statuses show Needs review, Scheduled, Sent, Replied, Bounced — with reasons.')}
+      ${step(4, "Review & approve", 'The <a href="#/review">Review queue</a> shows the exact From, To, subject and body. Approving does NOT send — it only marks the email safe to go. Approval binds to what you saw; if a draft changes, it’s held for re-approval.')}
+      ${step(5, "Activate & let it send", 'On the campaign, click <strong>Activate</strong>. The sending worker then sends approved, due emails automatically — paced, within quiet hours, with follow-ups. Run the worker on a schedule (cron / n8n). Statuses show Needs review, Scheduled, Sent, Replied, Bounced.')}
     </ul></div>
     <div class="w-sec"><div class="w-note">${wic("check")}<div><strong>Safety rails, always on:</strong> opt-outs and your <a href="#/suppressions">suppression list</a> are never emailed, quiet hours and daily limits are enforced, and bounces auto-suppress. “Sent” only shows once the mail server accepts the message.</div></div></div>
   `);

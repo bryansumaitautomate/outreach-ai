@@ -132,6 +132,17 @@ body[data-ui="new"] .w-folder.on .w-folder-name { font-weight: 700; color: var(-
 body[data-ui="new"] .w-folder.drag-over .w-foldericon { transform: translateY(-3px) scale(1.07);
   filter: drop-shadow(0 7px 12px rgba(48,86,211,.5)); }
 
+/* Campaign activation bar */
+body[data-ui="new"] .w-actbar { display: flex; align-items: center; gap: 14px; }
+body[data-ui="new"] .w-act-ic { display: inline-flex; width: 38px; height: 38px; flex: 0 0 auto;
+  align-items: center; justify-content: center; border-radius: 10px;
+  background: var(--w-subtle); color: var(--w-ink-3); }
+body[data-ui="new"] .w-act-ic .ic { width: 20px; height: 20px; }
+body[data-ui="new"] .w-actbar.w-act-active { border-left: 3px solid var(--w-ok); }
+body[data-ui="new"] .w-act-active .w-act-ic { background: var(--w-ok-soft); color: var(--w-ok); }
+body[data-ui="new"] .w-actbar.w-act-paused { border-left: 3px solid var(--w-warn); }
+body[data-ui="new"] .w-act-paused .w-act-ic { background: var(--w-warn-soft); color: var(--w-warn); }
+
 /* Prominent "All folders" back button when inside a folder */
 body[data-ui="new"] .w-backbtn { display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto;
   padding: 8px 15px 8px 11px; border-radius: 10px; border: 1px solid var(--w-accent);
