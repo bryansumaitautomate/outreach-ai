@@ -3727,6 +3727,8 @@ class ProvidersTest(unittest.TestCase):
         self.assertEqual(req.full_url, "https://api.resend.com/domains")
         self.assertEqual(req.get_method(), "POST")
         self.assertEqual(req.get_header("Authorization"), "Bearer re_key")
+        # A real User-Agent is sent (CDNs block the default Python-urllib one).
+        self.assertTrue(req.get_header("User-agent"))
         self.assertEqual(json.loads(req.data),
                          {"name": "ex.com", "region": "eu-west-1"})
 

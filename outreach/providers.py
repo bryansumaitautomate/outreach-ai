@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 
 _TIMEOUT = 20
+_UA = "outreach-ai/1.0 (+https://outreach-ai.vercel.app)"
 
 
 class ProviderError(RuntimeError):
@@ -50,6 +51,11 @@ def _http(method: str, url: str, headers: dict, body=None,
     req = urllib.request.Request(url, data=data, method=method)
     for k, v in headers.items():
         req.add_header(k, v)
+    # A real User-Agent is required: provider APIs sit behind CDNs (e.g.
+    # Cloudflare) that block Python's default "Python-urllib/x" signature with
+    # a 1010 "browser_signature_banned". Generic + non-personal on purpose.
+    if not req.has_header("User-agent"):
+        req.add_header("User-Agent", _UA)
     opener = _opener or urllib.request.urlopen
     try:
         with opener(req, timeout=_TIMEOUT) as resp:
