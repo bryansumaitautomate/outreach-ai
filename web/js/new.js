@@ -582,6 +582,26 @@ NV.assistant = async (el) => {
         novaSystem(made ? `Created ${made} draft${made > 1 ? "s" : ""} for “${a.campaign_name}” — they're waiting in Review.` : `No new drafts for “${a.campaign_name}” (everyone eligible already has one).`);
         toast("Drafts updated", "ok");
         if (typeof refreshReviewBadge === "function") refreshReviewBadge();
+      } else if (a.type === "set_campaign_from") {
+        if (!(await confirmDialog(`Set the sender for “${a.campaign_name}” to ${a.from_name ? a.from_name + " <" + a.from_email + ">" : a.from_email}?`, { confirmLabel: "Update sender" }))) return;
+        const r = await api(`/api/campaigns/${a.campaign_id}`, { method: "PUT", body: { from_email: a.from_email, from_name: a.from_name || "" } });
+        novaSystem(`Set the sender for “${a.campaign_name}” to ${a.from_email}.` + (r && r.sender_warning ? ` Heads up: ${r.sender_warning}` : ""));
+        toast("Sender updated", "ok");
+      } else if (a.type === "set_campaign_status") {
+        const verb = a.status === "active" ? "Activate" : "Pause";
+        const note = a.status === "active" ? " Approved emails will then send on the next worker run — each was still approved by you in Review." : "";
+        if (!(await confirmDialog(`${verb} “${a.campaign_name}”?${note}`, { confirmLabel: verb }))) return;
+        await api(`/api/campaigns/${a.campaign_id}`, { method: "PUT", body: { status: a.status } });
+        novaSystem(`${a.status === "active" ? "Activated" : "Paused"} “${a.campaign_name}”.`);
+        toast(a.status === "active" ? "Campaign activated" : "Campaign paused", "ok");
+      } else if (a.type === "find_people") {
+        location.hash = `#/company/${a.company_id}`;
+        return;
+      } else if (a.type === "suppress_address") {
+        if (!(await confirmDialog(`Add ${a.email} to your suppression list? It will never be emailed.`, { confirmLabel: "Suppress", danger: true }))) return;
+        await api("/api/suppressions", { body: { email: a.email } });
+        novaSystem(`${a.email} is now suppressed — it will never be emailed.`);
+        toast("Address suppressed", "ok");
       }
       if (btn) { btn.disabled = true; btn.textContent = "Done ✓"; }
     } catch (e) { toast(e.message, "bad"); }
@@ -607,6 +627,10 @@ function novaActLabel(a) {
   if (a.type === "create_list") return `＋ Create list “${a.name}”`;
   if (a.type === "create_campaign") return `＋ Create campaign “${a.name}”`;
   if (a.type === "generate_drafts") return `✎ Draft emails for “${a.campaign_name}”`;
+  if (a.type === "set_campaign_from") return `✉ Set “${a.campaign_name}” sender to ${a.from_email}`;
+  if (a.type === "set_campaign_status") return `${a.status === "active" ? "▶ Activate" : "⏸ Pause"} “${a.campaign_name}”`;
+  if (a.type === "find_people") return `🔎 Find people at “${a.company_name}”`;
+  if (a.type === "suppress_address") return `⛔ Never email ${a.email}`;
   if (a.type === "navigate") return `→ ${a.label || a.href}`;
   return a.type;
 }

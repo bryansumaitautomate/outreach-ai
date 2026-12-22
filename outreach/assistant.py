@@ -19,7 +19,9 @@ PERSONA = "Nova"
 
 # Allowlisted action types Nova may PROPOSE. Each maps to an existing,
 # user-triggered endpoint in the UI; nothing here writes on the server.
-ACTION_TYPES = ("create_list", "create_campaign", "generate_drafts", "navigate")
+ACTION_TYPES = ("create_list", "create_campaign", "generate_drafts",
+                "set_campaign_from", "set_campaign_status", "find_people",
+                "suppress_address", "navigate")
 
 _NAV_ROUTES = {
     "#/home", "#/campaigns", "#/review", "#/contacts", "#/companies",
@@ -41,9 +43,15 @@ _SYSTEM = (
     '  {"type":"create_list","name":"<list name>"}\n'
     '  {"type":"create_campaign","name":"<campaign name>"}\n'
     '  {"type":"generate_drafts","campaign_id":<int from snapshot>,"campaign_name":"<name>"}\n'
+    '  {"type":"set_campaign_from","campaign_id":<int>,"from_email":"<addr>","from_name":"<name>"}\n'
+    '  {"type":"set_campaign_status","campaign_id":<int>,"status":"active|paused"}\n'
+    '  {"type":"find_people","company_id":<int from snapshot>,"company_name":"<name>"}\n'
+    '  {"type":"suppress_address","email":"<addr to never email>"}\n'
     '  {"type":"navigate","href":"<#/route>","label":"<short label>"}\n'
     "  Valid navigate routes: #/home #/campaigns #/review #/contacts #/companies "
-    "#/prospect #/domain #/suppressions #/mailbox #/settings\n\n"
+    "#/prospect #/domain #/suppressions #/mailbox #/settings\n"
+    "Activating a campaign only lets already-APPROVED emails send on the next "
+    "worker run; it never approves or sends anything by itself.\n\n"
     "Respond with ONLY a JSON object, no prose outside it:\n"
     '  {"reply":"<your message to the user>","actions":[<zero or more actions>]}\n'
     "Keep \"reply\" short (1-4 sentences). Use actions only when they clearly help; "
@@ -63,6 +71,8 @@ def _snapshot(conn) -> dict:
     lists = [{"id": l["id"], "name": l.get("name") or "",
               "contacts": l.get("member_count") or 0}
              for l in models.list_contact_lists(conn)[:25]]
+    companies = [{"id": c["id"], "name": c.get("name") or ""}
+                 for c in models.list_companies(conn)[:25]]
     return {
         "contacts": m.get("contacts", 0),
         "companies": m.get("companies", 0),
@@ -72,6 +82,7 @@ def _snapshot(conn) -> dict:
         "replied": (m.get("funnel") or {}).get("replied", 0),
         "campaigns": camps,
         "lists": lists,
+        "company_list": companies,
     }
 
 
@@ -109,15 +120,41 @@ def _valid_action(a, snapshot: dict):
     if t == "create_campaign":
         name = str(a.get("name") or "").strip()
         return {"type": t, "name": name[:120]} if name else None
-    if t == "generate_drafts":
+    if t in ("generate_drafts", "set_campaign_from", "set_campaign_status"):
         cid = a.get("campaign_id")
         if not isinstance(cid, int):
             return None
         match = next((c for c in snapshot.get("campaigns", []) if c["id"] == cid), None)
         if not match:
             return None
-        return {"type": t, "campaign_id": cid,
-                "campaign_name": match["name"]}
+        if t == "generate_drafts":
+            return {"type": t, "campaign_id": cid, "campaign_name": match["name"]}
+        if t == "set_campaign_from":
+            email = str(a.get("from_email") or "").strip()
+            if "@" not in email or len(email) > 200:
+                return None
+            return {"type": t, "campaign_id": cid, "campaign_name": match["name"],
+                    "from_email": email,
+                    "from_name": str(a.get("from_name") or "").strip()[:120]}
+        # set_campaign_status
+        status = str(a.get("status") or "").strip().lower()
+        if status not in ("active", "paused"):
+            return None
+        return {"type": t, "campaign_id": cid, "campaign_name": match["name"],
+                "status": status}
+    if t == "find_people":
+        cid = a.get("company_id")
+        if not isinstance(cid, int):
+            return None
+        match = next((c for c in snapshot.get("company_list", []) if c["id"] == cid), None)
+        if not match:
+            return None
+        return {"type": t, "company_id": cid, "company_name": match["name"]}
+    if t == "suppress_address":
+        email = str(a.get("email") or "").strip().lower()
+        if "@" not in email or len(email) > 200:
+            return None
+        return {"type": t, "email": email}
     if t == "navigate":
         href = str(a.get("href") or "").strip()
         if href not in _NAV_ROUTES:

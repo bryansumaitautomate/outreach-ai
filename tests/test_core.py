@@ -674,7 +674,8 @@ class AssistantTest(unittest.TestCase):
                      "needs_review": 0, "sent": 0, "replied": 0,
                      "campaigns": [{"id": 7, "name": "Agencies",
                                     "status": "draft", "drafts": 0}],
-                     "lists": []}
+                     "lists": [],
+                     "company_list": [{"id": 3, "name": "Acme"}]}
 
     def _client(self, obj):
         text = self.json.dumps(obj) if not isinstance(obj, str) else obj
@@ -710,6 +711,29 @@ class AssistantTest(unittest.TestCase):
     def test_empty_response_gets_a_fallback_reply(self):
         r = self._respond({"reply": "", "actions": []})
         self.assertTrue(r["reply"])
+
+    def test_extended_actions_validate(self):
+        r = self._respond({"reply": "ok", "actions": [
+            {"type": "set_campaign_from", "campaign_id": 7,
+             "from_email": "hi@acme.online", "from_name": "Bryan"},
+            {"type": "set_campaign_status", "campaign_id": 7, "status": "active"},
+            {"type": "find_people", "company_id": 3},
+            {"type": "suppress_address", "email": "spam@x.io"},
+        ]})
+        types = [x["type"] for x in r["actions"]]
+        self.assertEqual(types, ["set_campaign_from", "set_campaign_status",
+                                 "find_people", "suppress_address"])
+        self.assertEqual(r["actions"][0]["campaign_name"], "Agencies")  # from snapshot
+        self.assertEqual(r["actions"][2]["company_name"], "Acme")
+
+    def test_extended_actions_reject_bad_input(self):
+        r = self._respond({"reply": "ok", "actions": [
+            {"type": "set_campaign_from", "campaign_id": 7, "from_email": "nope"},  # no @
+            {"type": "set_campaign_status", "campaign_id": 7, "status": "deleted"},  # bad status
+            {"type": "find_people", "company_id": 999},   # unknown company
+            {"type": "suppress_address", "email": "notanemail"},
+        ]})
+        self.assertEqual(r["actions"], [])
 
     def test_prompt_snapshot_contains_no_member_identity(self):
         # The prompt carries the workspace snapshot + convo, never an email.
