@@ -170,6 +170,14 @@ body[data-ui="new"] .sidenav {
   background: var(--w-panel);
   border-right: 1px solid var(--w-line);
   padding: 14px 10px;
+  transition: width .16s ease;
+}
+/* Desktop: pin the sidebar so only the main content scrolls, not the nav. */
+@media (min-width: 761px) {
+  body[data-ui="new"] .sidenav {
+    position: sticky; top: 52px; align-self: flex-start;
+    height: calc(100vh - 52px); overflow-y: auto; overflow-x: hidden;
+  }
 }
 body[data-ui="new"] .nav-item {
   color: var(--w-ink-2); border-radius: var(--w-radius-sm);
@@ -193,6 +201,34 @@ body[data-ui="new"] .nav-beta {
   margin-left: 6px; font-size: 9.5px; font-weight: 800; letter-spacing: .05em;
   text-transform: uppercase; padding: 2px 6px; border-radius: 99px;
   background: var(--w-warn-soft); color: var(--w-warn); vertical-align: middle;
+}
+
+/* Collapse / expand control pinned at the bottom of the rail. */
+body[data-ui="new"] .nav-collapse {
+  margin-top: auto; display: flex; align-items: center; gap: 11px;
+  padding: 9px 11px; border: 0; background: none; cursor: pointer;
+  color: var(--w-ink-3); font: inherit; font-weight: 550; font-size: 13.5px;
+  border-radius: var(--w-radius-sm); border-top: 1px solid var(--w-line-2);
+  border-radius: 0; margin-top: 10px;
+}
+body[data-ui="new"] .nav-collapse:hover { color: var(--w-ink); background: var(--w-line-2); }
+body[data-ui="new"] .nav-collapse .ic { width: 20px; height: 20px; transition: transform .16s ease; }
+
+/* ---- collapsed (icon-only) rail — desktop only; mobile uses the drawer ---- */
+@media (min-width: 761px) {
+  body[data-ui="new"].nav-collapsed .sidenav { width: 64px; padding: 14px 8px; }
+  body[data-ui="new"].nav-collapsed .nav-item { justify-content: center; gap: 0; font-size: 0; padding: 10px; position: relative; }
+  body[data-ui="new"].nav-collapsed .nav-item .ic { font-size: 0; width: 20px; height: 20px; }
+  body[data-ui="new"].nav-collapsed .nav-section,
+  body[data-ui="new"].nav-collapsed .nav-beta { display: none; }
+  body[data-ui="new"].nav-collapsed .ws-switch { display: none !important; }
+  body[data-ui="new"].nav-collapsed .nav-collapse { justify-content: center; font-size: 0; padding: 10px; }
+  body[data-ui="new"].nav-collapsed .nav-collapse .ic { transform: rotate(180deg); }
+  /* A small count dot still shows on the Review item when collapsed. */
+  body[data-ui="new"].nav-collapsed .nav-count {
+    position: absolute; top: 6px; right: 10px; margin: 0; min-width: 0;
+    width: 8px; height: 8px; padding: 0; font-size: 0; border-radius: 50%;
+  }
 }
 
 body[data-ui="new"] .main { background: var(--w-bg); }
@@ -615,6 +651,41 @@ body[data-ui="new"] .nova-msg.me .nova-text {
   border-bottom-right-radius: 4px;
 }
 body[data-ui="new"] .nova-msg.nova .nova-text { border-bottom-left-radius: 4px; }
+/* Intent lead-in ("I'll …"). */
+body[data-ui="new"] .nova-intent {
+  font-size: 14px; color: var(--w-ink); line-height: 1.5; margin-bottom: 8px; font-weight: 450;
+}
+/* Collapsible steps trace (how Nova thinks). */
+body[data-ui="new"] .nova-steps { margin-bottom: 9px; }
+body[data-ui="new"] .nova-steps-head {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  background: none; border: 0; padding: 3px 0; font: inherit;
+  font-size: 12.5px; color: var(--w-ink-3);
+}
+body[data-ui="new"] .nova-steps-head:hover { color: var(--w-ink-2); }
+body[data-ui="new"] .nova-chev { display: inline-flex; transition: transform .15s ease; }
+body[data-ui="new"] .nova-chev .ic { width: 15px; height: 15px; }
+body[data-ui="new"] .nova-steps.open .nova-chev { transform: rotate(90deg); }
+body[data-ui="new"] .nova-sdot { color: var(--w-ink-3); }
+body[data-ui="new"] .nova-trace {
+  margin-left: 4px; font-size: 10.5px; font-weight: 700; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--w-accent);
+  background: var(--w-accent-soft); padding: 1px 6px; border-radius: 99px;
+}
+body[data-ui="new"] .nova-steps-list {
+  list-style: none; margin: 8px 0 2px; padding: 10px 12px;
+  background: var(--w-subtle); border: 1px solid var(--w-line-2); border-radius: 10px;
+  display: flex; flex-direction: column; gap: 7px; counter-reset: nstep;
+}
+body[data-ui="new"] .nova-steps-list li {
+  position: relative; padding-left: 24px; font-size: 13px; color: var(--w-ink-2); line-height: 1.45;
+}
+body[data-ui="new"] .nova-steps-list li::before {
+  counter-increment: nstep; content: counter(nstep);
+  position: absolute; left: 0; top: 0; width: 17px; height: 17px; border-radius: 50%;
+  background: var(--w-accent-soft); color: var(--w-accent);
+  font-size: 10.5px; font-weight: 700; display: grid; place-items: center;
+}
 body[data-ui="new"] .nova-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
 body[data-ui="new"] .nova-typing { display: flex; gap: 4px; padding: 13px 14px; }
 body[data-ui="new"] .nova-typing span {

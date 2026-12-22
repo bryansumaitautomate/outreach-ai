@@ -72,10 +72,33 @@
     <a href="#/settings" class="nav-item" data-view="settings">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 13a1.7 1.7 0 00.4 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.4 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.4l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.4-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.4-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.4H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.4l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.4 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
       Settings
-    </a>`;
+    </a>
+    <button class="nav-collapse" id="navCollapse" type="button" aria-label="Collapse sidebar">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+      <span class="nav-collapse-lbl">Collapse</span>
+    </button>`;
 
   let _mode = "new";
   let _builtMode = null;
+
+  const NAV_COLLAPSE_KEY = "outreach.ui.navCollapsed";
+  function applyNavCollapsed() {
+    let on = false;
+    try { on = localStorage.getItem(NAV_COLLAPSE_KEY) === "1"; } catch (e) {}
+    document.body.classList.toggle("nav-collapsed", on);
+  }
+  function wireNavCollapse() {
+    // Give each item a tooltip for the collapsed (icon-only) rail.
+    if (sidenav) sidenav.querySelectorAll(".nav-item").forEach((a) => {
+      if (!a.title) a.title = (a.textContent || "").trim();
+    });
+    const btn = document.getElementById("navCollapse");
+    if (btn) btn.addEventListener("click", () => {
+      const on = !document.body.classList.contains("nav-collapsed");
+      document.body.classList.toggle("nav-collapsed", on);
+      try { localStorage.setItem(NAV_COLLAPSE_KEY, on ? "1" : "0"); } catch (e) {}
+    });
+  }
 
   function mode() { return _mode; }     // always "new" now
   function setMode() { _mode = "new"; }
@@ -124,6 +147,8 @@
     if (_builtMode !== "new" && sidenav) {
       sidenav.innerHTML = NEW_NAV;
       _builtMode = "new";
+      wireNavCollapse();
+      applyNavCollapsed();
       if (typeof ME !== "undefined" && ME && typeof refreshReviewBadge === "function") {
         refreshReviewBadge();   // repopulate the new sidebar's Review count
       }
@@ -515,20 +540,44 @@ NV.assistant = async (el) => {
       ? `<div class="nova-acts">${m.actions.map((a, i) =>
           `<button class="btn sm" data-act="${i}">${esc(novaActLabel(a))}</button>`).join("")}</div>`
       : "";
+    // Intent lead-in ("I'll …") + a collapsible steps trace, so you can see
+    // how Nova is thinking before the final answer.
+    const intentHtml = m.intent
+      ? `<div class="nova-intent">${fmtNova(m.intent)}</div>` : "";
+    const steps = m.steps || [];
+    const stepsHtml = steps.length ? `
+      <div class="nova-steps">
+        <button class="nova-steps-head" type="button" aria-expanded="false">
+          <span class="nova-chev">${wic("chevron")}</span>
+          <span>${steps.length} step${steps.length > 1 ? "s" : ""}</span>
+          ${m.secs != null ? `<span class="nova-sdot">·</span><span>${m.secs}s</span>` : ""}
+          <span class="nova-trace">Trace</span>
+        </button>
+        <ol class="nova-steps-list" hidden>${steps.map((s) => `<li>${fmtNova(s)}</li>`).join("")}</ol>
+      </div>` : "";
     return `<div class="nova-msg ${who}">
       ${who === "nova" ? `<div class="nova-ava sm">${wic("spark")}</div>` : ""}
-      <div class="nova-body"><div class="nova-text">${esc(m.content).replace(/\n/g, "<br>")}</div>${acts}</div>
+      <div class="nova-body">${intentHtml}${stepsHtml}<div class="nova-text">${fmtNova(m.content)}</div>${acts}</div>
     </div>`;
   };
 
   const paintAll = () => {
     stream.innerHTML = (_novaMsgs.length ? "" : intro) + _novaMsgs.map(bubble).join("");
-    // Wire each message's action buttons.
     $$(".nova-msg", stream).forEach((node, mi) => {
       const m = _novaMsgs[mi];
-      if (!m || !m.actions) return;
-      $$("[data-act]", node).forEach((btn) => {
+      if (!m) return;
+      // Action buttons.
+      if (m.actions) $$("[data-act]", node).forEach((btn) => {
         btn.addEventListener("click", () => runNovaAction(m.actions[parseInt(btn.dataset.act, 10)], btn));
+      });
+      // Steps trace toggle.
+      const head = node.querySelector(".nova-steps-head");
+      if (head) head.addEventListener("click", () => {
+        const list = node.querySelector(".nova-steps-list");
+        const open = list.hidden;
+        list.hidden = !open;
+        head.setAttribute("aria-expanded", String(open));
+        head.closest(".nova-steps").classList.toggle("open", open);
       });
     });
     scroll();
@@ -548,10 +597,13 @@ NV.assistant = async (el) => {
     paintAll();
     const dots = think();
     const payload = _novaMsgs.map((m) => ({ role: m.role, content: m.content }));
+    const t0 = Date.now();
     try {
       const r = await api("/api/assistant/chat", { body: { messages: payload } });
       dots.remove();
-      _novaMsgs.push({ role: "assistant", content: r.reply || "…", actions: r.actions || [] });
+      _novaMsgs.push({ role: "assistant", content: r.reply || "…",
+        intent: r.intent || "", steps: r.steps || [], actions: r.actions || [],
+        secs: Math.max(1, Math.round((Date.now() - t0) / 1000)) });
       paintAll();
     } catch (e) {
       dots.remove();
@@ -622,6 +674,13 @@ NV.assistant = async (el) => {
   });
   $("#novaText").focus();
 };
+
+// Render Nova text safely: escape first, then allow **bold** and line breaks.
+function fmtNova(text) {
+  return esc(String(text || ""))
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\n/g, "<br>");
+}
 
 function novaActLabel(a) {
   if (a.type === "create_list") return `＋ Create list “${a.name}”`;

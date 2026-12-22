@@ -53,9 +53,15 @@ _SYSTEM = (
     "Activating a campaign only lets already-APPROVED emails send on the next "
     "worker run; it never approves or sends anything by itself.\n\n"
     "Respond with ONLY a JSON object, no prose outside it:\n"
-    '  {"reply":"<your message to the user>","actions":[<zero or more actions>]}\n'
-    "Keep \"reply\" short (1-4 sentences). Use actions only when they clearly help; "
-    "an empty array is fine for a plain answer."
+    '  {"intent":"<one short first-person line: what you are about to do, e.g.'
+    ' \'I\'ll check your workspace and suggest a next step.\'>",'
+    '"steps":["<short step describing your reasoning/plan>", ...],'
+    '"reply":"<your final message to the user>",'
+    '"actions":[<zero or more actions>]}\n'
+    "Keep \"reply\" short (1-4 sentences); you may wrap key phrases in **double "
+    "asterisks** to bold them. \"steps\" is how you think: 2-5 brief steps (each "
+    "under ~14 words) showing what you checked and decided — like a visible trace. "
+    "Use actions only when they clearly help; an empty array is fine."
 )
 
 
@@ -176,6 +182,9 @@ def respond(conn, messages: list, client=None, snapshot_fn=None) -> dict:
     if not isinstance(raw, dict):
         raise drafter.DraftError("unexpected assistant response")
     reply = str(raw.get("reply") or "").strip()
+    intent = str(raw.get("intent") or "").strip()[:200]
+    steps = [str(s).strip()[:160] for s in (raw.get("steps") or [])
+             if str(s).strip()][:6]
     actions = []
     for a in (raw.get("actions") or [])[:6]:
         cleaned = _valid_action(a, snapshot)
@@ -183,4 +192,5 @@ def respond(conn, messages: list, client=None, snapshot_fn=None) -> dict:
             actions.append(cleaned)
     if not reply and not actions:
         reply = "Sorry — I didn't catch that. Could you rephrase?"
-    return {"persona": PERSONA, "reply": reply, "actions": actions}
+    return {"persona": PERSONA, "intent": intent, "steps": steps,
+            "reply": reply, "actions": actions}

@@ -712,6 +712,16 @@ class AssistantTest(unittest.TestCase):
         r = self._respond({"reply": "", "actions": []})
         self.assertTrue(r["reply"])
 
+    def test_intent_and_steps_trace_returned_and_capped(self):
+        r = self._respond({
+            "intent": "I'll check your workspace and suggest a next step.",
+            "steps": ["Read the snapshot", "Found 1 campaign", "", "s4", "s5", "s6", "s7"],
+            "reply": "You have **5 contacts**.", "actions": []})
+        self.assertTrue(r["intent"].startswith("I'll check"))
+        self.assertEqual(len(r["steps"]), 6)          # capped at 6, blanks dropped
+        self.assertNotIn("", r["steps"])
+        self.assertEqual(r["steps"][0], "Read the snapshot")
+
     def test_extended_actions_validate(self):
         r = self._respond({"reply": "ok", "actions": [
             {"type": "set_campaign_from", "campaign_id": 7,
