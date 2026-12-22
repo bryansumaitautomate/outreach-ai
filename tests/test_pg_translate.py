@@ -47,6 +47,23 @@ class TranslateTest(unittest.TestCase):
         out = pg.translate("datetime('now','-13 days')")
         self.assertNotIn("datetime(", out)      # became to_char(... )
 
+    def test_idless_insert_carries_own_returning(self):
+        """Inserts into tables with no `id` column (join tables, keyed tables)
+        must carry an explicit RETURNING so the shim does not append its default
+        `RETURNING id`, which would reference a column that doesn't exist and
+        500 on Supabase. contact_list_members is such a table."""
+        sql = ("INSERT INTO contact_list_members (list_id, contact_id) "
+               "VALUES (?,?) ON CONFLICT (list_id, contact_id) DO NOTHING "
+               "RETURNING list_id")
+        out = pg.translate(sql)
+        # The shim only appends RETURNING id when none is present already.
+        would_append = bool(pg._INSERT_RE.match(out)) and \
+            not pg._RETURNING_RE.search(out)
+        self.assertFalse(would_append, "shim would append RETURNING id")
+        # ON CONFLICT must still precede RETURNING (valid SQL on both backends).
+        self.assertLess(out.upper().index("ON CONFLICT"),
+                        out.upper().index("RETURNING"))
+
 
 class NoSqliteOnlyFuncReachesPostgresTest(unittest.TestCase):
     """Guard: every SQL function literal in the data layer must survive

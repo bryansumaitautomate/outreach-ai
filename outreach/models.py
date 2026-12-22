@@ -399,15 +399,24 @@ def add_contacts_to_list(conn, list_id: int, contact_ids) -> int:
     added. Both the list and the contacts must belong to the acting member."""
     if not get_contact_list(conn, list_id):
         raise KeyError(list_id)
-    added = 0
-    for cid in _owned_contact_ids(conn, contact_ids or []):
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO contact_list_members (list_id, contact_id) "
-            "VALUES (?,?)", (list_id, cid))
-        if cur.rowcount:
-            added += 1
+    owned = _owned_contact_ids(conn, contact_ids or [])
+    if not owned:
+        return 0
+    # Which are already members (so the count is right regardless of backend).
+    qs = ",".join("?" for _ in owned)
+    already = {int(r["contact_id"]) for r in conn.execute(
+        f"SELECT contact_id FROM contact_list_members "
+        f"WHERE list_id=? AND contact_id IN ({qs})", [list_id, *owned]).fetchall()}
+    for cid in owned:
+        # Explicit ON CONFLICT ... RETURNING: idempotent + race-safe, and the
+        # explicit RETURNING stops the Postgres shim appending its default
+        # `RETURNING id` (this join table has no id column; its key is the pair).
+        conn.execute(
+            "INSERT INTO contact_list_members (list_id, contact_id) VALUES (?,?) "
+            "ON CONFLICT (list_id, contact_id) DO NOTHING RETURNING list_id",
+            (list_id, cid))
     dbmod.safe_commit(conn)
-    return added
+    return len([c for c in owned if c not in already])
 
 
 def remove_contact_from_list(conn, list_id: int, contact_id: int) -> None:

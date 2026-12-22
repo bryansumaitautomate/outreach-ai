@@ -174,6 +174,8 @@ const WICN = {
   block: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
   chevron: '<path d="M9 6l6 6-6 6"/>',
   back: '<path d="M15 6l-6 6 6 6"/>',
+  folder: '<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>',
+  grip: '<circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/>',
 };
 function wic(name, cls = "ic") {
   return `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${WICN[name] || ""}</svg>`;
@@ -1241,11 +1243,19 @@ NV.contacts = async (el) => {
     <button class="btn" data-legacy="#/data">Import CSV</button>
     <button class="btn primary" id="ctNew">Add contact</button></div>`;
 
-  // List filter chips (All + each list with its count).
-  const chip = (id, label, count, on) =>
-    `<a class="w-chip${on ? " on" : ""}" href="#/contacts${id ? "?list_id=" + id : ""}">${esc(label)}${count != null ? ` <span class="w-chip-n">${count}</span>` : ""}</a>`;
-  const chipsBar = `<div class="w-chips">${chip("", "All contacts", null, !listId)}${
-    lists.map((l) => chip(l.id, l.name, l.member_count, String(l.id) === String(listId))).join("")}</div>`;
+  // Folder tiles (All + each list). Each list folder is a drop target — drag
+  // contacts onto it to add them. Clicking a folder filters the table.
+  const folder = (id, label, count, on, drop) =>
+    `<a class="w-folder${on ? " on" : ""}" href="#/contacts${id ? "?list_id=" + id : ""}"${drop ? ` data-drop="${id}"` : ""}>
+      <span class="w-folder-ic">${wic("folder")}</span>
+      <span class="w-folder-name">${esc(label)}</span>
+      ${count != null ? `<span class="w-folder-n">${count}</span>` : ""}</a>`;
+  const foldersBar = `<div class="w-folders">
+      ${folder("", "All contacts", null, !listId, false)}
+      ${lists.map((l) => folder(l.id, l.name, l.member_count, String(l.id) === String(listId), true)).join("")}
+      <button class="w-folder w-folder-add" id="ctFolderNew"><span class="w-folder-ic">+</span><span class="w-folder-name">New list</span></button>
+    </div>
+    ${lists.length ? `<p class="w-hint" style="margin:-6px 0 16px">Tip: drag a contact onto a folder to add it to that list.</p>` : ""}`;
 
   let body;
   if (!rows.length && !q && !listId) {
@@ -1254,8 +1264,9 @@ NV.contacts = async (el) => {
       '<button class="btn primary" id="ctNew2">Add your first contact</button> <a class="btn" href="#/prospect">Find prospects</a>')}</div>`;
   } else {
     const trs = rows.map((c) => `
-      <tr><td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}"></td>
-        <td><span class="w-li-main">${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></td>
+      <tr class="ct-row" draggable="true" data-i="${c.id}" data-name="${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}">
+        <td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}"></td>
+        <td><span class="w-li-main"><span class="w-grip" title="Drag to a folder">${wic("grip")}</span>${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></td>
         <td>${esc(c.email || "—")} ${c.email ? emailChip(c.email_status) : ""}</td>
         <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td>
         ${activeList ? `<td style="text-align:right"><button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button></td>` : ""}</tr>`).join("");
@@ -1271,12 +1282,49 @@ NV.contacts = async (el) => {
       <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th>${activeList ? "<th></th>" : ""}</tr></thead>
       <tbody>${trs || `<tr><td colspan="${cols}" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div></div>`;
   }
-  el.innerHTML = wrap(head + chipsBar + body);
+  el.innerHTML = wrap(head + foldersBar + body);
   const open = () => openAddContact();
   if ($("#ctNew")) $("#ctNew").addEventListener("click", open);
   if ($("#ctNew2")) $("#ctNew2").addEventListener("click", open);
   if ($("#ctListNew")) $("#ctListNew").addEventListener("click", () => openNewList(lists));
+  if ($("#ctFolderNew")) $("#ctFolderNew").addEventListener("click", (e) => { e.preventDefault(); openNewList(lists); });
   $$('[data-legacy]', el).forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.legacy; }));
+
+  // --- Drag contacts onto a folder to add them to that list. ---
+  // When the dragged row is one of the checkbox-selected rows, drag them all.
+  let dragIds = [];
+  $$(".ct-row", el).forEach((tr) => {
+    tr.addEventListener("dragstart", (e) => {
+      const id = parseInt(tr.dataset.i, 10);
+      const sel = selIds();
+      dragIds = sel.includes(id) ? sel : [id];
+      tr.classList.add("dragging");
+      try {
+        e.dataTransfer.effectAllowed = "copy";
+        e.dataTransfer.setData("text/plain", dragIds.join(","));
+      } catch (_) { /* older browsers */ }
+    });
+    tr.addEventListener("dragend", () => { tr.classList.remove("dragging"); });
+  });
+  $$('[data-drop]', el).forEach((f) => {
+    f.addEventListener("dragover", (e) => { e.preventDefault(); f.classList.add("drag-over");
+      try { e.dataTransfer.dropEffect = "copy"; } catch (_) {} });
+    f.addEventListener("dragleave", () => f.classList.remove("drag-over"));
+    f.addEventListener("drop", async (e) => {
+      e.preventDefault(); f.classList.remove("drag-over");
+      let ids = dragIds;
+      if (!ids.length) {
+        const raw = (e.dataTransfer.getData("text/plain") || "").split(",").map((n) => parseInt(n, 10)).filter(Boolean);
+        ids = raw;
+      }
+      if (!ids.length) return;
+      try {
+        const r = await api(`/api/lists/${f.dataset.drop}/contacts`, { body: { contact_ids: ids } });
+        toast(`Added ${r.added} to the list`, r.added ? "ok" : "");
+        navigate();
+      } catch (err) { toast(err.message, "bad"); }
+    });
+  });
 
   // Selection → bulk "Add to list".
   const selIds = () => $$(".ct-ck", el).filter((c) => c.checked).map((c) => parseInt(c.dataset.i, 10));
