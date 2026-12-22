@@ -11,12 +11,43 @@ const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
+// Shimmer placeholder shown while a view's data loads, instead of a bare
+// "Loading…". Generic page shape: a header, a couple of stat tiles, and a
+// list — close enough to most views to avoid a jarring swap when they render.
+function skeletonHTML() {
+  const line = (w) => `<div class="sk sk-line" style="width:${w}"></div>`;
+  const tile = `<div class="sk sk-tile"></div>`;
+  const row = `<div class="sk-row"><div class="sk sk-av"></div>
+    <div class="sk-row-txt">${line("60%")}${line("40%")}</div></div>`;
+  return `<div class="sk-wrap" aria-busy="true" aria-label="Loading">
+    <div class="sk-head">${line("38%")}${line("22%")}</div>
+    <div class="sk-tiles">${tile}${tile}${tile}</div>
+    <div class="sk-panel">${row}${row}${row}${row}</div>
+  </div>`;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: opts.body ? {"Content-Type": "application/json"} : {},
-    method: opts.method || (opts.body ? "POST" : "GET"),
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+  // Guard every request with a timeout. Without it, a hung fetch (serverless
+  // cold start, dropped connection) leaves the view stuck on "Loading…"
+  // forever; with it, the request aborts and the view shows an error instead.
+  const ctl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  const ms = opts.timeout || 30000;
+  const timer = ctl ? setTimeout(() => ctl.abort(), ms) : null;
+  let res;
+  try {
+    res = await fetch(path, {
+      headers: opts.body ? {"Content-Type": "application/json"} : {},
+      method: opts.method || (opts.body ? "POST" : "GET"),
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: ctl ? ctl.signal : undefined,
+    });
+  } catch (e) {
+    if (ctl && e && e.name === "AbortError")
+      throw new Error("The request timed out. Check your connection and try again.");
+    throw new Error("Network error — could not reach the server. Try again.");
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   let data = {};
   try { data = await res.json(); } catch { /* non-JSON */ }
   if (!res.ok) {
@@ -230,7 +261,7 @@ function navigate() {
   // instead of leaving the stale paint on screen.
   const myNav = ++NAV_SEQ;
   const main = $("#main");
-  main.innerHTML = '<div class="empty">Loading…</div>';
+  main.innerHTML = skeletonHTML();
   Promise.resolve(view(main, arg)).then(
     () => { if (myNav !== NAV_SEQ) navigate(); },
     (e) => {

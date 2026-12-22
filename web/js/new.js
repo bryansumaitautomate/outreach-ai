@@ -45,11 +45,20 @@
     </a>
     <a href="#/companies" class="nav-item" data-view="companies">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 21V5a2 2 0 012-2h8a2 2 0 012 2v16M4 21h16M16 9h4v12M8 7h2m-2 4h2m-2 4h2"/></svg>
-      Companies
+      Companies <span class="nav-beta">Beta</span>
     </a>
     <a href="#/prospect" class="nav-item" data-view="prospect">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-      Find prospects
+      Find prospects <span class="nav-beta">Beta</span>
+    </a>
+    <div class="nav-section">Deliverability</div>
+    <a href="#/domain" class="nav-item" data-view="domain">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 2l8 3v6c0 5-3.4 8-8 11-4.6-3-8-6-8-11V5z"/></svg>
+      Sending domains
+    </a>
+    <a href="#/suppressions" class="nav-item" data-view="suppressions">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>
+      Suppression list
     </a>
     <div class="nav-section">Setup</div>
     <a href="#/mailbox" class="nav-item" data-view="mailbox">
@@ -219,7 +228,7 @@ function folderSvg(variant) {
 }
 
 // Routes that have their own sidebar entry — these need no back button.
-const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "contacts", "companies", "prospect", "mailbox", "settings"];
+const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings"];
 // For pages reached from Settings / deep links, where "back" should go.
 const NV_PARENT = {
   guide: "settings", suppressions: "settings", domain: "settings", data: "settings", members: "settings",
@@ -1080,7 +1089,9 @@ NV.campaign = async (el, id) => {
 
   el.innerHTML = wrap(`
     <div class="w-row"><div class="w-grow">${wHead(c.name, esc(c.from_name ? c.from_name + " · " : "") + esc(c.from_email || "no sender set"))}</div>
-      ${campaignStatusPill(c.status)}</div>
+      ${campaignStatusPill(c.status)}
+      <button class="btn sm" id="cgEdit">Edit</button>
+      <button class="btn sm danger" id="cgDelete">Delete</button></div>
     ${modeNote()}
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
@@ -1186,6 +1197,48 @@ NV.campaign = async (el, id) => {
       toast(next === "active" ? "Campaign activated — approved emails will send on the next worker run" : "Campaign paused", "ok");
       navigate();
     } catch (e) { b.disabled = false; toast(e.message, "bad"); }
+  });
+
+  // Edit the campaign's name and sender (From).
+  $("#cgEdit").addEventListener("click", () => {
+    openModal("Edit campaign", `
+      <div class="w-field"><label class="w-label">Campaign name</label>
+        <input type="text" id="ec_name" value="${esc(c.name)}"></div>
+      <div class="w-grid2">
+        <div class="w-field"><label class="w-label">From name</label>
+          <input type="text" id="ec_fromname" value="${esc(c.from_name || "")}"></div>
+        <div class="w-field"><label class="w-label">From email</label>
+          <input type="email" id="ec_fromemail" value="${esc(c.from_email || "")}"></div>
+      </div>
+      <p class="w-hint">Sends route through a connected provider or verified mailbox when the From is on that domain.</p>
+      <div class="modal-actions"><button class="btn" id="ec_cancel">Cancel</button>
+        <button class="btn primary" id="ec_save">Save changes</button></div>`);
+    $("#ec_cancel").addEventListener("click", closeModal);
+    $("#ec_save").addEventListener("click", async () => {
+      const name = $("#ec_name").value.trim();
+      if (!name) return toast("Name your campaign", "bad");
+      try {
+        const r = await api(`/api/campaigns/${id}`, { method: "PUT", body: {
+          name, from_name: $("#ec_fromname").value.trim(), from_email: $("#ec_fromemail").value.trim() } });
+        closeModal();
+        if (r.sender_warning) toast(r.sender_warning, "warn");
+        else toast("Campaign updated", "ok");
+        navigate();
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  });
+
+  // Delete the campaign and all its drafts/messages (cascades on the server).
+  $("#cgDelete").addEventListener("click", async () => {
+    const warn = total
+      ? `Delete “${c.name}”? This permanently removes the campaign and its ${total} draft${total > 1 ? "s" : ""}/message${total > 1 ? "s" : ""}, including any already sent records. This can’t be undone.`
+      : `Delete “${c.name}”? This can’t be undone.`;
+    if (!(await confirmDialog(warn, { title: "Delete campaign", confirmLabel: "Delete campaign", danger: true }))) return;
+    try {
+      await api(`/api/campaigns/${id}`, { method: "DELETE" });
+      toast("Campaign deleted", "ok");
+      location.hash = "#/campaigns";
+    } catch (e) { toast(e.message, "bad"); }
   });
 
   $("#cgGen").addEventListener("click", async () => {
