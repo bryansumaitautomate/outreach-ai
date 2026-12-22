@@ -530,6 +530,85 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             "ai_written": ai_written, "ai_failed": ai_failed}
 
 
+def _as_naive_utc(dt: datetime) -> datetime:
+    """Collapse an aware datetime to naive UTC so sent_at (which may be aware
+    from the worker or naive from a sim) can be compared without a mismatch."""
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def _followup_due(sent_at, now: datetime, wait_days: int) -> bool:
+    """True when wait_days have elapsed since a prior step's send time."""
+    if not sent_at or not isinstance(sent_at, str):
+        return False
+    try:
+        when = datetime.fromisoformat(sent_at.strip())
+    except ValueError:
+        return False
+    from datetime import timedelta
+    return _as_naive_utc(when) + timedelta(days=max(0, wait_days)) <= _as_naive_utc(now)
+
+
+def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
+                           use_ai: bool = False) -> dict:
+    """Autonomously advance multi-step sequences.
+
+    For each follow-up step, draft it for every contact who received the PRIOR
+    step (a 'sent' message) at least ``wait_days`` ago and has NOT replied,
+    bounced, or been suppressed — and does not already have this step. New
+    drafts land in 'pending_approval'.
+
+    IMPORTANT: this automates the DRAFTING and TIMING of follow-ups, not the
+    sending. Live sends still require human approval (the permanent gate);
+    these follow-ups simply appear in the review queue when they come due.
+    Idempotent — generate_messages skips an existing (campaign,contact,step),
+    so repeated passes never duplicate a follow-up.
+    """
+    now = now or datetime.now(timezone.utc)
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        raise KeyError(campaign_id)
+    steps = sorted(campaign["steps"], key=lambda s: s["step_number"])
+    if len(steps) < 2:
+        return {"created": 0, "advanced_steps": 0}
+    created, advanced = 0, 0
+    for idx in range(1, len(steps)):
+        step = steps[idx]
+        prev = steps[idx - 1]
+        wait = max(0, int(step.get("wait_days") or 0))
+        rows = conn.execute(
+            "SELECT contact_id, sent_at FROM messages "
+            "WHERE campaign_id=? AND step_number=? AND status='sent'",
+            (campaign_id, prev["step_number"]),
+        ).fetchall()
+        due_contacts = []
+        for r in rows:
+            cid = r["contact_id"]
+            if not _followup_due(r["sent_at"], now, wait):
+                continue
+            # Replied or bounced anywhere in this campaign => stop the sequence.
+            if conn.execute(
+                "SELECT 1 FROM messages WHERE campaign_id=? AND contact_id=? "
+                "AND status IN ('replied','bounced') LIMIT 1",
+                (campaign_id, cid),
+            ).fetchone():
+                continue
+            # Already advanced to this step?
+            if conn.execute(
+                "SELECT 1 FROM messages WHERE campaign_id=? AND contact_id=? "
+                "AND step_number=? LIMIT 1",
+                (campaign_id, cid, step["step_number"]),
+            ).fetchone():
+                continue
+            due_contacts.append(cid)
+        if due_contacts:
+            res = generate_messages(conn, campaign_id, due_contacts,
+                                    step_number=step["step_number"], use_ai=use_ai)
+            created += res["created"]
+            if res["created"]:
+                advanced += 1
+    return {"created": created, "advanced_steps": advanced}
+
+
 def preview_message(conn, campaign_id: int, contact_id: int | None = None,
                     step_number: int = 1) -> dict:
     """Render the step-N offer a contact would receive, WITHOUT persisting a

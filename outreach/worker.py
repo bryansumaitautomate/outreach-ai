@@ -89,6 +89,16 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
     sent_today = models.sent_today_by_owner(conn) if day_cap else {}
     batch_left: dict[str, int] = {}
     day_left: dict[str, int] = {}
+    # Autonomous follow-ups: before the send pass, draft any sequence steps that
+    # have come due (prior step sent wait_days ago, no reply/bounce). These land
+    # in pending_approval — the approval gate still governs the actual send.
+    followups = 0
+    for c in campaigns:
+        if (c.get("step_count") or 0) > 1:
+            try:
+                followups += models.generate_due_followups(conn, c["id"])["created"]
+            except Exception as e:  # never let follow-up drafting sink a pass
+                print(f"[worker] followup error c{c['id']}: {e}", flush=True)
     for c in campaigns:
         owner = c.get("owner_email") or ""
         caps = []
@@ -122,7 +132,7 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
         per.append({"campaign_id": c["id"], "name": c.get("name"),
                     "sent": r["sent"], "via": label})
     result = {"live": any_live, "campaigns": len(campaigns), "sent": sent,
-              "held": held, "per_campaign": per}
+              "held": held, "per_campaign": per, "followups_drafted": followups}
     if poll:
         result["inbox"] = _poll_replies(conn)
     return result

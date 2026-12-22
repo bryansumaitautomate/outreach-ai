@@ -422,3 +422,7 @@ body[data-ui="new"] .w-back {
 }
 body[data-ui="new"] .w-back:hover { color: var(--w-accent); }
 body[data-ui="new"] .w-back-ic { width: 16px; height: 16px; }
+
+/* Sequence editor steps */
+body[data-ui="new"] .w-seqstep { padding: 14px 0; border-top: 1px solid var(--w-line); }
+body[data-ui="new"] .w-seqstep:first-child { padding-top: 2px; border-top: 0; }

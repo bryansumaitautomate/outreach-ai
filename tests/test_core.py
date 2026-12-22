@@ -2423,6 +2423,61 @@ class WorkerTest(unittest.TestCase):
         worker.run_once(self.conn, live=False, poll=False)
         self.assertEqual(models.sent_today_by_owner(self.conn).get(""), 2)
 
+    def _two_step_sent(self, wait_days):
+        """Active 2-step campaign; one contact's step-1 message already 'sent'
+        `wait_days`+1 days ago. Returns (campaign_id, contact_id, step1_mid)."""
+        from datetime import timedelta
+        cid = models.upsert_company(self.conn, {"name": "Seq", "domain": "seq.example"})
+        ct = models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                               "email": "p@seq.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": "seq", "status": "active", "daily_limit": 1000,
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [
+            {"subject": "Hi", "body": "First.", "wait_days": 0},
+            {"subject": "Bump", "body": "Second.", "wait_days": wait_days}])
+        models.generate_messages(self.conn, camp, step_number=1)
+        m1 = models.list_messages(self.conn, campaign_id=camp)[0]
+        # Mark step 1 as sent, dated in the past.
+        past = (datetime.now(timezone.utc) - timedelta(days=wait_days + 1)
+                ).replace(microsecond=0).isoformat()
+        self.conn.execute("UPDATE messages SET status='sent', sent_at=? WHERE id=?",
+                          (past, m1["id"]))
+        self.conn.commit()
+        return camp, ct, m1["id"]
+
+    def test_autonomous_followup_drafts_when_due(self):
+        camp, ct, _ = self._two_step_sent(wait_days=3)
+        r = models.generate_due_followups(self.conn, camp)
+        self.assertEqual(r["created"], 1)
+        step2 = [m for m in models.list_messages(self.conn, campaign_id=camp)
+                 if m["step_number"] == 2]
+        self.assertEqual(len(step2), 1)
+        self.assertEqual(step2[0]["status"], "pending_approval")  # gate intact
+        # Idempotent: a second pass makes no duplicate.
+        self.assertEqual(models.generate_due_followups(self.conn, camp)["created"], 0)
+
+    def test_followup_not_due_before_wait(self):
+        from datetime import timedelta
+        camp, ct, m1_id = self._two_step_sent(wait_days=10)
+        # Re-date step 1 to just now: 10-day wait not elapsed.
+        self.conn.execute("UPDATE messages SET sent_at=? WHERE id=?",
+                          (datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                           m1_id))
+        self.conn.commit()
+        self.assertEqual(models.generate_due_followups(self.conn, camp)["created"], 0)
+
+    def test_followup_skipped_after_reply(self):
+        camp, ct, m1 = self._two_step_sent(wait_days=1)
+        models.mark_replied(self.conn, m1)  # contact replied to step 1
+        self.assertEqual(models.generate_due_followups(self.conn, camp)["created"], 0)
+
+    def test_worker_drafts_due_followups(self):
+        from outreach import worker
+        camp, ct, _ = self._two_step_sent(wait_days=2)
+        r = worker.run_once(self.conn, live=False, poll=False)
+        self.assertEqual(r["followups_drafted"], 1)
+
     def test_worker_sends_active_campaigns_only(self):
         from outreach import worker
         _, active_mid = self._approved_in("active")

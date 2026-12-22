@@ -941,10 +941,15 @@ NV.campaign = async (el, id) => {
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
 
+    <div class="w-sec"><h2>Sequence</h2>
+      <div class="w-panel"><div class="w-panel-body" id="cgSeq"></div></div></div>
+
     <div class="w-sec"><h2>Drafts</h2>
       <div class="w-panel"><div class="w-panel-body">
         <p class="w-muted" style="margin:0 0 12px">${total === 0
-          ? "Create email drafts for this campaign’s eligible contacts. Suppressed contacts and those without an email are skipped. You’ll review every draft before anything sends."
+          ? ((c.steps && c.steps.length)
+              ? "Create email drafts for this campaign’s eligible contacts. Suppressed contacts and those without an email are skipped. You’ll review every draft before anything sends."
+              : "Save your sequence above first, then create drafts.")
           : `This campaign has <strong>${total}</strong> draft${total > 1 ? "s" : ""}. Creating again only adds drafts for contacts that don’t have one yet — it never duplicates.`}</p>
         ${aiToggle}
         <div class="w-row"><button class="btn primary" id="cgGen">${total === 0 ? "Create drafts" : "Create drafts for new contacts"}</button>
@@ -954,6 +959,71 @@ NV.campaign = async (el, id) => {
     </div>
     ${results}
   `);
+
+  // --- Sequence editor: step 1 (initial) + follow-ups (wait_days). Enables
+  // the autonomous follow-up bot: once saved, the worker drafts each follow-up
+  // when the prior step was sent wait_days ago to people who haven't replied.
+  const DEFAULT_STEP1 = { step_number: 1, wait_days: 0,
+    subject: "Quick question, {{first_name}}",
+    body: "Hi {{first_name}},\n\nI’ll keep this short — [why you’re reaching out to {{company}}].\n\nWorth a quick chat?\n\n— {{sender_name}}" };
+  let seq = (c.steps && c.steps.length)
+    ? c.steps.map((s) => ({ step_number: s.step_number, wait_days: s.wait_days || 0,
+                            subject: s.subject || "", body: s.body || "" }))
+    : [Object.assign({}, DEFAULT_STEP1)];
+  const seqSyncFromDom = () => {
+    $$("#cgSeq [data-step]").forEach((row) => {
+      const i = parseInt(row.dataset.step, 10);
+      seq[i].subject = row.querySelector('[data-f="subject"]').value;
+      seq[i].body = row.querySelector('[data-f="body"]').value;
+      const w = row.querySelector('[data-f="wait"]');
+      if (w) seq[i].wait_days = Math.max(0, Number(w.value || 0));
+    });
+  };
+  const renderSeq = () => {
+    const rows = seq.map((s, i) => `
+      <div class="w-seqstep" data-step="${i}">
+        <div class="w-row" style="justify-content:space-between;margin-bottom:8px">
+          <strong>${i === 0 ? "Initial email" : "Follow-up " + i}</strong>
+          ${i > 0 ? `<button class="btn sm danger" data-seqrm="${i}">Remove</button>` : ""}
+        </div>
+        ${i > 0 ? `<div class="w-field"><label class="w-label">Wait days after the previous step is sent (to people who haven’t replied)</label>
+          <input type="number" min="0" max="90" data-f="wait" value="${s.wait_days || 0}" style="max-width:130px"></div>` : ""}
+        <div class="w-field"><label class="w-label">Subject</label>
+          <input type="text" data-f="subject" maxlength="500" value="${esc(s.subject)}"></div>
+        <div class="w-field"><label class="w-label">Body</label>
+          <textarea data-f="body" rows="6">${esc(s.body)}</textarea></div>
+      </div>`).join("");
+    $("#cgSeq").innerHTML = rows + `
+      <div class="w-row">
+        <button class="btn sm" id="seqAdd">+ Add follow-up step</button>
+        <button class="btn primary sm" id="seqSave">Save sequence</button>
+        <span class="w-faint">Tokens: {{first_name}} {{company}} {{sender_name}} …</span>
+      </div>
+      <p class="w-hint">Follow-ups are drafted <strong>automatically</strong> once the previous step has been sent and the wait has passed — only for people who haven’t replied or bounced. They still wait in Review before any live send.</p>`;
+    $("#seqAdd").addEventListener("click", () => {
+      seqSyncFromDom();
+      seq.push({ step_number: seq.length + 1, wait_days: 3,
+                 subject: "Re: Quick question, {{first_name}}",
+                 body: "Hi {{first_name}},\n\nJust floating this back to the top of your inbox.\n\n— {{sender_name}}" });
+      renderSeq();
+    });
+    $$("#cgSeq [data-seqrm]").forEach((b) => b.addEventListener("click", () => {
+      seqSyncFromDom(); seq.splice(parseInt(b.dataset.seqrm, 10), 1); renderSeq();
+    }));
+    $("#seqSave").addEventListener("click", async () => {
+      seqSyncFromDom();
+      const steps = seq.map((s, i) => ({ step_number: i + 1,
+        wait_days: i === 0 ? 0 : (s.wait_days || 0),
+        subject: s.subject, body: s.body }));
+      if (!steps[0].subject.trim() || !steps[0].body.trim())
+        return toast("The initial email needs a subject and body", "bad");
+      try {
+        await api(`/api/campaigns/${id}`, { method: "PUT", body: { steps } });
+        toast("Sequence saved", "ok"); navigate();
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  };
+  renderSeq();
 
   $("#cgGen").addEventListener("click", async () => {
     const btn = $("#cgGen"); btn.disabled = true;
