@@ -1280,9 +1280,6 @@ NV.contacts = async (el) => {
   const foldersBar = `${FOLDER_DEFS}<div class="w-folders">
       ${folder("#/contacts?all=1", "All contacts", allCount, showAll, "", false)}
       ${lists.map((l) => folder("#/contacts?list_id=" + l.id, l.name, l.member_count, String(l.id) === String(listId), String(l.id), false)).join("")}
-      <button class="w-folder w-folder-add" id="ctFolderNew" title="Create a list">
-        <span class="w-folder-tile">${folderSvg(true)}<span class="w-folder-plus">+</span></span>
-        <span class="w-folder-name">New list</span></button>
     </div>`;
 
   let body = "";
@@ -1298,9 +1295,9 @@ NV.contacts = async (el) => {
   } else {
     const title = showAll ? "All contacts" : (activeList ? activeList.name : (q ? `Search: “${esc(q)}”` : "Contacts"));
     const sub = showAll ? `${allCount}` : (activeList ? `${activeList.member_count}` : `${rows.length}`);
-    const openHead = `<div class="w-row" style="align-items:center;margin:2px 0 12px">
-        <a class="w-back" href="#/contacts">${wic("back", "w-back-ic")} Folders</a>
-        <span class="w-grow" style="font-weight:700;font-size:15px;margin-left:10px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
+    const openHead = `<div class="w-row" style="align-items:center;margin:2px 0 14px;gap:14px">
+        <a class="w-backbtn" href="#/contacts">${wic("back")}<span>All folders</span></a>
+        <span class="w-grow" style="font-weight:700;font-size:16px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
         ${activeList ? `<button class="btn sm ghost" id="ctListDel">Delete list</button>` : ""}
       </div>`;
     const trs = rows.map((c) => `

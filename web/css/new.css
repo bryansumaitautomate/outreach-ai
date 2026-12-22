@@ -106,31 +106,39 @@ body[data-ui="new"] .w-chip.on .w-chip-n { background: rgba(255,255,255,.25); co
 /* Contact folders — a big blue folder SHAPE per item (GNOME Files style), with
    the name beneath it. The tile is just a holder for the folder SVG. */
 body[data-ui="new"] .w-folder-defs { position: absolute; width: 0; height: 0; }
-body[data-ui="new"] .w-folders { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0 14px; }
+body[data-ui="new"] .w-folders { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 16px; }
 body[data-ui="new"] .w-folder { display: inline-flex; flex-direction: column; align-items: center;
-  gap: 4px; width: 98px; padding: 10px 6px 9px; border: 0; border-radius: 12px;
+  gap: 6px; width: 128px; padding: 14px 8px 11px; border: 0; border-radius: 14px;
   background: transparent; color: var(--w-ink); text-decoration: none; cursor: pointer;
   font: inherit; transition: background .12s; }
 body[data-ui="new"] .w-folder:hover { background: var(--w-hover); }
 body[data-ui="new"] .w-folder.on { background: var(--w-accent-soft); }
 body[data-ui="new"] .w-folder-tile { position: relative; display: inline-flex;
-  width: 72px; height: 60px; align-items: center; justify-content: center; flex: 0 0 auto; }
+  width: 104px; height: 86px; align-items: center; justify-content: center; flex: 0 0 auto; }
 body[data-ui="new"] .w-foldericon { width: 100%; height: 100%; display: block;
-  filter: drop-shadow(0 2px 3px rgba(40,70,130,.28)); transition: transform .1s, filter .12s; }
-body[data-ui="new"] .w-folder:hover .w-foldericon { transform: translateY(-2px); }
-body[data-ui="new"] .w-folder-plus { position: absolute; top: 54%; left: 50%;
-  transform: translate(-50%, -50%); color: #fff; font-size: 26px; font-weight: 300; line-height: 1;
+  filter: drop-shadow(0 3px 5px rgba(40,70,130,.28)); transition: transform .1s, filter .12s; }
+body[data-ui="new"] .w-folder:hover .w-foldericon { transform: translateY(-3px); }
+body[data-ui="new"] .w-folder-plus { position: absolute; top: 56%; left: 50%;
+  transform: translate(-50%, -50%); color: #fff; font-size: 38px; font-weight: 300; line-height: 1;
   text-shadow: 0 1px 1px rgba(0,0,0,.12); }
-body[data-ui="new"] .w-folder-badge { position: absolute; top: -3px; right: 4px; min-width: 20px;
-  height: 20px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 999px; background: var(--w-panel); color: var(--w-ink-2); font-size: 11px;
-  font-weight: 700; border: 1px solid var(--w-line); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-body[data-ui="new"] .w-folder-name { font-size: 12.5px; font-weight: 500; line-height: 1.25;
+body[data-ui="new"] .w-folder-badge { position: absolute; top: 2px; right: 12px; min-width: 22px;
+  height: 22px; padding: 0 7px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; background: var(--w-panel); color: var(--w-ink-2); font-size: 11.5px;
+  font-weight: 700; border: 1px solid var(--w-line); box-shadow: 0 1px 2px rgba(0,0,0,.14); }
+body[data-ui="new"] .w-folder-name { font-size: 13.5px; font-weight: 500; line-height: 1.3;
   text-align: center; max-width: 100%; display: -webkit-box; -webkit-line-clamp: 2;
   -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 body[data-ui="new"] .w-folder.on .w-folder-name { font-weight: 700; color: var(--w-accent); }
-body[data-ui="new"] .w-folder.drag-over .w-foldericon { transform: translateY(-2px) scale(1.07);
-  filter: drop-shadow(0 6px 10px rgba(48,86,211,.5)); }
+body[data-ui="new"] .w-folder.drag-over .w-foldericon { transform: translateY(-3px) scale(1.07);
+  filter: drop-shadow(0 7px 12px rgba(48,86,211,.5)); }
+
+/* Prominent "All folders" back button when inside a folder */
+body[data-ui="new"] .w-backbtn { display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto;
+  padding: 8px 15px 8px 11px; border-radius: 10px; border: 1px solid var(--w-accent);
+  background: var(--w-accent-soft); color: var(--w-accent); font-size: 13.5px; font-weight: 600;
+  text-decoration: none; cursor: pointer; transition: background .12s, color .12s, transform .08s; }
+body[data-ui="new"] .w-backbtn:hover { background: var(--w-accent); color: #fff; transform: translateX(-2px); }
+body[data-ui="new"] .w-backbtn .ic { width: 18px; height: 18px; stroke-width: 2.4; }
 
 /* Drag handle + dragging row */
 body[data-ui="new"] .w-grip { display: inline-flex; vertical-align: middle; margin-right: 7px;
