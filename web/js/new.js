@@ -2062,20 +2062,31 @@ async function memberEditForm(id, prefetched) {
 
 /* ---- Sending domain ---- */
 NV.domain = async (el) => {
-  const data = await api("/api/domains").catch(() => ({ domains: [] }));
+  const [data, pcat] = await Promise.all([
+    api("/api/domains").catch(() => ({ domains: [] })),
+    api("/api/providers").catch(() => ({ providers: [], secrets_available: false })),
+  ]);
   const saved = data.domains || [];
+  const CAT = pcat.providers || [];
+  const catById = (id) => CAT.find((p) => p.id === id) || null;
+  const provLabel = (id) => (catById(id) || {}).label || id;
+  const byId = (id) => saved.find((d) => String(d.id) === String(id));
   const statusCell = (d) => d.verified_at
     ? `<span class="w-status sent">connected</span><div class="w-li-sub">checked ${esc(fmtWhen(d.last_checked_at || d.verified_at))}</div>`
     : `<span class="w-status neutral">not verified</span>`;
+  const provCell = (d) => d.provider
+    ? `<div class="w-li-sub">via ${esc(provLabel(d.provider))} · ${esc(d.provider_status || "pending")}</div>`
+    : "";
   const rows = saved.map((d) => `
     <tr data-domrow="${d.id}"><td style="font-family:var(--w-mono)">${esc(d.domain)}</td>
       <td><span class="w-status ${d.role === "sending" ? "review" : "neutral"}">${esc(d.role)}</span></td>
-      <td>${statusCell(d)}</td>
-      <td style="text-align:right;white-space:nowrap"><button class="btn sm primary" data-verify="${d.id}" data-domain="${esc(d.domain)}">Check DNS</button>
+      <td>${statusCell(d)}${provCell(d)}</td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-prov="${d.id}">${d.provider ? "Manage provider" : "Connect provider"}</button>
+        <button class="btn sm primary" data-verify="${d.id}" data-domain="${esc(d.domain)}">Check DNS</button>
         <button class="btn sm ghost" data-del-domain="${d.id}">Remove</button></td></tr>`).join("")
     || `<tr><td colspan="4" class="w-muted" style="padding:20px">No domains saved yet.</td></tr>`;
   el.innerHTML = wrap(`
-    ${wHead("Sending domain", "Save the domains you send from, generate SPF / DKIM / DMARC records, then connect them by checking those records are live in DNS.")}
+    ${wHead("Sending domain", "Save the domains you send from. Verify SPF / DKIM / DMARC in DNS, or connect an email provider (Resend, Postmark, SendGrid, SES) to send from any address on the domain.")}
     <div class="w-panel"><div class="w-panel-head"><h2>Your domains</h2></div>
       <div class="w-panel-body flush"><table class="w-table"><thead><tr><th>Domain</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="w-panel-body">
@@ -2121,6 +2132,8 @@ NV.domain = async (el) => {
     try { await api(`/api/domains/${b.dataset.delDomain}`, { method: "DELETE" }); toast("Removed"); navigate(); }
     catch (e) { toast(e.message, "bad"); }
   }));
+  $$("[data-prov]", el).forEach((b) => b.addEventListener("click", () =>
+    domainProviderModal(byId(b.dataset.prov), CAT, pcat.secrets_available !== false)));
   $("#dr_go").addEventListener("click", async () => {
     const p = new URLSearchParams();
     p.set("domain", $("#dr_domain").value.trim());
@@ -2164,4 +2177,163 @@ function domainVerifyModal(domain, r) {
     <p class="w-hint">Checked live in DNS via ${esc(r.via || "lookup")}.${r.dkim ? "" : " Add a DKIM selector on the domain to check DKIM too."}</p>
     <div class="modal-actions"><button class="btn primary" id="dv_close">Close</button></div>`);
   $("#dv_close").addEventListener("click", closeModal);
+}
+
+/* Connect a sending domain to an email provider: pick one, follow its guided
+   steps, paste the key(s), and we register the domain + verify via the API.
+   Resend/Postmark are API-connected here; SendGrid/SES are guided to My Mailbox. */
+function domainProviderModal(dom, catalog, secretsOk) {
+  if (!dom) return;
+  // `cur` is the live connection state; connect/refresh update it in place.
+  let cur = Object.assign({}, dom);
+  let picked = cur.provider || null;
+
+  const recRows = (recs) => (recs && recs.length)
+    ? `<div class="w-provrecs">${recs.map((r) => `
+        <div class="w-provrec">
+          <span class="w-provrec-tag">${esc(r.label || r.type)} · ${esc(r.type)}</span>
+          <div class="w-provrec-kv"><span class="w-muted">Name</span><code>${esc(r.name)}</code></div>
+          <div class="w-provrec-kv"><span class="w-muted">Value</span><code>${esc(r.value)}</code></div>
+          ${r.priority != null ? `<div class="w-provrec-kv"><span class="w-muted">Priority</span><code>${esc(String(r.priority))}</code></div>` : ""}
+        </div>`).join("")}</div>`
+    : `<p class="w-hint">No DNS records returned yet.</p>`;
+
+  const steps = (p) => `<ol class="w-steps">${(p.steps || []).map((s) => `<li>${esc(s)}</li>`).join("")}</ol>`;
+
+  function renderConnected() {
+    const p = catalog.find((c) => c.id === cur.provider) || { label: cur.provider };
+    const verified = cur.provider_status === "verified";
+    $("#modalBody").innerHTML = `
+      <div class="w-note ${verified ? "ok" : "warn"}" style="margin:0 0 14px">${wic(verified ? "check" : "mail")}
+        <div><strong>${esc(p.label)} — ${verified ? "verified" : (cur.provider_status || "pending")}.</strong>
+        ${verified
+          ? `Sends from <code>${esc(cur.from_email || dom.domain)}</code> go through ${esc(p.label)}.`
+          : `Add the records below at your DNS host, then click Re-check. ${esc(p.label)} verifies them on its side (minutes to a few hours).`}</div></div>
+      <label class="w-label">DNS records to publish${cur.return_path_domain ? ` (Return-Path: ${esc(cur.return_path_domain)})` : ""}</label>
+      ${recRows(cur.provider_records)}
+      <p class="w-hint" style="margin-top:12px">From address for this domain: <code>${esc(cur.from_email || "—")}</code>${cur.from_name ? ` (${esc(cur.from_name)})` : ""}</p>
+      <div class="modal-actions">
+        <button class="btn" id="prov_disc">Disconnect</button>
+        <button class="btn primary" id="prov_recheck">Re-check verification</button>
+      </div>`;
+    $("#prov_recheck").addEventListener("click", async (e) => {
+      const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Checking…";
+      try {
+        const r = await api(`/api/domains/${dom.id}/provider/refresh`, { body: {} });
+        cur.provider_status = r.status;
+        cur.provider_records = r.records || cur.provider_records;
+        cur.verified_at = r.verified_at;
+        toast(r.status === "verified" ? "Verified ✓" : `Status: ${r.status}`,
+              r.status === "verified" ? "ok" : "");
+        renderConnected();
+      } catch (err) { toast(err.message, "bad"); btn.disabled = false; btn.textContent = "Re-check verification"; }
+    });
+    $("#prov_disc").addEventListener("click", async () => {
+      if (!(await confirmDialog(`Disconnect ${esc(dom.domain)} from ${esc(p.label)}? The saved API key is deleted.`,
+        { title: "Disconnect provider", confirmLabel: "Disconnect", danger: true }))) return;
+      try { await api(`/api/domains/${dom.id}/provider/disconnect`, { body: {} }); toast("Disconnected"); closeModal(); navigate(); }
+      catch (err) { toast(err.message, "bad"); }
+    });
+  }
+
+  function renderApiForm(p) {
+    $("#modalBody").innerHTML = `
+      <button class="w-backbtn" id="prov_back">${wic("back")}<span>All providers</span></button>
+      <h3 style="margin:10px 0 2px">${esc(p.label)}</h3>
+      <p class="w-muted" style="margin:0 0 10px">${esc(p.blurb || "")}
+        ${p.keys_url ? `<a href="${esc(p.keys_url)}" target="_blank" rel="noopener">Get your key →</a>` : ""}</p>
+      ${steps(p)}
+      ${!secretsOk ? `<div class="w-note warn" style="margin:10px 0">${wic("lock")}<div>Key encryption isn’t available on the server, so API connect is disabled. Use the SMTP route (SendGrid/SES) or ask the admin to install <code>cryptography</code>.</div></div>` : ""}
+      <div class="w-provform">
+        ${(p.key_fields || []).map((f) => `
+          <label class="w-label">${esc(f.label)}</label>
+          <input type="password" data-pk="${esc(f.name)}" placeholder="${esc(f.placeholder || "")}" autocomplete="off">
+          ${f.help ? `<p class="w-hint">${esc(f.help)}</p>` : ""}`).join("")}
+        ${p.needs_region ? `<label class="w-label">Region</label>
+          <select data-pk="region" style="width:auto">${(p.regions || []).map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("")}</select>` : ""}
+        <label class="w-label">From address on this domain</label>
+        <input type="email" id="prov_from" placeholder="you@${esc(dom.domain)}">
+        <input type="text" id="prov_fromname" placeholder="From name (optional)">
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="prov_back2">Back</button>
+        <button class="btn primary" id="prov_connect" ${secretsOk ? "" : "disabled"}>Connect ${esc(dom.domain)}</button>
+      </div>`;
+    const back = () => { picked = null; renderPick(); };
+    $("#prov_back").addEventListener("click", back);
+    $("#prov_back2").addEventListener("click", back);
+    $("#prov_connect").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const body = { provider: p.id };
+      let ok = true;
+      $$("[data-pk]", $("#modalBody")).forEach((inp) => {
+        const v = inp.value.trim();
+        if (inp.type === "password" && !v) ok = false;
+        if (v) body[inp.dataset.pk] = v;
+      });
+      const from = $("#prov_from").value.trim();
+      if (!ok) return toast("Enter the API key field(s)", "bad");
+      if (!from) return toast("Enter a From address on this domain", "bad");
+      body.from_email = from;
+      if ($("#prov_fromname").value.trim()) body.from_name = $("#prov_fromname").value.trim();
+      btn.disabled = true; btn.textContent = "Connecting…";
+      try {
+        const r = await api(`/api/domains/${dom.id}/provider/connect`, { body });
+        cur = Object.assign({}, cur, { provider: p.id, provider_status: r.status,
+          provider_records: r.records, return_path_domain: r.return_path_domain,
+          from_email: from, from_name: body.from_name || null });
+        toast("Connected — add the DNS records, then re-check", "ok");
+        renderConnected();
+      } catch (err) { toast(err.message, "bad"); btn.disabled = false; btn.textContent = `Connect ${dom.domain}`; }
+    });
+  }
+
+  function renderSmtp(p) {
+    const s = p.smtp || {};
+    $("#modalBody").innerHTML = `
+      <button class="w-backbtn" id="prov_back">${wic("back")}<span>All providers</span></button>
+      <h3 style="margin:10px 0 2px">${esc(p.label)}</h3>
+      <p class="w-muted" style="margin:0 0 10px">${esc(p.blurb || "")}
+        ${p.docs_url ? `<a href="${esc(p.docs_url)}" target="_blank" rel="noopener">Setup guide →</a>` : ""}</p>
+      ${steps(p)}
+      <label class="w-label">SMTP settings for My Mailbox</label>
+      <div class="w-provrecs"><div class="w-provrec">
+        <div class="w-provrec-kv"><span class="w-muted">Host</span><code>${esc(s.host || "")}</code></div>
+        <div class="w-provrec-kv"><span class="w-muted">Port</span><code>${esc(String(s.port || 587))} (${esc(s.security || "starttls")})</code></div>
+        ${s.user ? `<div class="w-provrec-kv"><span class="w-muted">Username</span><code>${esc(s.user)}</code></div>` : ""}
+        <div class="w-provrec-kv"><span class="w-muted">Password</span><span>${esc(s.password_help || "")}</span></div>
+      </div></div>
+      <div class="modal-actions">
+        <button class="btn" id="prov_back2">Back</button>
+        <a class="btn primary" href="#/mailbox" id="prov_mbx">Open My Mailbox</a>
+      </div>`;
+    const back = () => { picked = null; renderPick(); };
+    $("#prov_back").addEventListener("click", back);
+    $("#prov_back2").addEventListener("click", back);
+    $("#prov_mbx").addEventListener("click", closeModal);
+  }
+
+  function renderPick() {
+    $("#modalBody").innerHTML = `
+      <p class="w-muted" style="margin:0 0 14px">Connect <strong>${esc(dom.domain)}</strong> to a provider so you can send from any address on it. Pick the one you use (or Resend if you’re starting fresh).</p>
+      <div class="w-provgrid">${catalog.map((p) => `
+        <button class="w-provcard" data-pick="${esc(p.id)}">
+          <span class="w-provcard-top"><strong>${esc(p.label)}</strong>
+            <span class="w-status ${p.kind === "api" ? "sent" : "neutral"}">${p.kind === "api" ? "API" : "SMTP"}</span></span>
+          <span class="w-provcard-blurb">${esc(p.blurb || "")}</span></button>`).join("")}</div>`;
+    $$("[data-pick]", $("#modalBody")).forEach((b) => b.addEventListener("click", () => {
+      picked = b.dataset.pick;
+      const p = catalog.find((c) => c.id === picked);
+      if (!p) return;
+      (p.kind === "api" ? renderApiForm : renderSmtp)(p);
+    }));
+  }
+
+  openModal(cur.provider ? `${provLabelOf(catalog, cur.provider)} connection` : "Connect a provider", "<div></div>");
+  if (cur.provider) renderConnected(); else renderPick();
+}
+
+function provLabelOf(catalog, id) {
+  const p = (catalog || []).find((c) => c.id === id);
+  return p ? p.label : id;
 }
