@@ -421,6 +421,35 @@ class ApiFlowTest(ServerTestBase):
         self.assertFalse(body2["seeded"])
         self.assertIn("Skipped", body2["note"])
 
+    def test_contact_list_routes(self):
+        # Create two contacts.
+        _, c1, _, _ = self.post("/api/contacts", {"first_name": "Al", "email": "al@x.io"})
+        _, c2, _, _ = self.post("/api/contacts", {"first_name": "Bo", "email": "bo@x.io"})
+        # Create a list seeded with one contact.
+        status, lst, _, _ = self.post("/api/lists", {"name": "VIPs", "contact_ids": [c1["id"]]})
+        self.assertEqual(status, 200)
+        self.assertEqual(lst["added"], 1)
+        lid = lst["id"]
+        # Add the second.
+        status, r, _, _ = self.post(f"/api/lists/{lid}/contacts", {"contact_ids": [c2["id"]]})
+        self.assertEqual(status, 200)
+        self.assertEqual(r["added"], 1)
+        # List shows the count.
+        _, ls, _, _ = self.get("/api/lists")
+        self.assertEqual(ls["lists"][0]["member_count"], 2)
+        # Filter contacts by the list.
+        _, cl, _, _ = self.get(f"/api/contacts?list_id={lid}")
+        self.assertEqual(len(cl["contacts"]), 2)
+        # Remove one, then delete the list.
+        status, _, _, _ = self.request("DELETE", f"/api/lists/{lid}/contacts/{c1['id']}")
+        self.assertEqual(status, 200)
+        _, cl, _, _ = self.get(f"/api/contacts?list_id={lid}")
+        self.assertEqual(len(cl["contacts"]), 1)
+        status, _, _, _ = self.request("DELETE", f"/api/lists/{lid}")
+        self.assertEqual(status, 200)
+        _, ls, _, _ = self.get("/api/lists")
+        self.assertEqual(ls["lists"], [])
+
     def test_company_crud_and_filters(self):
         self.post("/api/reseed")
         status, body, _, _ = self.get("/api/companies?q=Northwind")

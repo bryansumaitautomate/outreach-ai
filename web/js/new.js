@@ -901,10 +901,12 @@ function openNewCampaign(mbx) {
 NV.campaign = async (el, id) => {
   id = parseInt(id, 10);
   if (!id) { location.hash = "#/campaigns"; return; }
-  const [c, msgsR] = await Promise.all([
+  const [c, msgsR, listsR] = await Promise.all([
     api(`/api/campaigns/${id}`).catch(() => null),
     api(`/api/messages?campaign_id=${id}`).catch(() => ({ messages: [] })),
+    api("/api/lists").catch(() => ({ lists: [] })),
   ]);
+  const lists = listsR.lists || [];
   if (!c) { el.innerHTML = wrap(`<div class="w-note bad">${wic("send")}<div>Campaign not found.</div></div>`); return; }
   const msgs = msgsR.messages || [];
   const by = (s) => msgs.filter((m) => m.status === s).length;
@@ -923,6 +925,16 @@ NV.campaign = async (el, id) => {
   const aiToggle = AI_DRAFTING
     ? `<label class="w-row" style="gap:7px;margin:0 0 12px;font-size:13px"><input type="checkbox" class="w-ck" id="cgAi" checked> Write first drafts with AI</label>`
     : "";
+
+  // Audience: everyone, or just one contact list / folder.
+  const audience = lists.length
+    ? `<div class="w-field" style="max-width:360px"><label class="w-label">Audience</label>
+        <select id="cgAudience">
+          <option value="">All eligible contacts</option>
+          ${lists.map((l) => `<option value="${l.id}">List: ${esc(l.name)} (${l.member_count})</option>`).join("")}
+        </select>
+        <div class="w-hint" style="margin-top:6px">Pick a list to draft only for those contacts. <a href="#/contacts">Manage lists</a></div></div>`
+    : `<div class="w-hint" style="margin:0 0 12px">Tip: group people into a list in <a href="#/contacts">Contacts</a> to target just that folder.</div>`;
 
   const results = total === 0 ? "" : `
     <div class="w-sec"><h2>Results</h2>
@@ -951,6 +963,7 @@ NV.campaign = async (el, id) => {
               ? "Create email drafts for this campaign’s eligible contacts. Suppressed contacts and those without an email are skipped. You’ll review every draft before anything sends."
               : "Save your sequence above first, then create drafts.")
           : `This campaign has <strong>${total}</strong> draft${total > 1 ? "s" : ""}. Creating again only adds drafts for contacts that don’t have one yet — it never duplicates.`}</p>
+        ${audience}
         ${aiToggle}
         <div class="w-row"><button class="btn primary" id="cgGen">${total === 0 ? "Create drafts" : "Create drafts for new contacts"}</button>
           <span class="w-faint" id="cgMsg"></span></div>
@@ -1031,13 +1044,18 @@ NV.campaign = async (el, id) => {
     bar.hidden = false; let p = 8; fill.style.width = p + "%";
     const tick = setInterval(() => { p = Math.min(88, p + 7); fill.style.width = p + "%"; }, 180);
     const useAi = !!($("#cgAi") && $("#cgAi").checked);
+    const audSel = $("#cgAudience");
+    const reqBody = { use_ai: useAi };
+    if (audSel && audSel.value) reqBody.list_id = parseInt(audSel.value, 10);
     try {
-      const r = await api(`/api/campaigns/${id}/review`, { body: { use_ai: useAi } });
+      const r = await api(`/api/campaigns/${id}/review`, { body: reqBody });
       clearInterval(tick); fill.style.width = "100%";
       const made = r.drafted || 0;
       const totalItems = (r.items || []).length;
       let msg;
-      if (made === 0 && totalItems === 0) {
+      if (r.note) {
+        msg = r.note;
+      } else if (made === 0 && totalItems === 0) {
         msg = "No eligible contacts yet — add contacts (or import some), then create drafts.";
       } else {
         msg = made === 0 ? "All eligible contacts already have a draft." : `Created ${made} draft${made > 1 ? "s" : ""}.`;
@@ -1206,33 +1224,125 @@ function emailChip(status) {
 NV.contacts = async (el) => {
   const params = new URLSearchParams(location.hash.split("?")[1] || "");
   const q = params.get("q") || "";
-  const data = await api("/api/contacts" + (q ? "?q=" + encodeURIComponent(q) : "")).catch(() => ({ contacts: [] }));
+  const listId = params.get("list_id") || "";
+  const qs = [];
+  if (q) qs.push("q=" + encodeURIComponent(q));
+  if (listId) qs.push("list_id=" + encodeURIComponent(listId));
+  const [data, listData] = await Promise.all([
+    api("/api/contacts" + (qs.length ? "?" + qs.join("&") : "")).catch(() => ({ contacts: [] })),
+    api("/api/lists").catch(() => ({ lists: [] })),
+  ]);
   const rows = data.contacts || [];
+  const lists = listData.lists || [];
+  const activeList = lists.find((l) => String(l.id) === String(listId));
 
-  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "The people you’ll reach. Add them by hand, import a CSV, or find companies.")}</div>
+  const head = `<div class="w-row"><div class="w-grow">${wHead("Contacts", "The people you’ll reach. Group them into lists, then target a campaign at a list.")}</div>
+    <button class="btn" id="ctListNew">New list</button>
     <button class="btn" data-legacy="#/data">Import CSV</button>
     <button class="btn primary" id="ctNew">Add contact</button></div>`;
 
+  // List filter chips (All + each list with its count).
+  const chip = (id, label, count, on) =>
+    `<a class="w-chip${on ? " on" : ""}" href="#/contacts${id ? "?list_id=" + id : ""}">${esc(label)}${count != null ? ` <span class="w-chip-n">${count}</span>` : ""}</a>`;
+  const chipsBar = `<div class="w-chips">${chip("", "All contacts", null, !listId)}${
+    lists.map((l) => chip(l.id, l.name, l.member_count, String(l.id) === String(listId))).join("")}</div>`;
+
   let body;
-  if (!rows.length && !q) {
+  if (!rows.length && !q && !listId) {
     body = `<div class="w-panel">${emptyState("users", "No contacts yet",
       "Add the people you want to email. You can add them one at a time, import a spreadsheet, or discover companies and pull in their contacts.",
       '<button class="btn primary" id="ctNew2">Add your first contact</button> <a class="btn" href="#/prospect">Find prospects</a>')}</div>`;
   } else {
     const trs = rows.map((c) => `
-      <tr><td><span class="w-li-main">${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></td>
+      <tr><td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}"></td>
+        <td><span class="w-li-main">${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></td>
         <td>${esc(c.email || "—")} ${c.email ? emailChip(c.email_status) : ""}</td>
-        <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td></tr>`).join("");
-    body = `<div class="w-panel w-panel-body flush"><table class="w-table">
-      <thead><tr><th>Name</th><th>Email</th><th>Company</th><th>Title</th></tr></thead>
-      <tbody>${trs || `<tr><td colspan="4" class="w-muted" style="padding:20px">No contacts match “${esc(q)}”.</td></tr>`}</tbody></table></div>`;
+        <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td>
+        ${activeList ? `<td style="text-align:right"><button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button></td>` : ""}</tr>`).join("");
+    const emptyMsg = listId ? "This list has no contacts yet. Select contacts under “All contacts” and add them."
+      : `No contacts match “${esc(q)}”.`;
+    const cols = activeList ? 6 : 5;
+    body = `<div class="w-panel"><div class="w-panel-body" style="padding-bottom:0">
+        <div class="w-row wrap" id="ctBulk" hidden>
+          <span class="w-grow"><strong id="ctSelN">0</strong> selected</span>
+          <button class="btn sm" id="ctAddToList">Add to list…</button></div>
+      </div>
+      <div class="w-panel-body flush"><table class="w-table">
+      <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th>${activeList ? "<th></th>" : ""}</tr></thead>
+      <tbody>${trs || `<tr><td colspan="${cols}" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div></div>`;
   }
-  el.innerHTML = wrap(head + body);
+  el.innerHTML = wrap(head + chipsBar + body);
   const open = () => openAddContact();
   if ($("#ctNew")) $("#ctNew").addEventListener("click", open);
   if ($("#ctNew2")) $("#ctNew2").addEventListener("click", open);
+  if ($("#ctListNew")) $("#ctListNew").addEventListener("click", () => openNewList(lists));
   $$('[data-legacy]', el).forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.legacy; }));
+
+  // Selection → bulk "Add to list".
+  const selIds = () => $$(".ct-ck", el).filter((c) => c.checked).map((c) => parseInt(c.dataset.i, 10));
+  const syncBulk = () => {
+    const n = selIds().length; const bar = $("#ctBulk");
+    if (!bar) return;
+    bar.hidden = n === 0; const t = $("#ctSelN"); if (t) t.textContent = n;
+  };
+  $$(".ct-ck", el).forEach((c) => c.addEventListener("change", syncBulk));
+  if ($("#ctAddToList")) $("#ctAddToList").addEventListener("click", () => openAddToList(selIds(), lists));
+
+  // Remove from the active list.
+  $$(".ct-rm", el).forEach((b) => b.addEventListener("click", async () => {
+    try {
+      await api(`/api/lists/${listId}/contacts/${b.dataset.i}`, { method: "DELETE" });
+      toast("Removed from list", "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  }));
 };
+
+function openNewList(existing) {
+  openModal("New list", `
+    <div class="w-field"><label class="w-label">List name</label>
+      <input type="text" id="nl_name" placeholder="e.g. Warm leads, Austin dentists"></div>
+    <div class="modal-actions"><button class="btn" id="nl_cancel">Cancel</button>
+      <button class="btn primary" id="nl_save">Create list</button></div>`);
+  $("#nl_cancel").addEventListener("click", closeModal);
+  $("#nl_save").addEventListener("click", async () => {
+    const name = $("#nl_name").value.trim();
+    if (!name) return toast("Name the list", "bad");
+    try {
+      const r = await api("/api/lists", { body: { name } });
+      closeModal(); toast("List created", "ok"); location.hash = "#/contacts?list_id=" + r.id;
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+function openAddToList(ids, lists) {
+  if (!ids.length) return toast("Select at least one contact", "bad");
+  const opts = (lists || []).map((l) => `<option value="${l.id}">${esc(l.name)} (${l.member_count})</option>`).join("");
+  openModal(`Add ${ids.length} contact${ids.length === 1 ? "" : "s"} to a list`, `
+    <div class="w-field"><label class="w-label">Existing list</label>
+      <select id="al_list" ${lists.length ? "" : "disabled"}>${opts || "<option>No lists yet</option>"}</select></div>
+    <div class="w-faint" style="margin:6px 0">or</div>
+    <div class="w-field"><label class="w-label">New list</label>
+      <input type="text" id="al_new" placeholder="Create a new list instead"></div>
+    <div class="modal-actions"><button class="btn" id="al_cancel">Cancel</button>
+      <button class="btn primary" id="al_save">Add</button></div>`);
+  $("#al_cancel").addEventListener("click", closeModal);
+  $("#al_save").addEventListener("click", async () => {
+    const newName = $("#al_new").value.trim();
+    try {
+      let lid;
+      if (newName) {
+        const r = await api("/api/lists", { body: { name: newName, contact_ids: ids } });
+        lid = r.id;
+        closeModal(); toast(`Created “${newName}” with ${r.added}`, "ok");
+        location.hash = "#/contacts?list_id=" + lid; return;
+      }
+      lid = $("#al_list").value;
+      if (!lid) return toast("Pick a list or name a new one", "bad");
+      const r = await api(`/api/lists/${lid}/contacts`, { body: { contact_ids: ids } });
+      closeModal(); toast(`Added ${r.added} to the list`, "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
 
 function openAddContact() {
   openModal("Add contact", `

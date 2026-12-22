@@ -224,6 +224,20 @@ CREATE TABLE IF NOT EXISTS ai_keys (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Contact lists / folders: a named grouping of contacts, owner-scoped, so a
+-- campaign can target "this folder" instead of everyone.
+CREATE TABLE IF NOT EXISTS contact_lists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    owner_email TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS contact_list_members (
+    list_id    INTEGER NOT NULL REFERENCES contact_lists(id) ON DELETE CASCADE,
+    contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    PRIMARY KEY (list_id, contact_id)
+);
+
 -- Per-member people-enrichment provider key (bring-your-own-key: Hunter.io
 -- etc.). Plaintext lives only in `secrets` (encrypted); this row keeps a
 -- reference, the provider, and a last-4 hint. One row per member.

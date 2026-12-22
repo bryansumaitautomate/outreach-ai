@@ -174,10 +174,72 @@ def company_delete(conn, params, body, company_id: int):
 
 def contacts_list(conn, params, body):
     cid = params.get("company_id")
+    lid = params.get("list_id")
     return 200, {"contacts": models.list_contacts(
         conn, q=params.get("q", ""),
         company_id=int(cid) if cid else None,
-        email_status=params.get("email_status", ""))}
+        email_status=params.get("email_status", ""),
+        list_id=int(lid) if lid else None)}
+
+
+# -- Contact lists / folders -------------------------------------------------
+
+def lists_list(conn, params, body):
+    return 200, {"lists": models.list_contact_lists(conn)}
+
+
+def list_create(conn, params, body):
+    try:
+        lid = models.create_contact_list(conn, req_str(body, "name"))
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    # Optionally seed with contacts in the same call.
+    ids = body.get("contact_ids")
+    added = 0
+    if isinstance(ids, list) and ids:
+        added = models.add_contacts_to_list(conn, lid, [int(i) for i in ids
+                                                        if isinstance(i, int)])
+    return 200, {"id": lid, "added": added}
+
+
+def list_update(conn, params, body, list_id: int):
+    try:
+        models.rename_contact_list(conn, list_id, req_str(body, "name"))
+    except KeyError:
+        raise ApiError(404, "list not found")
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    return 200, {"ok": True}
+
+
+def list_delete(conn, params, body, list_id: int):
+    try:
+        models.delete_contact_list(conn, list_id)
+    except KeyError:
+        raise ApiError(404, "list not found")
+    return 200, {"ok": True}
+
+
+def list_add_contacts(conn, params, body, list_id: int):
+    ids = body.get("contact_ids")
+    if not isinstance(ids, list) or not ids:
+        raise ApiError(400, "'contact_ids' must be a non-empty list")
+    if len(ids) > 5000:
+        raise ApiError(400, "too many contacts in one call (max 5000)")
+    try:
+        added = models.add_contacts_to_list(
+            conn, list_id, [int(i) for i in ids if isinstance(i, int)])
+    except KeyError:
+        raise ApiError(404, "list not found")
+    return 200, {"added": added}
+
+
+def list_remove_contact(conn, params, body, list_id: int, contact_id: int):
+    try:
+        models.remove_contact_from_list(conn, list_id, contact_id)
+    except KeyError:
+        raise ApiError(404, "list not found")
+    return 200, {"ok": True}
 
 
 def contact_get(conn, params, body, contact_id: int):
@@ -489,6 +551,21 @@ def campaign_review(conn, params, body, campaign_id: int):
                                 and all(isinstance(i, int) for i in ids)
                                 and len(ids) <= 5000):
         raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
+    # Target a contact list / folder: resolve it to this campaign's audience.
+    lid = opt_int(body, "list_id", lo=1)
+    if lid and ids is None:
+        try:
+            ids = models.contact_ids_in_list(conn, lid)
+        except KeyError:
+            raise ApiError(404, "list not found")
+        if not ids:
+            c0 = models.get_campaign(conn, campaign_id) or {}
+            return 200, {"campaign_id": campaign_id,
+                         "from_name": c0.get("from_name") or "",
+                         "from_email": c0.get("from_email") or "",
+                         "drafted": 0, "items": [], "ai_written": 0,
+                         "ai_failed": 0, "ai_enabled": False,
+                         "note": "that list has no contacts yet"}
     from . import drafter
     use_ai = bool(body.get("use_ai")) and drafter.is_enabled(conn)
     try:

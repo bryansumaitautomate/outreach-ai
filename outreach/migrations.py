@@ -236,6 +236,21 @@ def _m12_enrich_keys(conn: sqlite3.Connection) -> None:
         "updated_at TEXT NOT NULL DEFAULT (datetime('now')))")
 
 
+def _m13_contact_lists(conn: sqlite3.Connection) -> None:
+    """Contact lists / folders: a named grouping of contacts (owner-scoped) and
+    its membership table, so a campaign can target one folder. Additive."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS contact_lists ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
+        "owner_email TEXT, "
+        "created_at TEXT NOT NULL DEFAULT (datetime('now')))")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS contact_list_members ("
+        "list_id INTEGER NOT NULL REFERENCES contact_lists(id) ON DELETE CASCADE, "
+        "contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE, "
+        "PRIMARY KEY (list_id, contact_id))")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -249,6 +264,7 @@ MIGRATIONS = [
     (10, "company_contact.owner_email", _m10_company_contact_owner),
     (11, "ai_keys.provider", _m11_ai_keys_provider),
     (12, "enrich_keys", _m12_enrich_keys),
+    (13, "contact_lists", _m13_contact_lists),
 ]
 
 

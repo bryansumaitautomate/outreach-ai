@@ -51,6 +51,13 @@ ROUTES = [
     ("PUT",    r"^/api/contacts/(?P<contact_id>\d+)$", api.contact_update),
     ("DELETE", r"^/api/contacts/(?P<contact_id>\d+)$", api.contact_delete),
     ("POST",   r"^/api/contacts/(?P<contact_id>\d+)/reverify$", api.contact_reverify),
+    # Contact lists / folders.
+    ("GET",    r"^/api/lists$", api.lists_list),
+    ("POST",   r"^/api/lists$", api.list_create),
+    ("PUT",    r"^/api/lists/(?P<list_id>\d+)$", api.list_update),
+    ("DELETE", r"^/api/lists/(?P<list_id>\d+)$", api.list_delete),
+    ("POST",   r"^/api/lists/(?P<list_id>\d+)/contacts$", api.list_add_contacts),
+    ("DELETE", r"^/api/lists/(?P<list_id>\d+)/contacts/(?P<contact_id>\d+)$", api.list_remove_contact),
     ("GET",    r"^/api/campaigns$", api.campaigns_list),
     ("POST",   r"^/api/campaigns$", api.campaign_create),
     ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_get),

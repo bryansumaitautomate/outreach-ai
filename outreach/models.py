@@ -199,13 +199,18 @@ def all_signals(conn) -> list[str]:
 # --------------------------------------------------------------------------
 
 def list_contacts(conn, q: str = "", company_id: int | None = None,
-                  email_status: str = "", limit: int = 1000) -> list[dict]:
+                  email_status: str = "", limit: int = 1000,
+                  list_id: int | None = None) -> list[dict]:
     sql = (
         "SELECT ct.*, co.name AS company_name, co.domain AS company_domain, "
         "co.industry AS company_industry FROM contacts ct "
         "LEFT JOIN companies co ON co.id = ct.company_id WHERE 1=1"
     )
     args: list[Any] = []
+    if list_id:
+        sql += (" AND ct.id IN (SELECT contact_id FROM contact_list_members "
+                "WHERE list_id = ?)")
+        args.append(list_id)
     if q:
         like = f"%{q}%"
         sql += (" AND (ct.first_name LIKE ? OR ct.last_name LIKE ? OR "
@@ -327,6 +332,102 @@ def delete_contact(conn, contact_id: int) -> None:
     s, a = _scope()
     conn.execute("DELETE FROM contacts WHERE id=?" + s, [contact_id, *a])
     dbmod.safe_commit(conn)
+
+
+# --------------------------------------------------------------------------
+# Contact lists / folders
+# --------------------------------------------------------------------------
+
+def create_contact_list(conn, name: str) -> int:
+    name = (name or "").strip()[:120]
+    if not name:
+        raise ValueError("a list name is required")
+    cur = conn.execute(
+        "INSERT INTO contact_lists (name, owner_email) VALUES (?,?)",
+        (name, current_actor()))
+    dbmod.safe_commit(conn)
+    cid = int(cur.lastrowid)
+    log_event(conn, "contact_list_created", name, entity=f"list:{cid}")
+    return cid
+
+
+def list_contact_lists(conn) -> list[dict]:
+    s, a = _scope("cl.owner_email")
+    rows = conn.execute(
+        "SELECT cl.*, (SELECT COUNT(*) FROM contact_list_members m "
+        "WHERE m.list_id=cl.id) AS member_count "
+        "FROM contact_lists cl WHERE 1=1" + s + " ORDER BY cl.name", a).fetchall()
+    return dbmod.rows_to_list(rows)
+
+
+def get_contact_list(conn, list_id: int) -> dict | None:
+    s, a = _scope("owner_email")
+    row = conn.execute("SELECT * FROM contact_lists WHERE id=?" + s,
+                       [list_id, *a]).fetchone()
+    return dbmod.row_to_dict(row)
+
+
+def rename_contact_list(conn, list_id: int, name: str) -> None:
+    if not get_contact_list(conn, list_id):
+        raise KeyError(list_id)
+    name = (name or "").strip()[:120]
+    if not name:
+        raise ValueError("a list name is required")
+    conn.execute("UPDATE contact_lists SET name=? WHERE id=?", (name, list_id))
+    dbmod.safe_commit(conn)
+
+
+def delete_contact_list(conn, list_id: int) -> None:
+    if not get_contact_list(conn, list_id):
+        raise KeyError(list_id)
+    conn.execute("DELETE FROM contact_list_members WHERE list_id=?", (list_id,))
+    conn.execute("DELETE FROM contact_lists WHERE id=?", (list_id,))
+    dbmod.safe_commit(conn)
+
+
+def _owned_contact_ids(conn, contact_ids) -> list[int]:
+    """Filter the given ids to contacts the acting member may touch."""
+    out = []
+    for cid in contact_ids:
+        if get_contact(conn, int(cid)):   # get_contact is owner-scoped
+            out.append(int(cid))
+    return out
+
+
+def add_contacts_to_list(conn, list_id: int, contact_ids) -> int:
+    """Add owned contacts to a list (idempotent). Returns how many were newly
+    added. Both the list and the contacts must belong to the acting member."""
+    if not get_contact_list(conn, list_id):
+        raise KeyError(list_id)
+    added = 0
+    for cid in _owned_contact_ids(conn, contact_ids or []):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO contact_list_members (list_id, contact_id) "
+            "VALUES (?,?)", (list_id, cid))
+        if cur.rowcount:
+            added += 1
+    dbmod.safe_commit(conn)
+    return added
+
+
+def remove_contact_from_list(conn, list_id: int, contact_id: int) -> None:
+    if not get_contact_list(conn, list_id):
+        raise KeyError(list_id)
+    conn.execute("DELETE FROM contact_list_members WHERE list_id=? AND contact_id=?",
+                 (list_id, contact_id))
+    dbmod.safe_commit(conn)
+
+
+def contact_ids_in_list(conn, list_id: int) -> list[int]:
+    """Owner-scoped: the contact ids in a list that the acting member owns."""
+    if not get_contact_list(conn, list_id):
+        raise KeyError(list_id)
+    s, a = _scope("ct.owner_email")
+    rows = conn.execute(
+        "SELECT m.contact_id FROM contact_list_members m "
+        "JOIN contacts ct ON ct.id=m.contact_id "
+        "WHERE m.list_id=?" + s, [list_id, *a]).fetchall()
+    return [int(r["contact_id"]) for r in rows]
 
 
 # --------------------------------------------------------------------------

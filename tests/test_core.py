@@ -748,6 +748,58 @@ class ProspectTest(unittest.TestCase):
         self.assertEqual(out["keyword"], "gym")
 
 
+class ContactListTest(unittest.TestCase):
+    """Contact lists / folders: create, add (idempotent), filter, remove,
+    delete, and target a campaign at one list."""
+
+    def setUp(self):
+        from outreach import api
+        self.api = api
+        self.conn = make_conn()
+        co = models.upsert_company(self.conn, {"name": "Co", "domain": "co.test"})
+        self.c1 = models.upsert_contact(self.conn, {"company_id": co,
+                                                    "first_name": "A", "email": "a@co.test"})
+        self.c2 = models.upsert_contact(self.conn, {"company_id": co,
+                                                    "first_name": "B", "email": "b@co.test"})
+
+    def test_create_add_filter_remove(self):
+        lid = models.create_contact_list(self.conn, "VIPs")
+        self.assertEqual(models.add_contacts_to_list(self.conn, lid, [self.c1, self.c2]), 2)
+        self.assertEqual(models.add_contacts_to_list(self.conn, lid, [self.c1]), 0)  # idempotent
+        lists = models.list_contact_lists(self.conn)
+        self.assertEqual(lists[0]["member_count"], 2)
+        self.assertEqual(set(models.contact_ids_in_list(self.conn, lid)), {self.c1, self.c2})
+        self.assertEqual(len(models.list_contacts(self.conn, list_id=lid)), 2)
+        models.remove_contact_from_list(self.conn, lid, self.c1)
+        self.assertEqual(models.contact_ids_in_list(self.conn, lid), [self.c2])
+
+    def test_delete_list_clears_membership(self):
+        lid = models.create_contact_list(self.conn, "Temp")
+        models.add_contacts_to_list(self.conn, lid, [self.c1])
+        models.delete_contact_list(self.conn, lid)
+        self.assertEqual(models.list_contact_lists(self.conn), [])
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM contact_list_members").fetchone()[0], 0)
+
+    def test_campaign_review_targets_list(self):
+        camp = models.create_campaign(self.conn, {"name": "c", "status": "active"})
+        models.set_steps(self.conn, camp, [{"subject": "Hi {{first_name}}", "body": "Yo"}])
+        lid = models.create_contact_list(self.conn, "Seg")
+        models.add_contacts_to_list(self.conn, lid, [self.c1])
+        status, body = self.api.campaign_review(self.conn, {}, {"list_id": lid}, camp)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["drafted"], 1)       # only the contact in the list
+        self.assertEqual(len(body["items"]), 1)
+
+    def test_campaign_review_empty_list(self):
+        camp = models.create_campaign(self.conn, {"name": "c2", "status": "active"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        lid = models.create_contact_list(self.conn, "Empty")
+        _, body = self.api.campaign_review(self.conn, {}, {"list_id": lid}, camp)
+        self.assertEqual(body["drafted"], 0)
+        self.assertEqual(body["items"], [])
+
+
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and
     the insert-only save — all with mock pages, no network."""

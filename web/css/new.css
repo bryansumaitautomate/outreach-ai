@@ -90,6 +90,18 @@ body[data-ui="new"] .btn.sm { padding: 5px 10px; font-size: 12.5px; }
 body[data-ui="new"] .btn.ghost { background: transparent; border-color: transparent; color: var(--w-accent); }
 body[data-ui="new"] .btn.ghost:hover { background: var(--w-accent-soft); }
 body[data-ui="new"] .btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Contact-list filter chips */
+body[data-ui="new"] .w-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+body[data-ui="new"] .w-chip { display: inline-flex; align-items: center; gap: 7px;
+  padding: 6px 12px; border-radius: 999px; border: 1px solid var(--w-border);
+  background: var(--w-card); color: var(--w-ink); font-size: 13px; font-weight: 500;
+  text-decoration: none; transition: background .12s, border-color .12s; }
+body[data-ui="new"] .w-chip:hover { background: var(--w-hover); }
+body[data-ui="new"] .w-chip.on { background: var(--w-accent); border-color: var(--w-accent); color: #fff; }
+body[data-ui="new"] .w-chip-n { font-size: 11.5px; padding: 1px 7px; border-radius: 999px;
+  background: var(--w-subtle); color: var(--w-muted); }
+body[data-ui="new"] .w-chip.on .w-chip-n { background: rgba(255,255,255,.25); color: #fff; }
 body[data-ui="new"] .btn:focus-visible,
 body[data-ui="new"] input:focus-visible,
 body[data-ui="new"] select:focus-visible,
