@@ -23,7 +23,14 @@ import urllib.request
 
 # Fixed, public service endpoints (never user-controlled → no SSRF surface).
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# Several Overpass mirrors: the main instance is often at capacity (502/429),
+# so we try them in order and fall back to the next on failure.
+OVERPASS_ENDPOINTS = (
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+)
+OVERPASS_URL = OVERPASS_ENDPOINTS[0]  # kept for reference/back-compat
 # Generic UA (required by Nominatim/Overpass policy); no personal/account info.
 USER_AGENT = "OutreachAI-Prospect/0.1 (OpenStreetMap company discovery)"
 DEFAULT_TIMEOUT = 18.0
@@ -126,6 +133,18 @@ def _element_to_candidate(el: dict) -> dict | None:
     }
 
 
+def _overpass_fetch(query: str, fetch) -> object:
+    """Fetch an Overpass query, trying each mirror until one answers."""
+    params = urllib.parse.urlencode({"data": query})
+    last: Exception | None = None
+    for endpoint in OVERPASS_ENDPOINTS:
+        try:
+            return fetch(f"{endpoint}?{params}")
+        except ProspectError as e:
+            last = e
+    raise last or ProspectError("could not reach the map service")
+
+
 def discover(keyword: str, place: str, limit: int = 25, *,
              geocoder=None, fetch=None) -> dict:
     """Find company candidates by keyword + place. Returns
@@ -135,7 +154,7 @@ def discover(keyword: str, place: str, limit: int = 25, *,
     bbox = (geocoder or geocode)(place, fetch=fetch)
     cap = max(50, min(limit * 5, 250))
     query = _overpass_query(bbox, keyword, cap)
-    data = fetch(f"{OVERPASS_URL}?{urllib.parse.urlencode({'data': query})}")
+    data = _overpass_fetch(query, fetch)
     elements = data.get("elements", []) if isinstance(data, dict) else []
     kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
     seen: set[tuple[str, str]] = set()

@@ -568,6 +568,23 @@ class ProspectTest(unittest.TestCase):
                                      fetch=self._fetch(nom, over))
         self.assertEqual([c["name"] for c in res["candidates"]], ["Acme Dental"])
 
+    def test_overpass_falls_back_to_next_mirror(self):
+        nom = [{"boundingbox": ["30.1", "30.5", "-97.9", "-97.5"]}]
+        over = self._overpass("Acme")
+        calls = []
+
+        def fetch(url, timeout=None):
+            if url.startswith(self.prospect.NOMINATIM_URL):
+                return nom
+            calls.append(url)
+            if len(calls) == 1:                 # first mirror is "busy"
+                raise self.prospect.ProspectError("could not reach the map service: 502")
+            return over                          # second mirror answers
+
+        res = self.prospect.discover("", "Austin", 10, fetch=fetch)
+        self.assertEqual(len(calls), 2)          # fell through to mirror #2
+        self.assertEqual([c["name"] for c in res["candidates"]], ["Acme"])
+
     def test_unknown_place_raises(self):
         fetch = self._fetch([], {"elements": []})
         with self.assertRaises(self.prospect.ProspectError):
