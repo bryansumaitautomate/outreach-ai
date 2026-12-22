@@ -284,6 +284,19 @@ def _m15_domain_verification(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sending_domains ADD COLUMN last_checked_at TEXT")
 
 
+def _m16_domain_provider(conn: sqlite3.Connection) -> None:
+    """Connect a sending domain to an email provider (Resend/Postmark/…): store
+    the provider, an encrypted-secret ref, the provider's remote id/status, the
+    DNS records it requires, region, return-path domain, and a default From
+    identity for provider-based sends. Additive."""
+    cols = _table_columns(conn, "sending_domains")
+    for col in ("provider", "provider_secret_ref", "provider_remote_id",
+                "provider_status", "provider_records", "provider_region",
+                "return_path_domain", "from_email", "from_name"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE sending_domains ADD COLUMN {col} TEXT")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -300,6 +313,7 @@ MIGRATIONS = [
     (13, "contact_lists", _m13_contact_lists),
     (14, "workspaces", _m14_workspaces),
     (15, "domain_verification", _m15_domain_verification),
+    (16, "domain_provider", _m16_domain_provider),
 ]
 
 

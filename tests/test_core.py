@@ -3674,5 +3674,217 @@ class DnsVerifyDohTest(unittest.TestCase):
         self.assertFalse(r["connected"])
 
 
+class ProvidersTest(unittest.TestCase):
+    """ESP provider client: exact request shapes + response normalization, with
+    the network stubbed via the _opener seam (no real HTTP)."""
+
+    def _opener(self, responses):
+        import json as J
+        calls = []
+
+        class Resp:
+            def __init__(self, status, body):
+                self.status = status
+                self._b = J.dumps(body).encode()
+
+            def read(self):
+                return self._b
+
+            def getcode(self):
+                return self.status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=None):
+            calls.append(req)
+            st, body = responses.pop(0)
+            return Resp(st, body)
+        return opener, calls
+
+    def test_resend_connect_request_and_records(self):
+        import json
+        from outreach import providers
+        opener, calls = self._opener([(200, {
+            "id": "abc", "status": "not_started", "records": [
+                {"record": "DKIM", "type": "TXT", "name": "resend._domainkey",
+                 "value": "p=k", "ttl": "Auto", "status": "not_started"},
+                {"record": "SPF", "type": "MX", "name": "send",
+                 "value": "feedback-smtp.eu-west-1.amazonses.com",
+                 "priority": 10, "ttl": "Auto", "status": "not_started"}]})])
+        res = providers.resend_connect({"api_key": "re_key"}, "ex.com",
+                                       region="eu-west-1", _opener=opener)
+        self.assertEqual(res["remote_id"], "abc")
+        self.assertEqual(res["status"], "pending")      # not_started -> pending
+        self.assertEqual(res["region"], "eu-west-1")
+        self.assertEqual(len(res["records"]), 2)
+        self.assertEqual(res["records"][0]["label"], "DKIM")
+        self.assertEqual(res["records"][1]["priority"], 10)
+        req = calls[0]
+        self.assertEqual(req.full_url, "https://api.resend.com/domains")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.get_header("Authorization"), "Bearer re_key")
+        self.assertEqual(json.loads(req.data),
+                         {"name": "ex.com", "region": "eu-west-1"})
+
+    def test_resend_connect_bad_region_defaults_us(self):
+        import json
+        from outreach import providers
+        opener, calls = self._opener([(200, {"id": "x", "status": "pending",
+                                              "records": []})])
+        res = providers.resend_connect({"api_key": "k"}, "ex.com",
+                                       region="nowhere", _opener=opener)
+        self.assertEqual(res["region"], "us-east-1")
+        self.assertEqual(json.loads(calls[0].data)["region"], "us-east-1")
+
+    def test_resend_send_shape_and_message_id(self):
+        import json
+        from outreach import providers
+        opener, calls = self._opener([(200, {"id": "m1"})])
+        mid = providers.resend_send({"api_key": "k"}, "a@ex.com", "Al",
+                                    "b@x.com", "Hi", "Body", None,
+                                    message_id=9, _opener=opener)
+        self.assertEqual(mid, "m1")
+        body = json.loads(calls[0].data)
+        self.assertEqual(body["from"], "Al <a@ex.com>")
+        self.assertEqual(body["to"], ["b@x.com"])
+        self.assertEqual(body["text"], "Body")
+        self.assertIn("Message-ID", body["headers"])
+
+    def test_resend_error_response_raises(self):
+        from outreach import providers
+        opener, _ = self._opener([(422, {"message": "Domain already exists"})])
+        with self.assertRaises(providers.ProviderError):
+            providers.resend_connect({"api_key": "k"}, "ex.com", _opener=opener)
+
+    def test_postmark_connect_records_and_status(self):
+        import json
+        from outreach import providers
+        opener, calls = self._opener([(200, {
+            "ID": 42, "Name": "ex.com",
+            "DKIMPendingHost": "20250101._domainkey.ex.com",
+            "DKIMPendingTextValue": "k=rsa;p=xx",
+            "ReturnPathDomain": "pm-bounces.ex.com",
+            "ReturnPathDomainCNAMEValue": "pm.mtasv.net",
+            "DKIMVerified": False, "ReturnPathDomainVerified": False})])
+        res = providers.postmark_connect({"account_token": "acct"}, "ex.com",
+                                         _opener=opener)
+        self.assertEqual(res["remote_id"], "42")
+        self.assertEqual(res["status"], "pending")
+        self.assertEqual(res["return_path_domain"], "pm-bounces.ex.com")
+        self.assertEqual([r["label"] for r in res["records"]],
+                         ["DKIM", "Return-Path"])
+        req = calls[0]
+        self.assertEqual(req.full_url, "https://api.postmarkapp.com/domains")
+        self.assertEqual(req.get_header("X-postmark-account-token"), "acct")
+        self.assertEqual(json.loads(req.data)["Name"], "ex.com")
+
+    def test_postmark_verified_when_both_true(self):
+        from outreach import providers
+        opener, _ = self._opener([
+            (200, {}), (200, {}),   # verifyDkim + verifyReturnPath (PUT)
+            (200, {"DKIMVerified": True, "ReturnPathDomainVerified": True,
+                   "DKIMHost": "h", "DKIMTextValue": "v",
+                   "ReturnPathDomain": "pm-bounces.ex.com",
+                   "ReturnPathDomainCNAMEValue": "pm.mtasv.net"})])
+        res = providers.postmark_refresh({"account_token": "acct"}, "42",
+                                         _opener=opener)
+        self.assertEqual(res["status"], "verified")
+
+    def test_postmark_send_server_token_and_errorcode(self):
+        import json
+        from outreach import providers
+        opener, calls = self._opener([(200, {"MessageID": "pm1", "ErrorCode": 0})])
+        mid = providers.postmark_send({"server_token": "srv"}, "a@ex.com", "Al",
+                                      "b@x.com", "Hi", "Body", None,
+                                      message_id=3, _opener=opener)
+        self.assertEqual(mid, "pm1")
+        self.assertEqual(calls[0].get_header("X-postmark-server-token"), "srv")
+        body = json.loads(calls[0].data)
+        self.assertEqual(body["From"], "Al <a@ex.com>")
+        self.assertEqual(body["Headers"][0]["Name"], "Message-ID")
+        # A non-zero ErrorCode (200 body) must still raise.
+        opener2, _ = self._opener([(200, {"ErrorCode": 300, "Message": "bad"})])
+        with self.assertRaises(providers.ProviderError):
+            providers.postmark_send({"server_token": "srv"}, "a@ex.com", "Al",
+                                    "b@x.com", "Hi", "Body", None, _opener=opener2)
+
+    def test_catalog_order_and_kinds_no_secrets(self):
+        import json
+        from outreach import providers
+        cat = providers.catalog()
+        self.assertEqual([c["id"] for c in cat],
+                         ["resend", "postmark", "sendgrid", "ses"])
+        self.assertEqual(cat[0]["kind"], "api")
+        self.assertEqual(providers.CATALOG["sendgrid"]["kind"], "smtp")
+        self.assertTrue(providers.is_api_provider("resend"))
+        self.assertFalse(providers.is_api_provider("sendgrid"))
+        self.assertEqual(providers.key_field_names("postmark"),
+                         ["account_token", "server_token"])
+        # The catalog declares key FIELDS (name/label/help) but never a value.
+        for f in cat[0]["key_fields"]:
+            self.assertEqual(set(f) & {"value", "secret"}, set())
+
+
+class ProviderSendPathTest(unittest.TestCase):
+    """The worker prefers a verified provider-connected domain and sends from
+    the domain's configured identity through the provider API."""
+
+    def setUp(self):
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        self.conn = make_conn()
+        models.set_actor("rep@acme.test")
+        self.addCleanup(lambda: models.set_actor(None))
+
+    def _connect_domain(self):
+        import json
+        from outreach import secrets
+        ref = secrets.new_ref("dom")
+        secrets.put(self.conn, ref, json.dumps({"api_key": "re_x"}))
+        self.conn.execute(
+            "INSERT INTO sending_domains (domain, role, owner_email, provider, "
+            "provider_secret_ref, provider_remote_id, provider_status, "
+            "from_email, from_name) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("mail.acme.test", "sending", "rep@acme.test", "resend", ref, "rid",
+             "verified", "bryan@mail.acme.test", "Bryan"))
+        self.conn.commit()
+
+    def test_absent_or_unverified_returns_none(self):
+        from outreach import worker
+        self.assertIsNone(worker._provider_sender_for(self.conn, "rep@acme.test"))
+
+    def test_verified_domain_sends_from_domain_identity(self):
+        from outreach import worker, providers
+        self._connect_domain()
+        res = worker._provider_sender_for(self.conn, "rep@acme.test")
+        self.assertIsNotNone(res)
+        send_fn, label = res
+        self.assertIn("resend", label)
+        captured = {}
+        saved = providers.send
+
+        def fake_send(provider, creds, from_email, from_name, to, subject, text,
+                      html=None, message_id=None):
+            captured.update(provider=provider, creds=creds, from_email=from_email,
+                            to=to, text=text, mid=message_id)
+            return "mid"
+        providers.send = fake_send
+        try:
+            # Campaign passes no From → falls back to the domain default.
+            send_fn("dest@x.com", "Subj", "Body", None, None, message_id=7)
+        finally:
+            providers.send = saved
+        self.assertEqual(captured["provider"], "resend")
+        self.assertEqual(captured["creds"], {"api_key": "re_x"})
+        self.assertEqual(captured["from_email"], "bryan@mail.acme.test")
+        self.assertEqual(captured["to"], "dest@x.com")
+        self.assertEqual(captured["mid"], 7)
+
+
 if __name__ == "__main__":
     unittest.main()

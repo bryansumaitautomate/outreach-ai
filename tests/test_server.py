@@ -904,6 +904,111 @@ class WorkspacesApiTest(ServerTestBase):
         self.assertNotIn("owned@target.example", [c["email"] for c in body["contacts"]])
 
 
+class DomainProviderApiTest(ServerTestBase):
+    """Connecting a sending domain to an email provider (Resend): the endpoint
+    stores the connection, hides the API key, and marks it verified on refresh.
+    The provider HTTP layer is stubbed so no network call happens."""
+
+    def _save_domain(self, domain="mail.example.com"):
+        status, _, _, _ = self.post("/api/domains",
+                                    {"domain": domain, "role": "sending"})
+        self.assertEqual(status, 200)
+        doms = self.get("/api/domains")[1]["domains"]
+        return [d for d in doms if d["domain"] == domain][0]["id"]
+
+    def test_catalog_lists_providers(self):
+        status, body, _, _ = self.get("/api/providers")
+        self.assertEqual(status, 200)
+        ids = [p["id"] for p in body["providers"]]
+        self.assertEqual(ids, ["resend", "postmark", "sendgrid", "ses"])
+        self.assertTrue(body["providers"][0]["steps"])        # guided setup present
+
+    def test_connect_hides_key_then_refresh_verifies(self):
+        from outreach import secrets, providers
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        did = self._save_domain()
+        saved_connect = providers.connect_domain
+        providers.connect_domain = lambda provider, creds, domain, region=None: {
+            "remote_id": "rid1", "status": "pending", "region": "us-east-1",
+            "records": [{"label": "DKIM", "type": "TXT",
+                         "name": "resend._domainkey", "value": "p=abc",
+                         "ttl": "Auto", "priority": None, "status": "not_started"}]}
+        try:
+            status, body, _, _ = self.post(
+                f"/api/domains/{did}/provider/connect",
+                {"provider": "resend", "api_key": "re_secret_abcdef",
+                 "from_email": "bryan@mail.example.com", "from_name": "Bryan"})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["status"], "pending")
+            self.assertTrue(body["records"])
+        finally:
+            providers.connect_domain = saved_connect
+
+        dom = [d for d in self.get("/api/domains")[1]["domains"]
+               if d["id"] == did][0]
+        self.assertEqual(dom["provider"], "resend")
+        self.assertEqual(dom["from_email"], "bryan@mail.example.com")
+        self.assertIsInstance(dom["provider_records"], list)
+        self.assertIsNone(dom["verified_at"])                 # pending, not verified
+        # The encrypted key ref and the key itself never reach the client.
+        self.assertNotIn("provider_secret_ref", dom)
+        self.assertNotIn("re_secret_abcdef", json.dumps(
+            self.get("/api/domains")[1]))
+
+        saved_refresh = providers.refresh_domain
+        providers.refresh_domain = lambda provider, creds, remote_id: {
+            "status": "verified", "records": []}
+        try:
+            status, body, _, _ = self.post(
+                f"/api/domains/{did}/provider/refresh", {})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["status"], "verified")
+            self.assertTrue(body["verified_at"])
+        finally:
+            providers.refresh_domain = saved_refresh
+        dom = [d for d in self.get("/api/domains")[1]["domains"]
+               if d["id"] == did][0]
+        self.assertTrue(dom["verified_at"])
+        self.assertEqual(dom["provider_status"], "verified")
+
+    def test_connect_rejects_smtp_provider_and_unknown(self):
+        did = self._save_domain("relay.example.com")
+        status, body, _, _ = self.post(
+            f"/api/domains/{did}/provider/connect",
+            {"provider": "sendgrid", "api_key": "x"})
+        self.assertEqual(status, 400)          # smtp-kind: guided to My Mailbox
+        status, _, _, _ = self.post(
+            f"/api/domains/{did}/provider/connect", {"provider": "nope"})
+        self.assertEqual(status, 400)
+
+    def test_disconnect_clears_and_requires_fields(self):
+        from outreach import secrets, providers
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        did = self._save_domain("dc.example.com")
+        # Missing key field → 400.
+        status, _, _, _ = self.post(
+            f"/api/domains/{did}/provider/connect", {"provider": "resend"})
+        self.assertEqual(status, 400)
+        saved = providers.connect_domain
+        providers.connect_domain = lambda *a, **k: {
+            "remote_id": "r", "status": "pending", "region": "us-east-1",
+            "records": []}
+        try:
+            self.post(f"/api/domains/{did}/provider/connect",
+                      {"provider": "resend", "api_key": "re_k",
+                       "from_email": "a@dc.example.com"})
+        finally:
+            providers.connect_domain = saved
+        status, _, _, _ = self.post(
+            f"/api/domains/{did}/provider/disconnect", {})
+        self.assertEqual(status, 200)
+        dom = [d for d in self.get("/api/domains")[1]["domains"]
+               if d["id"] == did][0]
+        self.assertIsNone(dom["provider"])
+
+
 class DomainVerifyTest(ServerTestBase):
     """Connecting a sending domain: a live DNS check (stubbed here) flips the
     saved domain to verified, and a later failing check un-verifies it."""

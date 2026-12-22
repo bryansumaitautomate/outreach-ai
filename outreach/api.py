@@ -10,6 +10,7 @@ loopback-only) but a correctness/UX guard.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 from . import config, csv_io, db as dbmod, models, timezones
@@ -1068,12 +1069,32 @@ def events_list(conn, params, body):
 
 # ---- Sending domains --------------------------------------------------------
 
+def _domain_public(row) -> dict:
+    """A sending_domains row safe to return: never the encrypted-secret ref,
+    and provider_records parsed from its stored JSON into a list."""
+    d = dict(row)
+    d.pop("provider_secret_ref", None)
+    recs = d.get("provider_records")
+    if recs:
+        try:
+            d["provider_records"] = json.loads(recs)
+        except (ValueError, TypeError):
+            d["provider_records"] = []
+    return d
+
+
+def _domain_row(conn, domain_id: int, owner: str):
+    return conn.execute(
+        "SELECT * FROM sending_domains WHERE id=? AND "
+        "(owner_email = ? OR owner_email IS NULL)", (domain_id, owner)).fetchone()
+
+
 def domains_list(conn, params, body):
     owner = models.current_actor()
     rows = conn.execute(
         "SELECT * FROM sending_domains WHERE owner_email = ? OR owner_email IS NULL "
         "ORDER BY role, domain", (owner,)).fetchall()
-    return 200, {"domains": [dict(r) for r in rows]}
+    return 200, {"domains": [_domain_public(r) for r in rows]}
 
 
 def readiness_get(conn, params, body):
@@ -1114,9 +1135,17 @@ def domain_create(conn, params, body):
 
 def domain_delete(conn, params, body, domain_id: int):
     owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner)
+    ref = dict(row).get("provider_secret_ref") if row is not None else None
     conn.execute("DELETE FROM sending_domains WHERE id=? AND "
                  "(owner_email = ? OR owner_email IS NULL)", (domain_id, owner))
     dbmod.safe_commit(conn)
+    if ref:                                 # drop the encrypted provider key too
+        from . import secrets
+        try:
+            secrets.delete(conn, ref)
+        except Exception:
+            pass
     return 200, {"ok": True}
 
 
@@ -1147,6 +1176,132 @@ def domain_verify(conn, params, body, domain_id: int):
     result["verified_at"] = verified_at
     result["last_checked_at"] = now
     return 200, result
+
+
+# ---- Connect a domain to an email provider (Resend/Postmark/…) --------------
+
+def providers_catalog(conn, params, body):
+    """The provider picker + guided setup content (no secrets). Lets the UI
+    show how to connect each provider and which key fields it needs."""
+    from . import providers, secrets
+    return 200, {"providers": providers.catalog(),
+                 "secrets_available": secrets.available()}
+
+
+def _now_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def domain_provider_connect(conn, params, body, domain_id: int):
+    """Register this domain with an email provider using the member's own API
+    key. Returns the DNS records the provider needs (to publish at the DNS
+    host) and the current verification status. The key is encrypted at rest and
+    never returned."""
+    from . import providers, secrets
+    if not secrets.available():
+        raise ApiError(503, "credential encryption is unavailable on the server "
+                            "('cryptography' is not installed) — provider "
+                            "connect is disabled")
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner)
+    if row is None:
+        raise ApiError(404, "domain not found")
+    d = dict(row)
+    provider = (body.get("provider") or "").strip().lower()
+    cat = providers.CATALOG.get(provider)
+    if not cat:
+        raise ApiError(400, "unknown provider")
+    if not providers.is_api_provider(provider):
+        raise ApiError(400, f"{cat['label']} connects through its SMTP relay — "
+                            "follow the setup steps and connect it under My "
+                            "Mailbox instead.")
+    creds = {}
+    for name in providers.key_field_names(provider):
+        v = (body.get(name) or "").strip()
+        if not v:
+            raise ApiError(400, f"'{name}' is required for {cat['label']}")
+        creds[name] = v
+    from_email = opt_str(body, "from_email")
+    from_name = opt_str(body, "from_name")
+    region = opt_str(body, "region")
+    try:
+        res = providers.connect_domain(provider, creds, d["domain"], region=region)
+    except providers.ProviderError as e:
+        raise ApiError(400, str(e))
+    ref = d.get("provider_secret_ref") or secrets.new_ref("dom")
+    secrets.put(conn, ref, json.dumps(creds))
+    conn.execute(
+        "UPDATE sending_domains SET provider=?, provider_secret_ref=?, "
+        "provider_remote_id=?, provider_status=?, provider_records=?, "
+        "provider_region=?, return_path_domain=?, "
+        "from_email=COALESCE(?, from_email), from_name=COALESCE(?, from_name), "
+        "verified_at=? WHERE id=?",
+        (provider, ref, res.get("remote_id"), res.get("status"),
+         json.dumps(res.get("records") or []), res.get("region"),
+         res.get("return_path_domain"), from_email, from_name,
+         _now_stamp() if res.get("status") == "verified" else None, domain_id))
+    dbmod.safe_commit(conn)
+    models.log_event(conn, "domain_provider_connected",
+                     f"{d['domain']} connected via {provider}",
+                     entity=f"domain:{domain_id}")
+    return 200, {"ok": True, "provider": provider, "status": res.get("status"),
+                 "records": res.get("records") or [],
+                 "return_path_domain": res.get("return_path_domain")}
+
+
+def domain_provider_refresh(conn, params, body, domain_id: int):
+    """Re-check verification with the provider (it polls DNS on its side) and
+    update the stored status + records. Marks the domain verified when the
+    provider reports it verified."""
+    from . import providers, secrets
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner)
+    if row is None:
+        raise ApiError(404, "domain not found")
+    d = dict(row)
+    provider = d.get("provider")
+    if not provider or not providers.is_api_provider(provider):
+        raise ApiError(400, "this domain is not connected to a provider")
+    raw = secrets.get(conn, d.get("provider_secret_ref") or "")
+    creds = json.loads(raw) if raw else {}
+    try:
+        res = providers.refresh_domain(provider, creds, d.get("provider_remote_id"))
+    except providers.ProviderError as e:
+        raise ApiError(400, str(e))
+    now = _now_stamp()
+    verified_at = now if res.get("status") == "verified" else None
+    conn.execute(
+        "UPDATE sending_domains SET provider_status=?, provider_records=?, "
+        "last_checked_at=?, verified_at=? WHERE id=?",
+        (res.get("status"), json.dumps(res.get("records") or []), now,
+         verified_at, domain_id))
+    dbmod.safe_commit(conn)
+    return 200, {"ok": True, "provider": provider, "status": res.get("status"),
+                 "records": res.get("records") or [], "verified_at": verified_at,
+                 "last_checked_at": now}
+
+
+def domain_provider_disconnect(conn, params, body, domain_id: int):
+    """Forget a domain's provider connection and delete its encrypted key.
+    Leaves the saved domain itself in place."""
+    from . import secrets
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner)
+    if row is None:
+        raise ApiError(404, "domain not found")
+    ref = dict(row).get("provider_secret_ref")
+    conn.execute(
+        "UPDATE sending_domains SET provider=NULL, provider_secret_ref=NULL, "
+        "provider_remote_id=NULL, provider_status=NULL, provider_records=NULL, "
+        "provider_region=NULL, return_path_domain=NULL, verified_at=NULL "
+        "WHERE id=?", (domain_id,))
+    dbmod.safe_commit(conn)
+    if ref:
+        try:
+            secrets.delete(conn, ref)
+        except Exception:
+            pass
+    return 200, {"ok": True}
 
 
 def domain_records(conn, params, body):

@@ -27,14 +27,53 @@ from . import config, mailer, models
 from . import db as dbmod
 
 
+def _provider_sender_for(conn, owner: str) -> "tuple[object, str] | None":
+    """If the owner has a sending domain connected to an email provider
+    (Resend/Postmark) that the provider reports verified, build a send function
+    that posts through that provider's API. Sends leave from the domain's
+    configured From address (or a campaign override on the same domain)."""
+    if not owner:
+        return None
+    from . import providers, secrets
+    row = conn.execute(
+        "SELECT * FROM sending_domains WHERE (owner_email=? OR owner_email IS NULL) "
+        "AND provider IS NOT NULL AND provider_status='verified' "
+        "AND from_email IS NOT NULL AND from_email!='' ORDER BY id LIMIT 1",
+        (owner,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    provider = d.get("provider")
+    if not providers.is_api_provider(provider or ""):
+        return None
+    raw = secrets.get(conn, d.get("provider_secret_ref") or "")
+    if not raw:
+        return None
+    try:
+        creds = json.loads(raw)
+    except ValueError:
+        return None
+    dom_from, dom_name = d.get("from_email"), d.get("from_name")
+
+    def send_fn(to_email, subject, body_text, from_email=None, from_name=None,
+                message_id=None, _p=provider, _c=creds, _fe=dom_from, _fn=dom_name):
+        providers.send(_p, _c, (from_email or _fe), (from_name or _fn), to_email,
+                       subject, body_text, message_id=message_id)
+    return send_fn, f"{provider} {dom_from}"
+
+
 def _sender_for(conn, campaign) -> tuple[object, str]:
     """Pick the send function + a human label for one campaign.
 
-    Preference: the campaign owner's own verified mailbox (per-member live
-    send). Fallback: the env main mailbox when env live sending is enabled.
+    Preference order: a verified provider-connected domain (send from the
+    domain via the provider API); then the campaign owner's own verified SMTP
+    mailbox; then the env main mailbox when env live sending is enabled.
     Otherwise None → the labeled simulation (nothing on the wire)."""
     from . import mailboxes
     owner = campaign.get("owner_email")
+    prov = _provider_sender_for(conn, owner)
+    if prov is not None:
+        return prov
     mb = mailboxes.default_sender(conn, owner) if owner else None
     if mb is not None:
         st = mailboxes.smtp_settings(conn, owner, mb["id"])

@@ -1,0 +1,374 @@
+"""Email service providers (ESP) — "connect a domain and send from it".
+
+Bring-your-own-key, per member (like AI drafting): a member supplies their own
+provider API key, the app registers the sending domain with the provider, shows
+the exact DNS records to publish, polls verification, and — once verified —
+sends from any address on that domain through the provider's HTTPS API.
+
+Design / safety:
+* stdlib only (urllib) — no third-party SDK, consistent with the rest of the
+  app. Every request goes to a FIXED provider host built from the constants
+  below; the domain and ids only ever fill a path segment or a JSON field, so
+  there is no SSRF surface (the caller can never steer the host).
+* API keys are encrypted at rest (outreach/secrets.py) and never returned to
+  the client. This module takes already-decrypted creds for one call.
+* The approval gate is untouched: this module only transmits what it is given.
+
+Two kinds of provider:
+* ``api``  — fully integrated here (add domain, fetch records, verify, send):
+             Resend, Postmark.
+* ``smtp`` — guided setup that routes to the existing "My Mailbox" SMTP connect
+             because the provider runs an SMTP relay: SendGrid, Amazon SES.
+             (These need no code here beyond the guidance/catalog.)
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+
+_TIMEOUT = 20
+
+
+class ProviderError(RuntimeError):
+    """A provider API call failed. The message is safe to show the user."""
+
+
+# --------------------------------------------------------------------------
+# Tiny stdlib JSON-over-HTTPS helper (fixed hosts only — see module docstring)
+# --------------------------------------------------------------------------
+
+def _http(method: str, url: str, headers: dict, body=None,
+          _opener=None) -> tuple[int, dict]:
+    """One JSON request. Returns (status, parsed-body). Network/transport
+    failures raise ProviderError; HTTP error *responses* are returned so the
+    caller can read the provider's error message. ``_opener`` is a seam for
+    tests (defaults to urllib.request.urlopen)."""
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in headers.items():
+        req.add_header(k, v)
+    opener = _opener or urllib.request.urlopen
+    try:
+        with opener(req, timeout=_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            status = getattr(resp, "status", None) or resp.getcode()
+            return int(status), (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as e:  # a 4xx/5xx with a body
+        raw = e.read().decode("utf-8", "replace") if hasattr(e, "read") else ""
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            payload = {"message": raw[:300]}
+        return int(e.code), payload
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise ProviderError(f"could not reach the email provider: {e}") from e
+
+
+def _rec(label, rtype, name, value, ttl="Auto", priority=None, status=None) -> dict:
+    """Normalize one DNS record to the shape the UI and verifier expect."""
+    return {"label": label, "type": rtype, "name": name, "value": value,
+            "ttl": ttl, "priority": priority, "status": status}
+
+
+# ==========================================================================
+# Resend  (https://resend.com)
+# ==========================================================================
+
+_RESEND_BASE = "https://api.resend.com"
+RESEND_REGIONS = ("us-east-1", "eu-west-1", "sa-east-1", "ap-northeast-1")
+
+
+def _resend_headers(creds: dict) -> dict:
+    return {"Authorization": f"Bearer {creds.get('api_key', '')}",
+            "Content-Type": "application/json", "Accept": "application/json"}
+
+
+def _resend_status(raw: str | None) -> str:
+    raw = (raw or "").lower()
+    if raw == "verified":
+        return "verified"
+    if raw in ("failed", "temporary_failure"):
+        return "failed"
+    return "pending"          # not_started / pending / partially_verified
+
+
+def _resend_records(records) -> list[dict]:
+    out = []
+    for r in records or []:
+        out.append(_rec(r.get("record") or r.get("type") or "DNS",
+                        r.get("type") or "TXT", r.get("name") or "",
+                        r.get("value") or "", r.get("ttl") or "Auto",
+                        r.get("priority"), r.get("status")))
+    return out
+
+
+def _resend_err(payload: dict) -> str:
+    return payload.get("message") or payload.get("error") or "Resend API error"
+
+
+def resend_connect(creds: dict, domain: str, region: str | None = None,
+                   _opener=None) -> dict:
+    region = region if region in RESEND_REGIONS else "us-east-1"
+    st, p = _http("POST", f"{_RESEND_BASE}/domains", _resend_headers(creds),
+                  {"name": domain, "region": region}, _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_resend_err(p))
+    return {"remote_id": p.get("id"), "status": _resend_status(p.get("status")),
+            "records": _resend_records(p.get("records")), "region": region}
+
+
+def resend_refresh(creds: dict, remote_id: str, _opener=None, **_) -> dict:
+    # Verifying is asynchronous: trigger it, then read the current state.
+    _http("POST", f"{_RESEND_BASE}/domains/{remote_id}/verify",
+          _resend_headers(creds), _opener=_opener)
+    st, p = _http("GET", f"{_RESEND_BASE}/domains/{remote_id}",
+                  _resend_headers(creds), _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_resend_err(p))
+    return {"status": _resend_status(p.get("status")),
+            "records": _resend_records(p.get("records"))}
+
+
+def resend_send(creds: dict, from_email, from_name, to, subject, text, html,
+                message_id=None, _opener=None) -> str:
+    frm = f"{from_name} <{from_email}>" if from_name else from_email
+    payload = {"from": frm, "to": [to], "subject": subject or ""}
+    if text is not None:
+        payload["text"] = text
+    if html:
+        payload["html"] = html
+    if message_id is not None:
+        from . import msgid
+        payload["headers"] = {"Message-ID": msgid.make(message_id)}
+    st, p = _http("POST", f"{_RESEND_BASE}/emails", _resend_headers(creds),
+                  payload, _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_resend_err(p))
+    return p.get("id") or ""
+
+
+# ==========================================================================
+# Postmark  (https://postmarkapp.com)
+#   Domains are managed with an ACCOUNT token; sending uses a SERVER token.
+# ==========================================================================
+
+_PM_BASE = "https://api.postmarkapp.com"
+
+
+def _pm_headers(token: str, content=True) -> dict:
+    h = {"X-Postmark-Account-Token": token, "Accept": "application/json"}
+    if content:
+        h["Content-Type"] = "application/json"
+    return h
+
+
+def _pm_send_headers(token: str) -> dict:
+    return {"X-Postmark-Server-Token": token, "Accept": "application/json",
+            "Content-Type": "application/json"}
+
+
+def _pm_err(payload: dict) -> str:
+    return payload.get("Message") or payload.get("message") or "Postmark API error"
+
+
+def _pm_status(p: dict) -> str:
+    if p.get("DKIMVerified") and p.get("ReturnPathDomainVerified"):
+        return "verified"
+    return "pending"
+
+
+def _pm_records(p: dict) -> list[dict]:
+    out = []
+    dkim_host = p.get("DKIMPendingHost") or p.get("DKIMHost")
+    dkim_val = p.get("DKIMPendingTextValue") or p.get("DKIMTextValue")
+    if dkim_host and dkim_val:
+        out.append(_rec("DKIM", "TXT", dkim_host, dkim_val))
+    rp = p.get("ReturnPathDomain")
+    rp_val = p.get("ReturnPathDomainCNAMEValue")
+    if rp and rp_val:
+        out.append(_rec("Return-Path", "CNAME", rp, rp_val))
+    return out
+
+
+def postmark_connect(creds: dict, domain: str, region=None, _opener=None) -> dict:
+    return_path = f"pm-bounces.{domain}"
+    st, p = _http("POST", f"{_PM_BASE}/domains",
+                  _pm_headers(creds.get("account_token", "")),
+                  {"Name": domain, "ReturnPathDomain": return_path},
+                  _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_pm_err(p))
+    return {"remote_id": str(p.get("ID") or ""), "status": _pm_status(p),
+            "records": _pm_records(p), "return_path_domain": return_path}
+
+
+def postmark_refresh(creds: dict, remote_id: str, _opener=None, **_) -> dict:
+    tok = creds.get("account_token", "")
+    # Ask Postmark to (re)check both DNS records, then read current state.
+    for path in (f"/domains/{remote_id}/verifyDkim",
+                 f"/domains/{remote_id}/verifyReturnPath"):
+        _http("PUT", f"{_PM_BASE}{path}", _pm_headers(tok, content=False),
+              _opener=_opener)
+    st, p = _http("GET", f"{_PM_BASE}/domains/{remote_id}", _pm_headers(tok),
+                  _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_pm_err(p))
+    return {"status": _pm_status(p), "records": _pm_records(p)}
+
+
+def postmark_send(creds: dict, from_email, from_name, to, subject, text, html,
+                  message_id=None, _opener=None) -> str:
+    frm = f"{from_name} <{from_email}>" if from_name else from_email
+    payload = {"From": frm, "To": to, "Subject": subject or "",
+               "MessageStream": "outbound"}
+    if text is not None:
+        payload["TextBody"] = text
+    if html:
+        payload["HtmlBody"] = html
+    if message_id is not None:
+        from . import msgid
+        payload["Headers"] = [{"Name": "Message-ID", "Value": msgid.make(message_id)}]
+    st, p = _http("POST", f"{_PM_BASE}/email",
+                  _pm_send_headers(creds.get("server_token", "")), payload,
+                  _opener=_opener)
+    if st >= 400 or int(p.get("ErrorCode", 0) or 0) != 0:
+        raise ProviderError(_pm_err(p))
+    return str(p.get("MessageID") or "")
+
+
+# ==========================================================================
+# Registry
+# ==========================================================================
+
+# Each entry: how to present the provider (catalog, below) and — for api
+# providers — the three callables (connect, refresh, send).
+_API = {
+    "resend": {"connect": resend_connect, "refresh": resend_refresh,
+               "send": resend_send},
+    "postmark": {"connect": postmark_connect, "refresh": postmark_refresh,
+                 "send": postmark_send},
+}
+
+# Catalog drives the UI picker + guided setup. No secrets here.
+CATALOG = {
+    "resend": {
+        "label": "Resend", "kind": "api", "needs_region": True,
+        "regions": list(RESEND_REGIONS),
+        "signup_url": "https://resend.com/signup",
+        "keys_url": "https://resend.com/api-keys",
+        "docs_url": "https://resend.com/docs/dashboard/domains/introduction",
+        "blurb": "Cleanest API and a free tier (3,000 emails/mo). Fastest to "
+                 "set up — recommended if you don't already have a provider.",
+        "key_fields": [
+            {"name": "api_key", "label": "API key", "placeholder": "re_…",
+             "help": "Resend → API Keys → Create API Key (Full access)."}],
+        "steps": [
+            "Create a free account at resend.com and confirm your email.",
+            "Open API Keys → Create API Key with Full access, and copy it (re_…).",
+            "Paste the key below with your domain and the From address you'll send as.",
+            "Click Connect — we add the domain to Resend and show you the exact DNS records.",
+            "Add those records at your DNS host (e.g. GoDaddy), then click Check / Verify.",
+        ],
+    },
+    "postmark": {
+        "label": "Postmark", "kind": "api", "needs_region": False,
+        "signup_url": "https://account.postmarkapp.com/sign_up",
+        "keys_url": "https://account.postmarkapp.com/api_tokens",
+        "docs_url": "https://postmarkapp.com/support/article/1113-how-do-i-manage-domains-using-the-api",
+        "blurb": "Transactional-focused with strong deliverability. Needs two "
+                 "tokens: an Account token (to manage the domain) and a Server "
+                 "token (to send).",
+        "key_fields": [
+            {"name": "account_token", "label": "Account API token",
+             "help": "Postmark → Account → API Tokens (manages the domain)."},
+            {"name": "server_token", "label": "Server API token",
+             "help": "Postmark → your Server → API Tokens (sends the mail)."}],
+        "steps": [
+            "Create a Postmark account (a free sandbox server is fine to start).",
+            "Copy your Account API token (Account → API Tokens) and a Server token (Servers → your server → API Tokens).",
+            "Paste both below with your domain and From address.",
+            "Click Connect — we register the domain and show the DKIM + Return-Path records.",
+            "Add those records at your DNS host, then click Check / Verify.",
+        ],
+    },
+    "sendgrid": {
+        "label": "SendGrid", "kind": "smtp",
+        "signup_url": "https://signup.sendgrid.com/",
+        "docs_url": "https://www.twilio.com/docs/sendgrid/ui/account-and-settings/how-to-set-up-domain-authentication",
+        "blurb": "Connect via SendGrid's SMTP relay. You authenticate the "
+                 "domain in the SendGrid dashboard, then connect it here as a "
+                 "mailbox.",
+        "smtp": {"host": "smtp.sendgrid.net", "port": 587,
+                 "security": "starttls", "user": "apikey",
+                 "password_help": "Use the literal username 'apikey' and your "
+                                  "SendGrid API key as the password."},
+        "steps": [
+            "In SendGrid, open Settings → Sender Authentication → Authenticate Your Domain.",
+            "Add the CNAME records SendGrid gives you at your DNS host, then click Verify in SendGrid.",
+            "Create an API key (Settings → API Keys) with Mail Send permission.",
+            "Come back and open My Mailbox → Connect a mailbox.",
+            "Use host smtp.sendgrid.net, port 587 (STARTTLS), username 'apikey', password = your API key.",
+        ],
+    },
+    "ses": {
+        "label": "Amazon SES", "kind": "smtp",
+        "signup_url": "https://aws.amazon.com/ses/",
+        "docs_url": "https://docs.aws.amazon.com/ses/latest/dg/send-email-smtp.html",
+        "blurb": "Cheapest at scale. Connect via the SES SMTP endpoint. You "
+                 "verify the domain in AWS and create SMTP credentials, then "
+                 "connect it here as a mailbox.",
+        "smtp": {"host": "email-smtp.us-east-1.amazonaws.com", "port": 587,
+                 "security": "starttls", "user": "",
+                 "password_help": "AWS → SES → SMTP settings → Create SMTP "
+                                  "credentials (an IAM SMTP user + password). "
+                                  "Use the SMTP endpoint for YOUR region."},
+        "steps": [
+            "In AWS SES, open Verified identities → Create identity → Domain, and add your domain.",
+            "Publish the DKIM CNAME records SES gives you at your DNS host; SES marks the domain verified.",
+            "Request production access (move out of the SES sandbox) to email anyone.",
+            "Open SES → SMTP settings → Create SMTP credentials and copy the username + password.",
+            "Come back and open My Mailbox → Connect a mailbox, using the SES SMTP endpoint for your region.",
+        ],
+    },
+}
+
+
+def catalog() -> list[dict]:
+    """Provider list for the UI picker (no secrets). Order: api first."""
+    order = ["resend", "postmark", "sendgrid", "ses"]
+    return [dict(CATALOG[k], id=k) for k in order if k in CATALOG]
+
+
+def is_api_provider(provider: str) -> bool:
+    return provider in _API
+
+
+def key_field_names(provider: str) -> list[str]:
+    return [f["name"] for f in CATALOG.get(provider, {}).get("key_fields", [])]
+
+
+def connect_domain(provider: str, creds: dict, domain: str,
+                   region: str | None = None) -> dict:
+    fn = _API.get(provider, {}).get("connect")
+    if not fn:
+        raise ProviderError(f"{provider} is not an API-connected provider")
+    return fn(creds, domain, region=region)
+
+
+def refresh_domain(provider: str, creds: dict, remote_id: str) -> dict:
+    fn = _API.get(provider, {}).get("refresh")
+    if not fn:
+        raise ProviderError(f"{provider} is not an API-connected provider")
+    return fn(creds, remote_id)
+
+
+def send(provider: str, creds: dict, from_email, from_name, to, subject,
+         text, html=None, message_id=None) -> str:
+    fn = _API.get(provider, {}).get("send")
+    if not fn:
+        raise ProviderError(f"{provider} cannot send through the API")
+    return fn(creds, from_email, from_name, to, subject, text, html,
+              message_id=message_id)

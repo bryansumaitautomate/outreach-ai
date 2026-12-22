@@ -172,6 +172,15 @@ CREATE TABLE IF NOT EXISTS sending_domains (
     dkim_selector TEXT,
     verified_at TEXT,
     last_checked_at TEXT,
+    provider TEXT,
+    provider_secret_ref TEXT,
+    provider_remote_id TEXT,
+    provider_status TEXT,
+    provider_records TEXT,
+    provider_region TEXT,
+    return_path_domain TEXT,
+    from_email TEXT,
+    from_name TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
