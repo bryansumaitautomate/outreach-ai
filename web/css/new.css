@@ -677,6 +677,8 @@ body[data-ui="new"] .nova-steps-list {
   background: var(--w-subtle); border: 1px solid var(--w-line-2); border-radius: 10px;
   display: flex; flex-direction: column; gap: 7px; counter-reset: nstep;
 }
+/* Respect the hidden attribute (collapsed by default) despite display:flex. */
+body[data-ui="new"] .nova-steps-list[hidden] { display: none; }
 body[data-ui="new"] .nova-steps-list li {
   position: relative; padding-left: 24px; font-size: 13px; color: var(--w-ink-2); line-height: 1.45;
 }
