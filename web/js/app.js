@@ -184,7 +184,10 @@ function navigate() {
   const storedMode = (window.OutreachUI && window.OutreachUI.mode)
     ? window.OutreachUI.mode() : "legacy";
   const hash = location.hash || (storedMode === "new" ? "#/home" : "#/dashboard");
-  const [_, name, arg] = hash.split("/");
+  // Derive the route name/arg from the PATH only — strip the leading "#" and any
+  // ?query, or a route like "#/contacts?list_id=3" resolves to the not-found
+  // page. Views still read the raw query via location.hash themselves.
+  const [_, name, arg] = hash.replace(/^#/, "").split("?")[0].replace(/^\/?/, "/").split("/");
   // The new view renders every route itself (never flips the whole page to the
   // Legacy look). Legacy is only shown when the person explicitly chose it.
   // The pre-auth login screen always uses the legacy form + its own styling.
