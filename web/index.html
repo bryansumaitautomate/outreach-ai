@@ -48,6 +48,14 @@
 
 <div class="shell">
   <nav class="sidenav" id="sidenav" aria-label="Main">
+    <div class="ws-switch" id="wsSwitch" hidden>
+      <button class="ws-switch-btn" id="wsSwitchBtn" type="button" aria-haspopup="true" aria-expanded="false">
+        <span class="ws-switch-ic" id="wsSwitchIc"></span>
+        <span class="ws-switch-label"><span class="ws-switch-name" id="wsSwitchName">Workspace</span><span class="ws-switch-sub">workspace</span></span>
+        <svg viewBox="0 0 24 24" class="ws-switch-caret" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+      </button>
+      <div class="ws-switch-menu" id="wsSwitchMenu" hidden></div>
+    </div>
     <a href="#/dashboard" class="nav-item" data-view="dashboard">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M3 13h8V3H3zM13 21h8v-8h-8zM13 3v6h8V3zM3 21h8v-4H3z"/></svg>
       Dashboard

@@ -364,6 +364,16 @@ class Handler(BaseHTTPRequestHandler):
         return (f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict"
                 f"{cls._cookie_flags()}; Max-Age=0")
 
+    def _me_payload(self, user) -> dict:
+        """The signed-in user plus their active workspace, for /auth/me, login
+        and register — so the client can label the workspace switcher at once."""
+        from . import auth
+        active = auth.active_workspace_for(self.conn, user)
+        return {"email": user["email"], "display_name": user["display_name"],
+                "workspace": active,
+                "workspace_name": auth._workspace_name(self.conn, active),
+                "workspace_owned": active == user["email"]}
+
     # ---- auth endpoints (need cookie access, handled here) -----------------
 
     def _handle_auth(self, path: str, body: dict) -> bool:
@@ -378,13 +388,7 @@ class Handler(BaseHTTPRequestHandler):
             if user is None:
                 self._json(401, {"error": "not signed in"})
             else:
-                active = auth.active_workspace_for(self.conn, user)
-                self._json(200, {"user": {
-                    "email": user["email"],
-                    "display_name": user["display_name"],
-                    "workspace": active,
-                    "workspace_name": auth._workspace_name(self.conn, active),
-                    "workspace_owned": active == user["email"]}})
+                self._json(200, {"user": self._me_payload(user)})
             return True
         if path == "/api/auth/register" and self.command == "POST":
             try:
@@ -403,8 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_cookie(400, {"error": str(e)})
                 return True
             user = auth.validate_session(self.conn, token)
-            self._json_cookie(200, {"user": {"email": user["email"],
-                                             "display_name": user["display_name"]}},
+            self._json_cookie(200, {"user": self._me_payload(user)},
                               self._session_cookie_value(token))
             return True
         if path == "/api/auth/login" and self.command == "POST":
@@ -416,8 +419,7 @@ class Handler(BaseHTTPRequestHandler):
                                   {"error": str(e)})
                 return True
             user = auth.validate_session(self.conn, token)
-            self._json_cookie(200, {"user": {"email": user["email"],
-                                             "display_name": user["display_name"]}},
+            self._json_cookie(200, {"user": self._me_payload(user)},
                               self._session_cookie_value(token))
             return True
         if path == "/api/auth/logout" and self.command == "POST":

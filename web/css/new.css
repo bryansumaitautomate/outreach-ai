@@ -197,6 +197,50 @@ body[data-ui="new"] .nav-beta {
 
 body[data-ui="new"] .main { background: var(--w-bg); }
 
+/* ---- sidebar workspace switcher ---- */
+body[data-ui="new"] .ws-switch { position: relative; margin: 2px 6px 12px; }
+body[data-ui="new"] .ws-switch-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 10px; background: var(--w-subtle); color: var(--w-ink);
+  border: 1px solid var(--w-line); border-radius: var(--w-radius-sm);
+  font: inherit; cursor: pointer; text-align: left;
+  transition: border-color .12s ease, background .12s ease;
+}
+body[data-ui="new"] .ws-switch-btn:hover { border-color: var(--w-accent); }
+body[data-ui="new"] .ws-switch-ic {
+  flex: none; width: 30px; height: 30px; border-radius: 8px;
+  background: var(--w-accent-soft); color: var(--w-accent);
+  display: grid; place-items: center;
+}
+body[data-ui="new"] .ws-switch-ic svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+body[data-ui="new"] .ws-switch-label { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+body[data-ui="new"] .ws-switch-name { font-weight: 650; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body[data-ui="new"] .ws-switch-sub { font-size: 11px; color: var(--w-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body[data-ui="new"] .ws-switch-caret { flex: none; width: 16px; height: 16px; color: var(--w-ink-3); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+body[data-ui="new"] .ws-switch-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 50;
+  background: var(--w-panel); border: 1px solid var(--w-line);
+  border-radius: var(--w-radius); box-shadow: 0 10px 30px rgba(16,24,40,.18);
+  padding: 5px; max-height: 60vh; overflow-y: auto;
+}
+body[data-ui="new"] .ws-switch-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 9px 10px; background: transparent; border: 0; border-radius: 7px;
+  font: inherit; color: var(--w-ink); cursor: pointer; text-align: left;
+}
+body[data-ui="new"] .ws-switch-item:hover { background: var(--w-hover); }
+body[data-ui="new"] .ws-switch-item.on { background: var(--w-accent-soft); }
+body[data-ui="new"] .ws-switch-item-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+body[data-ui="new"] .ws-switch-item-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body[data-ui="new"] .ws-switch-item-sub { font-size: 11px; color: var(--w-ink-3); }
+body[data-ui="new"] .ws-switch-check { flex: none; color: var(--w-accent); font-weight: 800; }
+body[data-ui="new"] .ws-switch-manage {
+  display: block; margin-top: 4px; padding: 9px 10px; border-top: 1px solid var(--w-line-2);
+  font-size: 12.5px; font-weight: 600; color: var(--w-accent); text-decoration: none;
+}
+body[data-ui="new"] .ws-switch-manage:hover { background: var(--w-hover); border-radius: 7px; }
+body[data-ui="new"] .ws-switch-loading { padding: 12px; font-size: 12.5px; color: var(--w-ink-2); }
+
 /* ---- page scaffold ---- */
 body[data-ui="new"] .w-wrap { max-width: 1000px; margin: 0 auto; padding: 26px 26px 72px; }
 body[data-ui="new"] .w-head { margin: 0 0 20px; }

@@ -198,6 +198,7 @@ function navigate() {
   if (window.OutreachUI && window.OutreachUI.syncChrome) {
     window.OutreachUI.syncChrome(renderMode, storedMode);
   }
+  renderWorkspaceSwitcher();
   // Login is a standalone screen: hide the app chrome (sidebar + top-bar
   // actions) whenever we're on it or not yet signed in.
   document.body.classList.toggle("auth-only", name === "login" || !ME);
@@ -2200,6 +2201,62 @@ function syncModeChip() {
   }
 }
 
+// Sidebar workspace switcher (new view only). Label comes from ME (cheap, no
+// fetch); the workspace list is fetched lazily when the menu is opened.
+function renderWorkspaceSwitcher() {
+  const box = document.getElementById("wsSwitch");
+  if (!box) return;
+  const isNew = document.body.dataset.ui === "new";
+  if (!ME || !isNew) { box.hidden = true; return; }
+  box.hidden = false;
+  const owned = ME.workspace_owned !== false;
+  const name = ME.workspace_name || ME.display_name || ME.email || "Workspace";
+  const nameEl = document.getElementById("wsSwitchName");
+  if (nameEl) nameEl.textContent = name;
+  const subEl = box.querySelector(".ws-switch-sub");
+  if (subEl) subEl.textContent = owned ? "your workspace" : "shared workspace";
+  const ic = document.getElementById("wsSwitchIc");
+  if (ic) ic.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${owned
+    ? '<path d="M3 11l9-7 9 7M5 10v10h5v-6h4v6h5V10"/>'
+    : '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M17 4.6a3.5 3.5 0 010 6.8M21.5 20a6.5 6.5 0 00-4.5-6.2"/>'}</svg>`;
+}
+
+function wireWorkspaceSwitcher() {
+  const btn = document.getElementById("wsSwitchBtn");
+  const menu = document.getElementById("wsSwitchMenu");
+  if (!btn || !menu || btn.dataset.wired) return;
+  btn.dataset.wired = "1";
+  const close = () => { menu.hidden = true; btn.setAttribute("aria-expanded", "false"); };
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (!menu.hidden) { close(); return; }
+    menu.innerHTML = '<div class="ws-switch-loading">Loading…</div>';
+    menu.hidden = false; btn.setAttribute("aria-expanded", "true");
+    try {
+      const r = await api("/api/workspaces");
+      const list = (r.workspaces || []).map((w) => `
+        <button class="ws-switch-item${w.owner === r.active ? " on" : ""}" data-ws="${esc(w.owner)}" type="button">
+          <span class="ws-switch-item-txt"><span class="ws-switch-item-name">${esc(w.name)}</span>
+            <span class="ws-switch-item-sub">${w.owned ? "Your workspace" : "Shared · " + esc(w.role)}</span></span>
+          ${w.owner === r.active ? '<span class="ws-switch-check">✓</span>' : ""}</button>`).join("");
+      menu.innerHTML = list + '<a class="ws-switch-manage" href="#/members">Manage workspace →</a>';
+      menu.querySelectorAll("[data-ws]").forEach((b) => b.addEventListener("click", async () => {
+        if (b.classList.contains("on")) { close(); return; }
+        b.disabled = true;
+        try { await api("/api/workspace/switch", { body: { workspace: b.dataset.ws } }); location.reload(); }
+        catch (err) { b.disabled = false; toast(err.message, "bad"); }
+      }));
+      const manage = menu.querySelector(".ws-switch-manage");
+      if (manage) manage.addEventListener("click", close);
+    } catch (err) {
+      menu.innerHTML = `<div class="ws-switch-loading">${esc(err.message)}</div>`;
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!menu.hidden && !e.target.closest("#wsSwitch")) close();
+  });
+}
+
 views.login = async (el) => {
   let hasUsers = true, openSignup = false;
   try {
@@ -2637,6 +2694,7 @@ async function refreshAiStatus() {
   if (window.OutreachUI && window.OutreachUI.refresh) window.OutreachUI.refresh();
   syncModeChip();
   syncUserChip();
+  wireWorkspaceSwitcher();
   navigate();
   if (ME) refreshReviewBadge();
 })();
