@@ -25,39 +25,72 @@
   // this before any script, so CSS never paints the legacy look first.
   document.body.dataset.ui = "new";
 
-  // Nova's mascot — a friendly, animated robot that sits at the top of the
-  // sidebar and opens the assistant. It's our AI, so it leads.
+  // A spiky, furry silhouette (Grok-style fuzzy companion). Generated so the
+  // fur reads as real hair rather than a smooth blob: alternating long/short
+  // radial points around an egg, with a little jitter so it isn't mechanical.
+  const furPath = (cx, cy, rx, ry, spikes, depth) => {
+    const n = spikes * 2;
+    let d = "";
+    for (let i = 0; i < n; i++) {
+      const a = (Math.PI * 2 * i) / n - Math.PI / 2;
+      const jig = 1 + (i % 3 === 0 ? 0.04 : -0.02);
+      const rr = (i % 2 === 0 ? 1 : 1 - depth) * jig;
+      const x = cx + Math.cos(a) * rx * rr;
+      const y = cy + Math.sin(a) * ry * rr;
+      d += (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+    }
+    return d + "Z";
+  };
+  const NOVA_FUR = furPath(80, 96, 62, 66, 26, 0.17);
+  const NOVA_BELLY = furPath(80, 104, 40, 42, 22, 0.1);
+
+  // Nova's mascot — a friendly, animated furry creature that sits at the top of
+  // the sidebar and opens the assistant. It's our AI, so it leads.
   const NOVA_MASCOT = `
     <a href="#/assistant" class="nova-mascot" data-view="assistant" aria-label="Open Nova, your AI assistant">
       <span class="nova-mascot-bubble" aria-hidden="true">Click me!</span>
       <svg class="nova-bot" viewBox="0 0 160 184" fill="none" aria-hidden="true">
         <defs>
           <linearGradient id="novaBotG" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#8f83ff"/><stop offset="1" stop-color="#5a46d6"/>
+            <stop offset="0" stop-color="#9a8dff"/><stop offset="1" stop-color="#5a46d6"/>
           </linearGradient>
-          <radialGradient id="novaTipG" cx="0.5" cy="0.5" r="0.5">
-            <stop offset="0" stop-color="#b8ffe9"/><stop offset="1" stop-color="#36e0b0"/>
-          </radialGradient>
+          <linearGradient id="novaBellyG" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#cfc8ff"/><stop offset="1" stop-color="#a89bff"/>
+          </linearGradient>
         </defs>
+        <ellipse class="nova-bot-shadow" cx="80" cy="170" rx="42" ry="7"/>
         <g class="nova-bot-float">
-          <ellipse class="nova-bot-shadow" cx="80" cy="172" rx="40" ry="7"/>
-          <line x1="80" y1="30" x2="80" y2="14" stroke="#8f83ff" stroke-width="4" stroke-linecap="round"/>
-          <circle class="nova-bot-tip" cx="80" cy="11" r="7" fill="url(#novaTipG)"/>
-          <rect x="30" y="28" width="100" height="80" rx="28" fill="url(#novaBotG)"/>
-          <rect x="30" y="28" width="100" height="80" rx="28" fill="#fff" opacity="0.06"/>
-          <rect x="44" y="44" width="72" height="50" rx="18" fill="#0c1030" opacity="0.9"/>
-          <g class="nova-bot-eyes" fill="#8ef0ff">
-            <rect class="nova-eye" x="58" y="60" width="12" height="14" rx="6"/>
-            <rect class="nova-eye" x="90" y="60" width="12" height="14" rx="6"/>
-          </g>
-          <path d="M66 82 Q80 92 94 82" stroke="#8ef0ff" stroke-width="3.4" stroke-linecap="round"/>
-          <rect x="48" y="112" width="64" height="46" rx="18" fill="url(#novaBotG)"/>
-          <path class="nova-bot-heart" d="M80 128c-5-6-14-3-14 4 0 6 9 10 14 14 5-4 14-8 14-14 0-7-9-10-14-4z" fill="#ff8fc7"/>
+          <!-- a wiggly cowlick tuft of fur -->
+          <path class="nova-tuft" d="M80 34c-5-10 2-20 0-26 6 5 7 13 10 16 3-6 10-8 14-8-4 5-5 12-3 17z"
+                fill="url(#novaBotG)"/>
+          <!-- two ear tufts -->
+          <path d="M40 46c-10-8-16-22-12-30 7 6 16 10 22 20z" fill="url(#novaBotG)"/>
+          <path d="M120 46c10-8 16-22 12-30-7 6-16 10-22 20z" fill="url(#novaBotG)"/>
+          <!-- furry body -->
+          <path d="${NOVA_FUR}" fill="url(#novaBotG)"/>
+          <!-- lighter belly fur -->
+          <path d="${NOVA_BELLY}" fill="url(#novaBellyG)" opacity="0.85"/>
+          <!-- feet -->
+          <ellipse cx="60" cy="158" rx="13" ry="9" fill="url(#novaBotG)"/>
+          <ellipse cx="100" cy="158" rx="13" ry="9" fill="url(#novaBotG)"/>
+          <!-- waving furry arm -->
           <g class="nova-bot-arm">
-            <rect x="108" y="118" width="30" height="10" rx="5" fill="url(#novaBotG)"/>
-            <circle cx="140" cy="123" r="8" fill="url(#novaBotG)"/>
+            <path d="M118 104c14-2 24-8 30-16-2 10-8 20-18 24z" fill="url(#novaBotG)"/>
           </g>
-          <rect x="22" y="120" width="28" height="10" rx="5" fill="url(#novaBotG)"/>
+          <!-- face: big eyes that blink + pupils + shine -->
+          <g class="nova-bot-eyes">
+            <ellipse class="nova-eye" cx="63" cy="92" rx="12" ry="14" fill="#fff"/>
+            <ellipse class="nova-eye" cx="97" cy="92" rx="12" ry="14" fill="#fff"/>
+            <circle class="nova-pupil" cx="65" cy="94" r="6" fill="#2a2150"/>
+            <circle class="nova-pupil" cx="95" cy="94" r="6" fill="#2a2150"/>
+            <circle cx="67" cy="91" r="2" fill="#fff"/>
+            <circle cx="97" cy="91" r="2" fill="#fff"/>
+          </g>
+          <!-- cheeks + smile + little nose -->
+          <circle cx="50" cy="108" r="6" fill="#ff9ecf" opacity="0.65"/>
+          <circle cx="110" cy="108" r="6" fill="#ff9ecf" opacity="0.65"/>
+          <path d="M70 110 Q80 120 90 110" stroke="#2a2150" stroke-width="3.2" stroke-linecap="round"/>
+          <circle cx="80" cy="104" r="2.6" fill="#2a2150"/>
         </g>
       </svg>
       <span class="nova-mascot-name">Nova</span>
@@ -76,15 +109,6 @@
     <a href="#/review" class="nav-item" data-view="review">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2zM9 17l2 2 4-4"/></svg>
       Review <span class="nav-count" id="nvReviewCount" hidden>0</span>
-    </a>
-    <div class="nav-section">AI</div>
-    <a href="#/assistant" class="nav-item nav-nova" data-view="assistant">
-      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>
-      Nova assistant <span class="nav-beta nova">AI</span>
-    </a>
-    <a href="#/ai" class="nav-item" data-view="ai">
-      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6l2.1 2.1m0-12.8l-2.1 2.1m-8.6 8.6l-2.1 2.1"/></svg>
-      AI setup
     </a>
     <div class="nav-section">Your list</div>
     <a href="#/contacts" class="nav-item" data-view="contacts">
@@ -584,7 +608,7 @@ NV.assistant = async (el) => {
         </button>
       </form>
       <p class="nova-foot">Shift + Enter for a new line · Nova acts on its own, but asks before deleting or sending.</p>`
-      : '<a class="btn primary" href="#/ai">Connect your AI key to chat with Nova</a>'}
+      : '<a class="btn primary" href="#/settings">Connect your AI key to chat with Nova</a>'}
     </div></section>`;
 
   const shell = $(".nova-shell", el);
@@ -926,25 +950,10 @@ function wireAiSetup(el, ai, rerender) {
   });
 }
 
-NV.ai = async (el) => {
-  const ai = await api("/api/ai/key").catch(() => ({ configured: false, available: false }));
-  el.innerHTML = wrap(`
-    ${wHead("AI", "Your AI assistant and drafting — all powered by your own provider key.")}
-
-    <div class="w-hero2">
-      <div class="w-hero2-main">
-        <span class="w-hero2-eyebrow">Assistant</span>
-        <h2 class="w-hero2-title">Chat with Nova</h2>
-        <p class="w-hero2-desc">Ask about your workspace, plan campaigns, and let Nova do the work — it handles the actions itself and only asks before anything destructive or sent.</p>
-        <a class="btn primary w-hero2-cta" href="#/assistant">Open Nova →</a>
-      </div>
-      <span class="w-hero2-ic">${wic("spark")}</span>
-    </div>
-
-    ${aiSetupPanelHtml(ai)}
-  `);
-  wireAiSetup(el, ai, () => NV.ai(el));
-};
+// The dedicated AI page is retired — Nova lives behind the mascot (#/assistant)
+// and AI setup now lives in Settings. Keep this route as a redirect so any old
+// #/ai link or bookmark still lands somewhere sensible.
+NV.ai = async () => { location.hash = "#/settings"; };
 
 /* =====================================================================
    Settings — appearance (view switch) + AI setup + where other tools live

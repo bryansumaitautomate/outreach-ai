@@ -252,22 +252,20 @@ body[data-ui="new"] .nova-mascot-bubble::after {
 }
 body[data-theme="dark"] .nova-mascot-bubble { background: #1b1e3a; color: #c9c0ff; }
 
-/* --- movement --- */
-.nova-bot-float { animation: novaFloat 3.2s ease-in-out infinite; transform-origin: 80px 90px; }
-.nova-bot-arm { animation: novaWave 2.4s ease-in-out infinite; transform-origin: 112px 123px; }
-.nova-eye { animation: novaBlink 4s ease-in-out infinite; transform-origin: center; }
-.nova-bot-tip { animation: novaGlow 1.8s ease-in-out infinite; }
-.nova-bot-heart { animation: novaBeat 1.6s ease-in-out infinite; transform-origin: 80px 140px; }
-.nova-bot-shadow { fill: rgba(90,70,214,.16); animation: novaShadow 3.2s ease-in-out infinite; }
-@keyframes novaFloat { 0%,100% { transform: translateY(0) rotate(-1deg); } 50% { transform: translateY(-7px) rotate(1deg); } }
-@keyframes novaWave { 0%,60%,100% { transform: rotate(0deg); } 72% { transform: rotate(-22deg); } 84% { transform: rotate(10deg); } }
+/* --- movement — the fuzzy little creature is always gently alive --- */
+.nova-bot-float { animation: novaFloat 3.2s ease-in-out infinite; transform-origin: 80px 100px; }
+.nova-bot-arm { animation: novaWave 2.4s ease-in-out infinite; transform-origin: 118px 106px; }
+.nova-tuft { animation: novaWiggle 3s ease-in-out infinite; transform-origin: 80px 36px; }
+.nova-bot-eyes { animation: novaBlink 4.2s ease-in-out infinite; transform-origin: 80px 92px; }
+.nova-bot-shadow { fill: rgba(90,70,214,.16); animation: novaShadow 3.2s ease-in-out infinite; transform-origin: 80px 170px; }
+@keyframes novaFloat { 0%,100% { transform: translateY(0) rotate(-1.5deg); } 50% { transform: translateY(-7px) rotate(1.5deg); } }
+@keyframes novaWave { 0%,58%,100% { transform: rotate(0deg); } 70% { transform: rotate(-20deg); } 82% { transform: rotate(10deg); } }
+@keyframes novaWiggle { 0%,100% { transform: rotate(-5deg); } 50% { transform: rotate(6deg); } }
 @keyframes novaBlink { 0%,92%,100% { transform: scaleY(1); } 96% { transform: scaleY(.1); } }
-@keyframes novaGlow { 0%,100% { opacity: .75; filter: drop-shadow(0 0 2px #45e6b8); } 50% { opacity: 1; filter: drop-shadow(0 0 7px #45e6b8); } }
-@keyframes novaBeat { 0%,100% { transform: scale(1); } 30% { transform: scale(1.18); } 45% { transform: scale(1); } }
-@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: .5; } 50% { transform: scaleX(.8); opacity: .35; } }
+@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: .5; } 50% { transform: scaleX(.82); opacity: .35; } }
 @keyframes novaBubble { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 @media (prefers-reduced-motion: reduce) {
-  .nova-bot-float, .nova-bot-arm, .nova-eye, .nova-bot-tip, .nova-bot-heart,
+  .nova-bot-float, .nova-bot-arm, .nova-tuft, .nova-bot-eyes,
   .nova-bot-shadow, .nova-mascot-bubble { animation: none !important; }
 }
 
