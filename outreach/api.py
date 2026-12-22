@@ -827,6 +827,32 @@ def enrich_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
+def assistant_chat(conn, params, body):
+    """Nova, the workspace assistant: BYOK chat that returns a reply plus
+    validated PROPOSED actions (the UI confirms each before any write). Live
+    sending still goes through the human review gate — the assistant can't send."""
+    from . import assistant, drafter
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise ApiError(400, "'messages' must be a non-empty list")
+    clean = []
+    for msg in msgs[-20:]:
+        if not isinstance(msg, dict):
+            continue
+        role = "user" if msg.get("role") == "user" else "assistant"
+        content = str(msg.get("content") or "")[:4000]
+        if content.strip():
+            clean.append({"role": role, "content": content})
+    if not clean:
+        raise ApiError(400, "no message content")
+    if not drafter.is_enabled(conn):
+        raise ApiError(400, "add your AI key in Settings to chat with the assistant")
+    try:
+        return 200, assistant.respond(conn, clean)
+    except drafter.DraftError as e:
+        raise ApiError(502, str(e))
+
+
 def prospect_search(conn, params, body):
     """Find company candidates on OpenStreetMap by keyword + location. Returns
     candidates for review — nothing is saved here."""

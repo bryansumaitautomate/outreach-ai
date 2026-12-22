@@ -661,6 +661,63 @@ class PeopleFinderTest(unittest.TestCase):
         self.assertEqual(meta["apollo"]["label"], "Apollo.io")
 
 
+class AssistantTest(unittest.TestCase):
+    """Nova: BYOK chat that PROPOSES validated actions. The model client and
+    workspace snapshot are injected, so these run offline and deterministically."""
+
+    def setUp(self):
+        import json as _json
+        from outreach import assistant
+        self.json = _json
+        self.a = assistant
+        self.snap = {"contacts": 5, "companies": 2, "campaigns_active": 0,
+                     "needs_review": 0, "sent": 0, "replied": 0,
+                     "campaigns": [{"id": 7, "name": "Agencies",
+                                    "status": "draft", "drafts": 0}],
+                     "lists": []}
+
+    def _client(self, obj):
+        text = self.json.dumps(obj) if not isinstance(obj, str) else obj
+        return lambda system, prompt: text
+
+    def _respond(self, obj):
+        return self.a.respond(None, [{"role": "user", "content": "hi"}],
+                              client=self._client(obj),
+                              snapshot_fn=lambda c: self.snap)
+
+    def test_reply_and_valid_actions_pass_through(self):
+        r = self._respond({"reply": "Sure!", "actions": [
+            {"type": "create_list", "name": "Warm leads"},
+            {"type": "generate_drafts", "campaign_id": 7},
+            {"type": "navigate", "href": "#/review", "label": "Review"},
+        ]})
+        self.assertEqual(r["persona"], "Nova")
+        self.assertEqual(r["reply"], "Sure!")
+        self.assertEqual([x["type"] for x in r["actions"]],
+                         ["create_list", "generate_drafts", "navigate"])
+        # campaign name is resolved from the snapshot, not trusted from the model.
+        self.assertEqual(r["actions"][1]["campaign_name"], "Agencies")
+
+    def test_disallowed_and_bogus_actions_are_dropped(self):
+        r = self._respond({"reply": "ok", "actions": [
+            {"type": "delete_everything"},             # not allowlisted
+            {"type": "generate_drafts", "campaign_id": 999},  # unknown id
+            {"type": "navigate", "href": "https://evil.example"},  # off-list route
+            {"type": "create_list", "name": "   "},    # empty after trim
+        ]})
+        self.assertEqual(r["actions"], [])
+
+    def test_empty_response_gets_a_fallback_reply(self):
+        r = self._respond({"reply": "", "actions": []})
+        self.assertTrue(r["reply"])
+
+    def test_prompt_snapshot_contains_no_member_identity(self):
+        # The prompt carries the workspace snapshot + convo, never an email.
+        p = self.a._prompt(self.snap, [{"role": "user", "content": "hello"}])
+        self.assertIn("Agencies", p)
+        self.assertNotIn("@", p)
+
+
 class ProspectTest(unittest.TestCase):
     """OpenStreetMap prospecting: geocode + Overpass parsing, keyword filter,
     dedup, and import-as-companies — all with a mock fetcher (no network)."""

@@ -1,0 +1,149 @@
+"""Conversational workspace assistant ("Nova") — BYOK, propose-don't-act.
+
+Nova uses the MEMBER's own AI key (via ``drafter.complete_json``) and a compact,
+read-only snapshot of their workspace to chat about outreach and to PROPOSE
+actions. It never writes anything itself: proposed actions come back as
+structured data the UI renders as explicit confirm buttons wired to the normal
+API endpoints. Live email still goes through the human review/approval gate
+unchanged — at most Nova can create drafts, which land in the review queue like
+any other draft. No member identity is ever sent to the model; only the
+workspace snapshot (counts, campaign/list names) and the conversation.
+"""
+from __future__ import annotations
+
+import json
+
+from . import drafter, models
+
+PERSONA = "Nova"
+
+# Allowlisted action types Nova may PROPOSE. Each maps to an existing,
+# user-triggered endpoint in the UI; nothing here writes on the server.
+ACTION_TYPES = ("create_list", "create_campaign", "generate_drafts", "navigate")
+
+_NAV_ROUTES = {
+    "#/home", "#/campaigns", "#/review", "#/contacts", "#/companies",
+    "#/prospect", "#/domain", "#/suppressions", "#/mailbox", "#/settings",
+}
+
+_SYSTEM = (
+    "You are Nova, the friendly, concise assistant inside an email outreach app. "
+    "You help the user run their outreach: understanding their workspace, planning "
+    "campaigns, and proposing actions. You are warm and direct, never verbose.\n\n"
+    "HARD RULES:\n"
+    "- You CANNOT send email and you CANNOT bypass review. Drafts you help create "
+    "always go to the human review queue, where the user approves every message.\n"
+    "- You never claim to have done something. You PROPOSE actions; the user clicks "
+    "to confirm each one.\n"
+    "- Only propose actions from the allowed list. Never invent IDs — only use "
+    "campaign IDs that appear in the workspace snapshot.\n\n"
+    "ALLOWED ACTIONS (each an object in the \"actions\" array):\n"
+    '  {"type":"create_list","name":"<list name>"}\n'
+    '  {"type":"create_campaign","name":"<campaign name>"}\n'
+    '  {"type":"generate_drafts","campaign_id":<int from snapshot>,"campaign_name":"<name>"}\n'
+    '  {"type":"navigate","href":"<#/route>","label":"<short label>"}\n'
+    "  Valid navigate routes: #/home #/campaigns #/review #/contacts #/companies "
+    "#/prospect #/domain #/suppressions #/mailbox #/settings\n\n"
+    "Respond with ONLY a JSON object, no prose outside it:\n"
+    '  {"reply":"<your message to the user>","actions":[<zero or more actions>]}\n'
+    "Keep \"reply\" short (1-4 sentences). Use actions only when they clearly help; "
+    "an empty array is fine for a plain answer."
+)
+
+
+def _snapshot(conn) -> dict:
+    """Compact, read-only workspace picture passed to the model. No PII beyond
+    names the member themselves created (campaign/list names)."""
+    m = models.dashboard_metrics(conn)
+    camps = []
+    for c in models.list_campaigns(conn)[:25]:
+        camps.append({"id": c["id"], "name": c.get("name") or "",
+                      "status": c.get("status") or "draft",
+                      "drafts": c.get("message_count") or 0})
+    lists = [{"id": l["id"], "name": l.get("name") or "",
+              "contacts": l.get("member_count") or 0}
+             for l in models.list_contact_lists(conn)[:25]]
+    return {
+        "contacts": m.get("contacts", 0),
+        "companies": m.get("companies", 0),
+        "campaigns_active": m.get("campaigns_active", 0),
+        "needs_review": (m.get("funnel") or {}).get("pending_approval", 0),
+        "sent": (m.get("funnel") or {}).get("sent", 0),
+        "replied": (m.get("funnel") or {}).get("replied", 0),
+        "campaigns": camps,
+        "lists": lists,
+    }
+
+
+def _history(messages: list) -> str:
+    """Serialize recent conversation turns for the prompt (last 12)."""
+    out = []
+    for msg in (messages or [])[-12:]:
+        if not isinstance(msg, dict):
+            continue
+        role = "User" if msg.get("role") == "user" else "Nova"
+        content = str(msg.get("content") or "").strip()
+        if content:
+            out.append(f"{role}: {content[:2000]}")
+    return "\n".join(out)
+
+
+def _prompt(snapshot: dict, messages: list) -> str:
+    return (
+        "Workspace snapshot (JSON):\n" + json.dumps(snapshot) + "\n\n"
+        "Conversation so far:\n" + _history(messages) + "\n\n"
+        "Reply as Nova with the JSON object."
+    )
+
+
+def _valid_action(a, snapshot: dict):
+    """Return a cleaned action dict if valid and allowed, else None."""
+    if not isinstance(a, dict):
+        return None
+    t = a.get("type")
+    if t not in ACTION_TYPES:
+        return None
+    if t == "create_list":
+        name = str(a.get("name") or "").strip()
+        return {"type": t, "name": name[:80]} if name else None
+    if t == "create_campaign":
+        name = str(a.get("name") or "").strip()
+        return {"type": t, "name": name[:120]} if name else None
+    if t == "generate_drafts":
+        cid = a.get("campaign_id")
+        if not isinstance(cid, int):
+            return None
+        match = next((c for c in snapshot.get("campaigns", []) if c["id"] == cid), None)
+        if not match:
+            return None
+        return {"type": t, "campaign_id": cid,
+                "campaign_name": match["name"]}
+    if t == "navigate":
+        href = str(a.get("href") or "").strip()
+        if href not in _NAV_ROUTES:
+            return None
+        label = str(a.get("label") or href).strip()[:40]
+        return {"type": t, "href": href, "label": label}
+    return None
+
+
+def respond(conn, messages: list, client=None, snapshot_fn=None) -> dict:
+    """Produce Nova's reply + validated proposed actions.
+
+    ``client`` and ``snapshot_fn`` are injectable for tests. Raises
+    drafter.DraftError if the member has no AI key or the model misbehaves.
+    """
+    snapshot = (snapshot_fn or _snapshot)(conn)
+    raw = drafter.complete_json(conn, _SYSTEM, _prompt(snapshot, messages),
+                                client=client)
+    if not isinstance(raw, dict):
+        raise drafter.DraftError("unexpected assistant response")
+    reply = str(raw.get("reply") or "").strip()
+    actions = []
+    for a in (raw.get("actions") or [])[:6]:
+        cleaned = _valid_action(a, snapshot)
+        if cleaned:
+            actions.append(cleaned)
+    if not reply and not actions:
+        reply = "Sorry — I didn't catch that. Could you rephrase?"
+    return {"persona": PERSONA, "reply": reply, "actions": actions}

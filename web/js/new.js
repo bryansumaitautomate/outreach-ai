@@ -38,6 +38,10 @@
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2zM9 17l2 2 4-4"/></svg>
       Review <span class="nav-count" id="nvReviewCount" hidden>0</span>
     </a>
+    <a href="#/assistant" class="nav-item" data-view="assistant">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></svg>
+      Assistant <span class="nav-beta">Beta</span>
+    </a>
     <div class="nav-section">Your list</div>
     <a href="#/contacts" class="nav-item" data-view="contacts">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M17 4.6a3.5 3.5 0 010 6.8M21.5 20a6.5 6.5 0 00-4.5-6.2"/></svg>
@@ -158,6 +162,7 @@ const WICN = {
   lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
   home: '<path d="M3 11l9-7 9 7M5 10v10h5v-6h4v6h5V10"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/>',
 };
 function wic(name, cls = "ic") {
   return `<svg viewBox="0 0 24 24" class="${cls}" aria-hidden="true">${WICN[name] || ""}</svg>`;
@@ -228,7 +233,7 @@ function folderSvg(variant) {
 }
 
 // Routes that have their own sidebar entry — these need no back button.
-const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings"];
+const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "assistant", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings"];
 // For pages reached from Settings / deep links, where "back" should go.
 const NV_PARENT = {
   guide: "settings", suppressions: "settings", domain: "settings", data: "settings", members: "settings",
@@ -464,6 +469,147 @@ NV.home = async (el) => {
   `);
 };
 NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
+
+/* =====================================================================
+   Assistant — "Nova": BYOK chat that proposes actions (confirm-before-write).
+   Nova never sends email and never bypasses review; proposed actions render as
+   explicit buttons wired to the normal endpoints. Conversation is kept in
+   memory for the session only (not persisted).
+   ===================================================================== */
+let _novaMsgs = [];   // [{role:"user"|"assistant", content, actions?}]
+
+NV.assistant = async (el) => {
+  const head = wHead("Nova", "Your outreach assistant — ask a question or tell Nova what you want to do. Nova proposes; you confirm. It never sends email on its own.");
+
+  if (!AI_DRAFTING) {
+    el.innerHTML = wrap(`${head}
+      <div class="w-panel"><div class="w-panel-body">
+        ${emptyState("spark", "Connect your AI key to chat with Nova",
+          "Nova uses your own AI provider key (the same one that writes drafts). Add it in Settings — a free tier is available on several providers.",
+          '<a class="btn primary" href="#/settings">Open Settings</a>')}
+      </div></div>`);
+    return;
+  }
+
+  const intro = `<div class="nova-intro">
+    <div class="nova-ava">${wic("spark")}</div>
+    <div><strong>Hi${ME && ME.display_name ? ", " + esc(ME.display_name.split(" ")[0]) : ""} — I'm Nova.</strong>
+      <p>Try: “How many contacts do I have?”, “Make a list called Warm leads”, “Create a campaign for design agencies”, or “Draft emails for my latest campaign”.</p></div></div>`;
+
+  el.innerHTML = wrap(`${head}
+    <div class="nova-chat">
+      <div class="nova-stream" id="novaStream">${_novaMsgs.length ? "" : intro}</div>
+      <form class="nova-input" id="novaForm" autocomplete="off">
+        <input type="text" id="novaText" placeholder="Message Nova…" aria-label="Message Nova">
+        <button class="btn primary" type="submit" id="novaSend">Send</button>
+      </form>
+      <p class="nova-foot">Nova can read your workspace and propose actions. Every send still goes through Review — nothing is emailed without your approval.</p>
+    </div>`);
+
+  const stream = $("#novaStream");
+  const scroll = () => { stream.scrollTop = stream.scrollHeight; };
+
+  const bubble = (m) => {
+    const who = m.role === "user" ? "me" : "nova";
+    const acts = (m.actions && m.actions.length)
+      ? `<div class="nova-acts">${m.actions.map((a, i) =>
+          `<button class="btn sm" data-act="${i}">${esc(novaActLabel(a))}</button>`).join("")}</div>`
+      : "";
+    return `<div class="nova-msg ${who}">
+      ${who === "nova" ? `<div class="nova-ava sm">${wic("spark")}</div>` : ""}
+      <div class="nova-body"><div class="nova-text">${esc(m.content).replace(/\n/g, "<br>")}</div>${acts}</div>
+    </div>`;
+  };
+
+  const paintAll = () => {
+    stream.innerHTML = (_novaMsgs.length ? "" : intro) + _novaMsgs.map(bubble).join("");
+    // Wire each message's action buttons.
+    $$(".nova-msg", stream).forEach((node, mi) => {
+      const m = _novaMsgs[mi];
+      if (!m || !m.actions) return;
+      $$("[data-act]", node).forEach((btn) => {
+        btn.addEventListener("click", () => runNovaAction(m.actions[parseInt(btn.dataset.act, 10)], btn));
+      });
+    });
+    scroll();
+  };
+  if (_novaMsgs.length) paintAll();
+
+  const think = () => {
+    const d = document.createElement("div");
+    d.className = "nova-msg nova";
+    d.innerHTML = `<div class="nova-ava sm">${wic("spark")}</div><div class="nova-body"><div class="nova-typing"><span></span><span></span><span></span></div></div>`;
+    stream.appendChild(d); scroll();
+    return d;
+  };
+
+  async function send(text) {
+    _novaMsgs.push({ role: "user", content: text });
+    paintAll();
+    const dots = think();
+    const payload = _novaMsgs.map((m) => ({ role: m.role, content: m.content }));
+    try {
+      const r = await api("/api/assistant/chat", { body: { messages: payload } });
+      dots.remove();
+      _novaMsgs.push({ role: "assistant", content: r.reply || "…", actions: r.actions || [] });
+      paintAll();
+    } catch (e) {
+      dots.remove();
+      _novaMsgs.push({ role: "assistant", content: `⚠️ ${e.message}`, actions: [] });
+      paintAll();
+    }
+  }
+
+  // Execute a proposed action after an explicit confirm (for writes).
+  async function runNovaAction(a, btn) {
+    if (!a) return;
+    try {
+      if (a.type === "navigate") { location.hash = a.href; return; }
+      if (a.type === "create_list") {
+        if (!(await confirmDialog(`Create a contact list called “${a.name}”?`, { confirmLabel: "Create list" }))) return;
+        const r = await api("/api/lists", { body: { name: a.name } });
+        novaSystem(`Created the list “${a.name}”.`);
+        toast("List created", "ok");
+      } else if (a.type === "create_campaign") {
+        if (!(await confirmDialog(`Create a campaign called “${a.name}”?`, { confirmLabel: "Create campaign" }))) return;
+        const r = await api("/api/campaigns", { body: { name: a.name } });
+        toast("Campaign created", "ok");
+        location.hash = `#/campaign/${r.id}`;
+      } else if (a.type === "generate_drafts") {
+        if (!(await confirmDialog(`Create drafts for “${a.campaign_name}”? They go to Review for your approval — nothing is sent.`, { confirmLabel: "Create drafts" }))) return;
+        const r = await api(`/api/campaigns/${a.campaign_id}/review`, { body: {} });
+        const made = r.drafted || 0;
+        novaSystem(made ? `Created ${made} draft${made > 1 ? "s" : ""} for “${a.campaign_name}” — they're waiting in Review.` : `No new drafts for “${a.campaign_name}” (everyone eligible already has one).`);
+        toast("Drafts updated", "ok");
+        if (typeof refreshReviewBadge === "function") refreshReviewBadge();
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "Done ✓"; }
+    } catch (e) { toast(e.message, "bad"); }
+  }
+
+  // Record what just happened as a user-visible turn and let Nova react.
+  function novaSystem(note) {
+    _novaMsgs.push({ role: "assistant", content: note, actions: [] });
+    paintAll();
+  }
+
+  $("#novaForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const t = $("#novaText").value.trim();
+    if (!t) return;
+    $("#novaText").value = "";
+    send(t);
+  });
+  $("#novaText").focus();
+};
+
+function novaActLabel(a) {
+  if (a.type === "create_list") return `＋ Create list “${a.name}”`;
+  if (a.type === "create_campaign") return `＋ Create campaign “${a.name}”`;
+  if (a.type === "generate_drafts") return `✎ Draft emails for “${a.campaign_name}”`;
+  if (a.type === "navigate") return `→ ${a.label || a.href}`;
+  return a.type;
+}
 
 /* =====================================================================
    Settings — appearance (view switch) + where other tools live

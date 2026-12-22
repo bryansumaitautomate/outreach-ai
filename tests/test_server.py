@@ -1448,5 +1448,37 @@ class MailboxEndpointTest(ServerTestBase):
         self.assertEqual(len(body["mailboxes"]), 0)
 
 
+class AssistantApiTest(ServerTestBase):
+    """Nova chat endpoint: gated on an AI key, validates input, and relays the
+    assistant's reply + proposed actions. The model is never called here."""
+
+    def test_requires_ai_key(self):
+        status, body, _, _ = self.post(
+            "/api/assistant/chat", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 400)
+        self.assertIn("AI key", body["error"])
+
+    def test_rejects_empty_messages(self):
+        status, _, _, _ = self.post("/api/assistant/chat", {"messages": []})
+        self.assertEqual(status, 400)
+
+    def test_relays_reply_and_actions_when_enabled(self):
+        from outreach import drafter, assistant
+        orig_enabled, orig_respond = drafter.is_enabled, assistant.respond
+        drafter.is_enabled = lambda conn=None: True
+        assistant.respond = lambda conn, msgs, **kw: {
+            "persona": "Nova", "reply": "Hello!",
+            "actions": [{"type": "navigate", "href": "#/review", "label": "Review"}]}
+        try:
+            status, body, _, _ = self.post(
+                "/api/assistant/chat",
+                {"messages": [{"role": "user", "content": "hi"}]})
+        finally:
+            drafter.is_enabled, assistant.respond = orig_enabled, orig_respond
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["reply"], "Hello!")
+        self.assertEqual(body["actions"][0]["type"], "navigate")
+
+
 if __name__ == "__main__":
     unittest.main()
