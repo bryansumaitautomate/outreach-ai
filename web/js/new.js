@@ -1271,7 +1271,7 @@ NV.contacts = async (el) => {
   if (!inside) {
     // Folder home — no contacts shown here.
     body = lists.length
-      ? `<p class="w-hint" style="margin:-2px 0 0">Open a folder to see its contacts. Drag a contact from inside <strong>All contacts</strong> onto a list to add it.</p>`
+      ? `<p class="w-hint" style="margin:-2px 0 0">Open a folder to see its contacts. Inside <strong>All contacts</strong>, select people and “Add to list” to sort them.</p>`
       : (allCount === 0
           ? `<div class="w-panel" style="margin-top:4px">${emptyState("users", "No contacts yet",
               "Add the people you want to email — one at a time, by importing a spreadsheet, or by finding companies.",
@@ -1304,7 +1304,9 @@ NV.contacts = async (el) => {
       <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th>${activeList ? "<th></th>" : ""}</tr></thead>
       <tbody>${trs || `<tr><td colspan="${cols}" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div></div>`;
   }
-  el.innerHTML = wrap(head + foldersBar + body);
+  // Folders show only at the folder home — inside a folder you see just its
+  // contents, not the other folders.
+  el.innerHTML = wrap(head + (inside ? "" : foldersBar) + body);
   const open = () => openAddContact();
   if ($("#ctNew")) $("#ctNew").addEventListener("click", open);
   if ($("#ctNew2")) $("#ctNew2").addEventListener("click", open);
