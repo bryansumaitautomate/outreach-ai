@@ -42,52 +42,220 @@
     }
     return d + "Z";
   };
-  // A rounded triangle, point down — the shape from the reference.
-  const NOVA_TRI = roundedPoly([{ x: 42, y: 64 }, { x: 158, y: 64 }, { x: 100, y: 170 }], 40);
 
-  // Nova's mascot — a soft, fuzzy 3D blob (real fur via SVG turbulence, round
-  // 3D shading) with two simple pill eyes that follow the cursor and blink.
+  /* Nova's body — a plush, furry 3D creature drawn strand by strand.
+     The silhouette (a rounded triangle, point down) is inflated into a dome;
+     thousands of tapered hairs are then rooted across it, each leaning along
+     the surface normal + a combing flow, and each lit on its own (wrap light
+     from the top-left, a rim light, darker roots → brighter tips). That is
+     what gives real fur depth and a wispy outline instead of a fuzzy edge.
+     Rendered once per size to a canvas and cached; the eyes are a separate
+     SVG layer so they can follow the pointer and blink. */
+  const NovaFur = (() => {
+    const BODY = roundedPoly([{ x: 26, y: 46 }, { x: 174, y: 46 }, { x: 100, y: 180 }], 52);
+    const EYES = [{ x: 85.5, y: 99 }, { x: 114.5, y: 99 }];   // pill centres
+    const EYE_W = 14.5, EYE_H = 31;
+    const RAMP = [[0, 26, 12, 92], [.3, 62, 34, 178], [.55, 108, 74, 236],
+                  [.78, 160, 136, 250], [1, 226, 216, 255]];
+    const G = 100, CELL = 200 / G, DOME = 43;
+    let field = null;
+    const cache = new Map();
+
+    const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+    const ramp = (v) => {
+      v = Math.min(1, Math.max(0, v));
+      let i = 1; while (i < RAMP.length - 1 && v > RAMP[i][0]) i++;
+      const a = RAMP[i - 1], b = RAMP[i], t = (v - a[0]) / (b[0] - a[0] || 1);
+      return `rgb(${Math.round(a[1] + (b[1] - a[1]) * t)},${Math.round(a[2] + (b[2] - a[2]) * t)},${Math.round(a[3] + (b[3] - a[3]) * t)})`;
+    };
+    const rng = (seed) => () => {           // mulberry32 — same coat every time
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+
+    // Height field of the inflated body: distance-to-edge → circular dome.
+    function build() {
+      const c = document.createElement("canvas"); c.width = c.height = G;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      x.scale(G / 200, G / 200); x.fill(new Path2D(BODY));
+      const px = x.getImageData(0, 0, G, G).data;
+      const d = new Float32Array(G * G);
+      for (let i = 0; i < G * G; i++) d[i] = px[i * 4 + 3] > 127 ? 1e6 : 0;
+      const at = (X, Y) => (X < 0 || Y < 0 || X >= G || Y >= G) ? 0 : d[Y * G + X];
+      for (let Y = 0; Y < G; Y++) for (let X = 0; X < G; X++) {
+        if (!d[Y * G + X]) continue;
+        d[Y * G + X] = Math.min(d[Y * G + X], at(X - 1, Y) + 1, at(X, Y - 1) + 1,
+                                at(X - 1, Y - 1) + 1.414, at(X + 1, Y - 1) + 1.414);
+      }
+      for (let Y = G - 1; Y >= 0; Y--) for (let X = G - 1; X >= 0; X--) {
+        if (!d[Y * G + X]) continue;
+        d[Y * G + X] = Math.min(d[Y * G + X], at(X + 1, Y) + 1, at(X, Y + 1) + 1,
+                                at(X + 1, Y + 1) + 1.414, at(X - 1, Y + 1) + 1.414);
+      }
+      let h = new Float32Array(G * G);
+      for (let i = 0; i < G * G; i++) {
+        const t = Math.min(1, d[i] * CELL / DOME);
+        h[i] = DOME * Math.sqrt(1 - (1 - t) * (1 - t));
+      }
+      for (let pass = 0; pass < 2; pass++) {          // soften chamfer facets
+        const o = new Float32Array(G * G);
+        for (let Y = 1; Y < G - 1; Y++) for (let X = 1; X < G - 1; X++) {
+          let s = 0;
+          for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) s += h[(Y + j) * G + X + i];
+          o[Y * G + X] = s / 9;
+        }
+        h = o;
+      }
+      field = { d, h };
+    }
+    const sample = (arr, x, y) => {
+      const fx = Math.min(G - 1.001, Math.max(0, x / CELL - .5)), fy = Math.min(G - 1.001, Math.max(0, y / CELL - .5));
+      const X = fx | 0, Y = fy | 0, tx = fx - X, ty = fy - Y, i = Y * G + X;
+      return (arr[i] * (1 - tx) + arr[i + 1] * tx) * (1 - ty) + (arr[i + G] * (1 - tx) + arr[i + G + 1] * tx) * ty;
+    };
+    // Distance from a point to the nearest eye pill (0 inside).
+    const eyeDist = (x, y) => {
+      let best = 1e9;
+      for (const e of EYES) {
+        const r = EYE_W / 2, half = EYE_H / 2 - r;
+        const dy = Math.max(0, Math.abs(y - e.y) - half);
+        best = Math.min(best, Math.hypot(x - e.x, dy) - r);
+      }
+      return Math.max(0, best);
+    };
+
+    function render(px) {
+      if (cache.has(px)) return cache.get(px);
+      if (!field) build();
+      const c = document.createElement("canvas"); c.width = c.height = px;
+      const g = c.getContext("2d"), s = px / 200, rand = rng(20261223);
+      g.scale(s, s);
+      // Undercoat so no skin shows between hairs.
+      g.fillStyle = "#2a1486"; g.fill(new Path2D(BODY));
+
+      const count = Math.round(Math.min(11000, Math.max(2400, px * px * 0.2)));
+      const width = Math.max(1.5, 1.15 / s);            // ≥ ~1.15 device px
+      const roots = [];
+      for (let tries = 0; roots.length < count && tries < count * 8; tries++) {
+        const x = 12 + rand() * 176, y = 30 + rand() * 152;
+        if (sample(field.d, x, y) < .45) continue;
+        roots.push({ x, y, h: sample(field.h, x, y) + rand() * 7,
+                     a: rand(), b: rand(), c: rand(), e: rand() });
+      }
+      roots.sort((p, q) => p.h - q.h);                  // rim first, crown last
+
+      const LX = -.50, LY = -.80, LZ = .33;             // key light: up-left, front
+      for (const p of roots) {
+        const gx = (sample(field.h, p.x + 2.5, p.y) - sample(field.h, p.x - 2.5, p.y)) / 5;
+        const gy = (sample(field.h, p.x, p.y + 2.5) - sample(field.h, p.x, p.y - 2.5)) / 5;
+        const inv = 1 / Math.hypot(gx, gy, 1);
+        const nx = -gx * inv, ny = -gy * inv, nz = inv, out = Math.hypot(nx, ny);
+        const ed = eyeDist(p.x, p.y);
+        if (ed < 1.2) continue;                         // the eyes sit in the fur
+        const loft = .42 + .58 * smooth(1, 13, ed);
+
+        // Combing: hairs follow the surface outward, a slow flow field, gravity.
+        const flow = 2.3 * Math.sin(.052 * p.x + 1.1 * Math.sin(.047 * p.y)) + 1.3 * Math.sin(.066 * p.y - .031 * p.x);
+        const ang = Math.PI / 2 + flow * .42 + (p.a - .5) * 1.5;
+        let dx = nx * 1.35 + Math.cos(ang) * .34, dy = ny * 1.35 + Math.sin(ang) * .34 + .16;
+        const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+        const L = (8 + 6.5 * p.b) * loft * (.38 + .84 * out);
+        const tx = p.x + dx * L, ty = p.y + dy * L;
+        const qx = -dy, qy = dx, curl = (p.c - .5) * .55 * L;
+        const mx = p.x + dx * L * .55 + qx * curl, my = p.y + dy * L * .55 + qy * curl + L * .08;
+        const hw = width * (.42 + .3 * p.e);
+
+        // Per-hair lighting.
+        const diff = nx * LX + ny * LY + nz * LZ;
+        const wrap = Math.min(1, Math.max(0, (diff + .62) / 1.62));
+        const rim = .40 * (1 - smooth(.10, .8, nz)) * smooth(-.2, .8, nx * .66 - ny * .75);
+        const crease = .62 + .38 * smooth(0, 9, ed);    // shadowed around the eyes
+        const lit = (.21 + .47 * wrap * wrap + .2 * wrap + rim + (p.e - .5) * .18) * crease;
+
+        const grad = g.createLinearGradient(p.x, p.y, tx, ty);
+        grad.addColorStop(0, ramp(lit * .56));
+        grad.addColorStop(.55, ramp(lit * .92 + .02));
+        grad.addColorStop(1, ramp(lit * 1.16 + .07));
+        g.fillStyle = grad;
+        g.beginPath();
+        g.moveTo(p.x - qx * hw, p.y - qy * hw);
+        g.quadraticCurveTo(mx - qx * hw * .6, my - qy * hw * .6, tx, ty);
+        g.quadraticCurveTo(mx + qx * hw * .6, my + qy * hw * .6, p.x + qx * hw, p.y + qy * hw);
+        g.closePath(); g.fill();
+      }
+      cache.set(px, c);
+      return c;
+    }
+
+    // Paint every not-yet-painted mascot canvas under `root`.
+    function paint(root) {
+      (root || document).querySelectorAll("canvas.nova-fur").forEach((cv) => {
+        const css = parseFloat(cv.dataset.size) || cv.clientWidth || 64;
+        const dpr = Math.min(2.5, Math.max(1.5, window.devicePixelRatio || 1));
+        const px = Math.round(css * dpr);
+        if (cv.width === px && cv.dataset.done) return;
+        try {
+          cv.width = cv.height = px;
+          cv.getContext("2d").drawImage(render(px), 0, 0);
+          cv.dataset.done = "1";
+        } catch (e) { /* no canvas → the CSS fallback blob shows */ }
+      });
+    }
+
+    // Markup for one mascot. `size` = its largest on-screen size in CSS px.
+    function html(size, cls) {
+      const eye = (e, tilt) => `<rect x="${e.x - EYE_W / 2}" y="${e.y - EYE_H / 2}" width="${EYE_W}" height="${EYE_H}" rx="${EYE_W / 2}" fill="url(#novaEyeG)" transform="rotate(${tilt} ${e.x} ${e.y})"/>`;
+      return `<span class="nova-bot ${cls || ""}" aria-hidden="true">`
+        + `<span class="nova-bot-shadow"></span>`
+        + `<span class="nova-bot-float">`
+        + `<canvas class="nova-fur" data-size="${size}"></canvas>`
+        + `<svg class="nova-face" viewBox="0 0 200 200">`
+        + `<defs><linearGradient id="novaEyeG" x1="0" y1="0" x2="0" y2="1">`
+        + `<stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e6e2f6"/></linearGradient></defs>`
+        + `<g class="nova-eyes"><g class="nova-eyes-inner">${eye(EYES[0], -6)}${eye(EYES[1], 6)}</g></g>`
+        + `</svg></span></span>`;
+    }
+
+    // Every mascot on the page watches the pointer; they look around when idle.
+    let wired = false;
+    function wire() {
+      if (wired) return; wired = true;
+      const R = 6.5;                                    // eye travel, viewBox units
+      let idle = 0;
+      const bots = () => document.querySelectorAll(".nova-bot");
+      document.addEventListener("pointermove", (e) => {
+        idle = 0;
+        bots().forEach((bot) => {
+          const r = bot.getBoundingClientRect();
+          if (!r.width) return;
+          const dx = (e.clientX - (r.left + r.width / 2)) / (r.width * 1.6);
+          const dy = (e.clientY - (r.top + r.height / 2)) / (r.height * 1.6);
+          const m = Math.min(1, Math.hypot(dx, dy)), a = Math.atan2(dy, dx);
+          bot.style.setProperty("--nova-ex", (Math.cos(a) * m * R).toFixed(1) + "px");
+          bot.style.setProperty("--nova-ey", (Math.sin(a) * m * R).toFixed(1) + "px");
+        });
+      }, { passive: true });
+      setInterval(() => {
+        if (++idle < 3) return;                         // after ~3s of stillness
+        const x = (Math.random() * 2 - 1) * R * .75, y = (Math.random() * 2 - 1) * R * .55;
+        bots().forEach((bot) => {
+          bot.style.setProperty("--nova-ex", x.toFixed(1) + "px");
+          bot.style.setProperty("--nova-ey", y.toFixed(1) + "px");
+        });
+      }, 1100);
+    }
+
+    return { html, paint, wire };
+  })();
+  window.NovaFur = NovaFur;
+
+  // Nova at the top of the sidebar — the giant mascot is the way into the AI.
   const NOVA_MASCOT = `
     <a href="#/assistant" class="nova-mascot" data-view="assistant" aria-label="Open Nova, your AI assistant">
       <span class="nova-mascot-bubble" aria-hidden="true">Click me!</span>
-      <svg class="nova-bot" viewBox="0 0 200 200" fill="none" aria-hidden="true">
-        <defs>
-          <radialGradient id="novaBodyG" cx="38%" cy="26%" r="82%">
-            <stop offset="0" stop-color="#c7b8ff"/>
-            <stop offset="34%" stop-color="#9a7bf6"/>
-            <stop offset="72%" stop-color="#6a45e6"/>
-            <stop offset="100%" stop-color="#3f23b4"/>
-          </radialGradient>
-          <!-- fine, dense fur on the body -->
-          <filter id="novaFur" x="-30%" y="-30%" width="160%" height="160%">
-            <feTurbulence type="fractalNoise" baseFrequency="0.92" numOctaves="3" seed="4" result="n"/>
-            <feDisplacementMap in="SourceGraphic" in2="n" scale="19" xChannelSelector="R" yChannelSelector="G"/>
-          </filter>
-          <!-- longer, softer strands behind, for a fluffy silhouette -->
-          <filter id="novaFurBack" x="-40%" y="-40%" width="180%" height="180%">
-            <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" seed="9" result="n"/>
-            <feDisplacementMap in="SourceGraphic" in2="n" scale="30" xChannelSelector="R" yChannelSelector="G" result="d"/>
-            <feGaussianBlur in="d" stdDeviation="1.1"/>
-          </filter>
-        </defs>
-        <ellipse class="nova-bot-shadow" cx="100" cy="184" rx="54" ry="9"/>
-        <g class="nova-bot-float">
-          <g filter="url(#novaFurBack)" opacity="0.9">
-            <path d="${NOVA_TRI}" fill="#5a38d8"/>
-          </g>
-          <g filter="url(#novaFur)">
-            <path d="${NOVA_TRI}" fill="url(#novaBodyG)"/>
-            <ellipse cx="76" cy="74" rx="32" ry="22" fill="#fff" opacity="0.2"/>
-            <ellipse cx="118" cy="138" rx="30" ry="24" fill="#2a157e" opacity="0.28"/>
-          </g>
-          <g class="nova-eyes" id="novaEyes">
-            <g class="nova-eyes-inner">
-              <rect x="83" y="96" width="11" height="25" rx="5.5" fill="#fbfbf2" transform="rotate(-8 88.5 108)"/>
-              <rect x="106" y="96" width="11" height="25" rx="5.5" fill="#fbfbf2" transform="rotate(8 111.5 108)"/>
-            </g>
-          </g>
-        </g>
-      </svg>
+      ${NovaFur.html(112)}
       <span class="nova-mascot-name">Nova</span>
       <span class="nova-mascot-sub">Your AI assistant — ask me anything</span>
     </a>`;
@@ -150,36 +318,7 @@
     try { on = localStorage.getItem(NAV_COLLAPSE_KEY) === "1"; } catch (e) {}
     document.body.classList.toggle("nav-collapsed", on);
   }
-  // Make Nova feel alive: the eyes follow the pointer (and drift back to centre
-  // when it's still). Pure translate on the eye group, in SVG user units.
-  let _novaWired = false;
-  function wireNovaMascot() {
-    if (_novaWired || !sidenav) return;
-    const eyes = sidenav.querySelector("#novaEyes");
-    const bot = sidenav.querySelector(".nova-bot");
-    if (!eyes || !bot) return;
-    _novaWired = true;
-    const R = 8;                 // max eye travel, in viewBox units
-    let idle = 0;
-    const set = (x, y) => {
-      eyes.style.setProperty("--nova-ex", x.toFixed(1) + "px");
-      eyes.style.setProperty("--nova-ey", y.toFixed(1) + "px");
-    };
-    document.addEventListener("pointermove", (e) => {
-      const r = bot.getBoundingClientRect();
-      if (!r.width) return;
-      const dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
-      const dy = (e.clientY - (r.top + r.height / 2)) / (r.height / 2);
-      const m = Math.min(1, Math.hypot(dx, dy)), a = Math.atan2(dy, dx);
-      set(Math.cos(a) * m * R, Math.sin(a) * m * R);
-      idle = 0;
-    }, { passive: true });
-    // Gentle look-around when nothing is moving.
-    setInterval(() => {
-      if (++idle < 3) return;            // only after ~3s of stillness
-      set((Math.random() * 2 - 1) * R * 0.7, (Math.random() * 2 - 1) * R * 0.6);
-    }, 1000);
-  }
+  function wireNovaMascot() { NovaFur.paint(sidenav); NovaFur.wire(); }
 
   function wireNavCollapse() {
     // Give each item a tooltip for the collapsed (icon-only) rail.
@@ -602,7 +741,7 @@ NV.assistant = async (el) => {
   let threads = [], messages = [], current = null, busy = false;
   const drafts = new Map();
   const intro = `<div class="nova-intro">
-    <div class="nova-ava">${wic("spark")}</div>
+    ${window.NovaFur.html(120, "nova-intro-bot")}
     <h2>What can I help you with?</h2>
     <div class="nova-prompts">${["Summarize my campaigns", "Find contacts to follow up with", "Draft emails for my latest campaign"]
       .map(t => `<button type="button" class="btn sm" data-prompt>${t}</button>`).join("")}</div></div>`;
@@ -737,6 +876,7 @@ NV.assistant = async (el) => {
   };
 
   const bubble = (m) => {
+    if (m.kind === "summary") return novaSummaryHtml(m);
     const who = m.role === "user" ? "me" : "nova";
     const acts = (m === messages[messages.length - 1] && m.actions && m.actions.length)
       ? `<div class="nova-acts">${m.actions.map((a, i) =>
@@ -752,11 +892,12 @@ NV.assistant = async (el) => {
 
   const paintAll = () => {
     stream.innerHTML = (messages.length ? "" : intro) + messages.map(bubble).join("");
+    window.NovaFur.paint(stream);
     $$("[data-prompt]", stream).forEach(b => {
       if (!input) { b.remove(); return; }
       b.onclick = () => { input.value = b.textContent; syncInput(); input.focus(); };
     });
-    $$(".nova-msg", stream).forEach((node, mi) => {
+    $$(".nova-msg, .nova-compact", stream).forEach((node, mi) => {
       const m = messages[mi];
       if (!m) return;
       // Action buttons.
@@ -844,6 +985,14 @@ NV.assistant = async (el) => {
 };
 
 // Render Nova text safely: escape first, then allow **bold** and line breaks.
+// A compaction marker: older turns of a long chat, folded into one summary.
+function novaSummaryHtml(m) {
+  const n = parseInt(m.compacted, 10) || 0;
+  return `<details class="nova-compact"><summary><span>`
+    + (n ? `${n} earlier message${n === 1 ? "" : "s"} compacted` : "Earlier messages compacted")
+    + `</span></summary><div class="nova-compact-body">${fmtNova(m.content)}</div></details>`;
+}
+
 function fmtNova(text) {
   return esc(String(text || ""))
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
@@ -2969,13 +3118,8 @@ function wireDnsHostGuide(prefix, domain) {
    ===================================================================== */
 (function novaWidget() {
   "use strict";
-  const MINI = `<svg class="nova-fab-bot" viewBox="0 0 200 200" aria-hidden="true">`
-    + `<defs><radialGradient id="novaMiniG" cx="38%" cy="28%" r="80%">`
-    + `<stop offset="0" stop-color="#c7b8ff"/><stop offset="100%" stop-color="#5a38d8"/>`
-    + `</radialGradient></defs>`
-    + `<path d="M61.2 99.1Q42 64 82.0 64.0L118.0 64.0Q158 64 138.8 99.1L119.2 134.9Q100 170 80.8 134.9Z" fill="url(#novaMiniG)"/>`
-    + `<rect x="83" y="96" width="11" height="25" rx="5.5" fill="#fff" transform="rotate(-8 88.5 108)"/>`
-    + `<rect x="106" y="96" width="11" height="25" rx="5.5" fill="#fff" transform="rotate(8 111.5 108)"/></svg>`;
+  const bot = (size, cls) => window.NovaFur.html(size, cls);
+  const furPaint = (root) => window.NovaFur.paint(root);
 
   let mounted = false, loaded = false, busy = false, thread = null, messages = [];
 
@@ -2986,10 +3130,10 @@ function wireDnsHostGuide(prefix, domain) {
     const w = document.createElement("div");
     w.className = "nova-widget";
     w.innerHTML =
-      `<button class="nova-fab" id="novaFab" type="button" aria-label="Chat with Nova">`
-      + MINI + `<span class="nova-fab-dot"></span></button>`
+      `<button class="nova-fab" id="novaFab" type="button" aria-label="Chat with Nova" title="Chat with Nova">`
+      + bot(76) + `</button>`
       + `<section class="nova-widget-panel" id="novaWPanel" hidden aria-label="Nova chat">`
-      + `<header class="nova-whead"><span class="nova-whead-bot">` + MINI + `</span>`
+      + `<header class="nova-whead">` + bot(40, "nova-whead-bot")
       + `<span class="nova-whead-txt"><strong>Nova</strong><span>Your AI assistant</span></span>`
       + `<a class="nova-wicon" href="#/assistant" id="novaWFull" title="Open full assistant" aria-label="Open full assistant">`
       + `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></a>`
@@ -2999,10 +3143,11 @@ function wireDnsHostGuide(prefix, domain) {
       + `<textarea id="novaWText" rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>`
       + `<button class="nova-wsend" type="submit" aria-label="Send">` + wic("send") + `</button></form></section>`;
     document.body.appendChild(w);
+    furPaint(w); window.NovaFur.wire();
 
     const $w = (s) => w.querySelector(s);
     const stream = $w("#novaWStream"), input = $w("#novaWText");
-    const intro = `<div class="nova-wintro">` + MINI
+    const intro = `<div class="nova-wintro">` + bot(72)
       + `<p>Hi! I'm <strong>Nova</strong>. Ask me to find contacts, build a list or campaign, draft emails — I'll do it. I'll check before anything destructive.</p></div>`;
 
     function toggle(openIt) {
@@ -3039,6 +3184,7 @@ function wireDnsHostGuide(prefix, domain) {
 
     function paint() {
       stream.innerHTML = (messages.length ? "" : intro) + messages.map((m) => {
+        if (m.kind === "summary") return novaSummaryHtml(m);
         const who = m.role === "user" ? "me" : "nova";
         const intent = (who === "nova" && m.intent)
           ? `<div class="nova-intent">${fmtNova(m.intent)}</div>` : "";
@@ -3056,6 +3202,7 @@ function wireDnsHostGuide(prefix, domain) {
           else if (a.type === "find_people") { location.hash = `#/company/${a.company_id}`; toggle(false); }
         });
       });
+      furPaint(stream);
       stream.scrollTop = stream.scrollHeight;
     }
 

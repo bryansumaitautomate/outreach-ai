@@ -1571,6 +1571,39 @@ class AssistantApiTest(ServerTestBase):
         self.assertEqual(camp["status"], "active")
         self.assertEqual(camp["from_email"], "hi@acme.com")
 
+    def test_long_chat_is_compacted_into_summary(self):
+        from unittest.mock import patch
+        from outreach import assistant
+        path = "/api/assistant/threads"
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.assistant.respond", return_value={
+                    "reply": "ok", "actions": []}) as respond, \
+                patch("outreach.assistant.COMPACT_MAX_MESSAGES", 6), \
+                patch("outreach.assistant.COMPACT_KEEP", 4), \
+                patch("outreach.drafter.complete_json",
+                      return_value={"summary": "They asked four things."}):
+            status, chat, _, _ = self.post(
+                path, {"workspace": "member@example.com", "text": "q0"})
+            url = f"{path}/{chat['id']}"
+            for i in range(1, 4):
+                status, chat, _, _ = self.post(url, {
+                    "workspace": "member@example.com", "text": f"q{i}",
+                    "length": len(chat["messages"])})
+                self.assertEqual(status, 200, chat)
+            # 8 messages > limit of 6 → summary + the 4 most recent.
+            msgs = chat["messages"]
+            self.assertEqual(msgs[0]["kind"], assistant.SUMMARY_KIND)
+            self.assertEqual(msgs[0]["content"], "They asked four things.")
+            self.assertEqual([m["content"] for m in msgs[1:]], ["q2", "ok", "q3", "ok"])
+            self.assertEqual(self.get(url)[1]["messages"], msgs)
+            # The chat carries on from the compacted state, summary included.
+            status, chat, _, _ = self.post(url, {
+                "workspace": "member@example.com", "text": "q4", "length": len(msgs)})
+            self.assertEqual(status, 200, chat)
+            relayed = respond.call_args.args[1]
+            self.assertEqual(relayed[0].get("kind"), assistant.SUMMARY_KIND)
+            self.assertEqual(relayed[-1]["content"], "q4")
+
     def test_dropped_action_is_surfaced(self):
         from unittest.mock import patch
         path = "/api/assistant/threads"

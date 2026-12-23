@@ -1057,7 +1057,7 @@ def assistant_threads(conn, user_id, method, thread_id, body):
         title = " ".join(text.split())[:72]
     messages.append({"role": "user", "content": text})
     start = monotonic()
-    _, result = assistant_chat(conn, {}, {"messages": messages[-20:]})
+    _, result = assistant_chat(conn, {}, {"messages": messages})
     # Nova carries out its actions itself (it asks in chat before anything
     # destructive/outbound). Only navigation comes back as a UI link.
     notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
@@ -1074,6 +1074,10 @@ def assistant_threads(conn, user_id, method, thread_id, body):
                      "intent": result.get("intent"), "steps": result.get("steps") or [],
                      "actions": nav_actions,
                      "secs": max(1, round(monotonic() - start))})
+    # Long chat? Fold the older turns into a summary so the conversation can
+    # go on indefinitely without Nova losing the thread.
+    from . import assistant as _assistant
+    messages = _assistant.compact(conn, messages)
 
     data = json.dumps(messages)
     updated = datetime.now(timezone.utc).isoformat()
@@ -1101,13 +1105,17 @@ def assistant_chat(conn, params, body):
     if not isinstance(msgs, list) or not msgs:
         raise ApiError(400, "'messages' must be a non-empty list")
     clean = []
-    for msg in msgs[-20:]:
+    for msg in msgs[-40:]:
         if not isinstance(msg, dict):
             continue
         role = "user" if msg.get("role") == "user" else "assistant"
         content = str(msg.get("content") or "")[:4000]
-        if content.strip():
-            clean.append({"role": role, "content": content})
+        if not content.strip():
+            continue
+        item = {"role": role, "content": content}
+        if msg.get("kind") == assistant.SUMMARY_KIND and role == "assistant":
+            item["kind"] = assistant.SUMMARY_KIND     # compaction summary
+        clean.append(item)
     if not clean:
         raise ApiError(400, "no message content")
     if not drafter.is_enabled(conn):

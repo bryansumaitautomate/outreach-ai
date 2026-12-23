@@ -4131,6 +4131,73 @@ class ProviderSendPathTest(unittest.TestCase):
         self.assertEqual(captured["mid"], 7)
 
 
+class NovaCompactionTest(unittest.TestCase):
+    """Long chats fold their older turns into one rolling summary message."""
+
+    def _msgs(self, n):
+        return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
+                for i in range(n)]
+
+    def test_short_chat_untouched(self):
+        from outreach import assistant
+        msgs = self._msgs(10)
+        self.assertFalse(assistant.needs_compaction(msgs))
+        self.assertIs(assistant.compact(None, msgs), msgs)
+
+    def test_compacts_past_message_limit_and_keeps_recent(self):
+        from outreach import assistant
+        msgs = self._msgs(assistant.COMPACT_MAX_MESSAGES + 2)
+        seen = {}
+
+        def client(system, prompt):
+            seen["prompt"] = prompt
+            return '{"summary": "User built the VIPs list."}'
+        out = assistant.compact(None, msgs, client=client)
+        self.assertEqual(out[0]["kind"], assistant.SUMMARY_KIND)
+        self.assertEqual(out[0]["content"], "User built the VIPs list.")
+        self.assertEqual(out[1:], msgs[-assistant.COMPACT_KEEP:])
+        self.assertEqual(out[1]["role"], "user")
+        self.assertEqual(out[0]["compacted"], len(msgs) - assistant.COMPACT_KEEP)
+        self.assertIn("m0", seen["prompt"])
+        self.assertNotIn(msgs[-1]["content"] + "\n", seen["prompt"] + "\n")
+        self.assertFalse(assistant.needs_compaction(out))
+
+    def test_compacts_on_size_and_rolls_previous_summary(self):
+        from outreach import assistant
+        msgs = [{"role": "assistant", "kind": assistant.SUMMARY_KIND,
+                 "content": "OLD-SUMMARY", "compacted": 30}]
+        msgs += [{"role": "user" if i % 2 == 0 else "assistant", "content": "x" * 2000}
+                 for i in range(12)]
+        seen = {}
+
+        def client(system, prompt):
+            seen["prompt"] = prompt
+            return '{"summary": "rolled"}'
+        out = assistant.compact(None, msgs, client=client)
+        self.assertIn("OLD-SUMMARY", seen["prompt"])
+        self.assertEqual(sum(1 for m in out if m.get("kind") == assistant.SUMMARY_KIND), 1)
+        self.assertEqual(out[0]["compacted"], 30 + 12 - assistant.COMPACT_KEEP)
+
+    def test_model_failure_falls_back_without_blocking(self):
+        from outreach import assistant
+
+        def client(system, prompt):
+            raise RuntimeError("provider down")
+        msgs = self._msgs(assistant.COMPACT_MAX_MESSAGES + 4)
+        out = assistant.compact(None, msgs, client=client)
+        self.assertEqual(out[0]["kind"], assistant.SUMMARY_KIND)
+        self.assertIn("User: m0", out[0]["content"])
+
+    def test_history_leads_with_summary(self):
+        from outreach import assistant
+        h = assistant._history([
+            {"role": "assistant", "kind": assistant.SUMMARY_KIND, "content": "S!"},
+            {"role": "user", "content": "next"}])
+        self.assertIn("S!", h)
+        self.assertLess(h.index("S!"), h.index("User: next"))
+        self.assertNotIn("Nova: S!", h)
+
+
 class NovaActionValidationTest(unittest.TestCase):
     """Nova's action validator — IDs are checked against the snapshot, but a list
     can also be referenced by name so a just-created list works in the same turn."""

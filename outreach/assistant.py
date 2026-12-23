@@ -224,12 +224,103 @@ def _sending_identities(conn):
     return senders, domains
 
 
-def _history(messages: list) -> str:
-    """Serialize recent conversation turns for the prompt (last 12)."""
-    out = []
-    for msg in (messages or [])[-12:]:
-        if not isinstance(msg, dict):
+# --- conversation compaction ------------------------------------------------
+# A chat never silently loses its beginning: once it grows past the limit, the
+# older turns are folded into one summary message and only the recent turns are
+# kept verbatim. The summary rides along at the top of every later prompt.
+COMPACT_MAX_MESSAGES = 24     # live (non-summary) messages before compacting
+COMPACT_MAX_CHARS = 16000     # ...or this much text, whichever comes first
+COMPACT_KEEP = 8              # recent messages kept word-for-word
+SUMMARY_KIND = "summary"
+
+_COMPACT_SYSTEM = (
+    "You compress a conversation between a user and Nova, an assistant inside "
+    "an email-outreach app. Write a dense summary that lets Nova continue "
+    "seamlessly: what the user wants, decisions and preferences they stated, "
+    "everything Nova actually did (exact names of lists, campaigns, contacts, "
+    "sender addresses, counts reported), and anything still pending or awaiting "
+    "the user's confirmation. Keep exact names verbatim. No preamble. "
+    'Reply with JSON: {"summary": "..."} (max ~250 words).'
+)
+
+
+def _is_summary(msg) -> bool:
+    return isinstance(msg, dict) and msg.get("kind") == SUMMARY_KIND
+
+
+def needs_compaction(messages: list) -> bool:
+    live = [m for m in (messages or []) if isinstance(m, dict) and not _is_summary(m)]
+    if len(live) <= COMPACT_KEEP:
+        return False
+    chars = sum(len(str(m.get("content") or "")) for m in live)
+    return len(live) > COMPACT_MAX_MESSAGES or chars > COMPACT_MAX_CHARS
+
+
+def _fallback_summary(old: list) -> str:
+    """Model-free digest, used when the summarising call fails — compaction
+    must never block a chat."""
+    lines = []
+    for m in old:
+        text = " ".join(str(m.get("content") or "").split())
+        if not text:
             continue
+        if _is_summary(m):
+            lines.append(text[:1200])
+        else:
+            who = "User" if m.get("role") == "user" else "Nova"
+            lines.append(f"{who}: {text[:160]}")
+    return "\n".join(lines)[-3000:]
+
+
+def compact(conn, messages: list, client=None) -> list:
+    """Fold everything but the last COMPACT_KEEP messages into one summary
+    message (rolling: an earlier summary is folded in too). Returns the new
+    message list; returns ``messages`` unchanged when there's nothing to do."""
+    if not needs_compaction(messages):
+        return messages
+    keep = messages[-COMPACT_KEEP:]
+    # Don't start the kept tail on Nova's half of an exchange.
+    while len(keep) > 2 and keep[0].get("role") != "user":
+        keep = keep[1:]
+    old = messages[:len(messages) - len(keep)]
+    transcript = []
+    for m in old:
+        text = str(m.get("content") or "").strip()
+        if not text:
+            continue
+        if _is_summary(m):
+            transcript.append("Summary of even earlier conversation: " + text[:3000])
+        else:
+            who = "User" if m.get("role") == "user" else "Nova"
+            transcript.append(f"{who}: {text[:1500]}")
+    summary = ""
+    try:
+        raw = drafter.complete_json(conn, _COMPACT_SYSTEM,
+                                    "Conversation to compress:\n" + "\n".join(transcript),
+                                    client=client)
+        if isinstance(raw, dict):
+            summary = str(raw.get("summary") or "").strip()[:3000]
+    except Exception:
+        summary = ""
+    if not summary:
+        summary = _fallback_summary(old)
+    count = sum(int(m.get("compacted") or 0) if _is_summary(m) else 1 for m in old)
+    return [{"role": "assistant", "kind": SUMMARY_KIND, "content": summary,
+             "compacted": count}] + keep
+
+
+def _history(messages: list) -> str:
+    """Serialize the conversation for the prompt: the compaction summary (if
+    any) followed by the recent turns. Compaction keeps the list short, so
+    nothing between the summary and now is dropped."""
+    out = []
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    summary = next((m for m in msgs if _is_summary(m)), None)
+    if summary and str(summary.get("content") or "").strip():
+        out.append("Summary of the earlier conversation (older messages were "
+                   "compacted):\n" + str(summary["content"]).strip()[:3000] + "\n")
+    live = [m for m in msgs if not _is_summary(m)]
+    for msg in live[-(COMPACT_MAX_MESSAGES + 2):]:
         role = "User" if msg.get("role") == "user" else "Nova"
         content = str(msg.get("content") or "").strip()
         if content:

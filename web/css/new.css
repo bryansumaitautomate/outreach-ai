@@ -228,8 +228,9 @@ body[data-ui="new"] .nova-mascot:hover {
     radial-gradient(120% 90% at 50% 0%, rgba(143,131,255,.28), transparent 72%);
   border-color: rgba(143,131,255,.35);
 }
-body[data-ui="new"] .nova-mascot:hover .nova-bot-float { animation-duration: 1.4s; }
-body[data-ui="new"] .nova-bot { width: 108px; height: 108px; overflow: visible; filter: drop-shadow(0 6px 10px rgba(74,44,194,.28)); }
+body[data-ui="new"] .nova-mascot:hover .nova-bot-float,
+body[data-ui="new"] .nova-fab:hover .nova-bot-float { animation-duration: 1.4s; }
+body[data-ui="new"] .nova-mascot .nova-bot { width: 112px; height: 112px; margin: -4px 0 -2px; }
 body[data-ui="new"] .nova-mascot-name {
   font-weight: 800; font-size: 15px; color: var(--w-ink);
   background: linear-gradient(135deg, #8f83ff, #5a46d6);
@@ -252,20 +253,54 @@ body[data-ui="new"] .nova-mascot-bubble::after {
 }
 body[data-theme="dark"] .nova-mascot-bubble { background: #1b1e3a; color: #c9c0ff; }
 
-/* --- movement — the fuzzy blob gently breathes; its eyes track you --- */
-.nova-bot-float { animation: novaFloat 3.4s ease-in-out infinite; transform-origin: 100px 110px; }
+/* --- the mascot itself: a fur canvas + an eye layer, floating over a shadow --- */
+.nova-bot { position: relative; display: block; flex: none; width: 64px; height: 64px; }
+.nova-bot-float {
+  position: absolute; inset: 0; display: block; transform-origin: 50% 58%;
+  animation: novaFloat 3.4s ease-in-out infinite;
+  filter: drop-shadow(0 5px 7px rgba(44,22,140,.26));
+}
+.nova-fur, .nova-face { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+/* Before the canvas paints (or without canvas), a plain soft blob stands in. */
+.nova-fur:not([data-done]) {
+  background: radial-gradient(circle at 38% 30%, #a48bff, #5a38d8 62%, #2f178f);
+  border-radius: 46% 46% 50% 50% / 40% 40% 60% 60%; transform: scale(.62);
+}
+.nova-face { overflow: visible; filter: drop-shadow(0 1.2px 1px rgba(22,8,80,.5)); }
 .nova-eyes {
   transform: translate(var(--nova-ex, 0px), var(--nova-ey, 0px));
   transition: transform .22s cubic-bezier(.22,.7,.3,1);
 }
-.nova-eyes-inner { animation: novaBlink 4.6s ease-in-out infinite; transform-origin: 100px 108px; }
-.nova-bot-shadow { fill: rgba(74,44,194,.18); animation: novaShadow 3.4s ease-in-out infinite; transform-origin: 100px 184px; }
-@keyframes novaFloat { 0%,100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-6px) scale(1.015); } }
+.nova-eyes-inner { animation: novaBlink 4.6s ease-in-out infinite; transform-origin: 100px 99px; }
+.nova-bot-shadow {
+  position: absolute; left: 24%; right: 24%; bottom: 2%; height: 9%; border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(44,22,140,.32), rgba(44,22,140,0));
+  animation: novaShadow 3.4s ease-in-out infinite;
+}
+@keyframes novaFloat { 0%,100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-3.5%) scale(1.015); } }
 @keyframes novaBlink { 0%,93%,100% { transform: scaleY(1); } 96.5% { transform: scaleY(.08); } }
-@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: .55; } 50% { transform: scaleX(.84); opacity: .4; } }
+@keyframes novaShadow { 0%,100% { transform: scaleX(1); opacity: 1; } 50% { transform: scaleX(.82); opacity: .7; } }
 @keyframes novaBubble { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 @media (prefers-reduced-motion: reduce) {
   .nova-bot-float, .nova-eyes-inner, .nova-bot-shadow, .nova-mascot-bubble { animation: none !important; }
+}
+.nova-intro .nova-intro-bot { width: 120px; height: 120px; margin: 0 auto; }
+
+/* Compaction marker — older turns of a long chat, folded into a summary. */
+.nova-compact { align-self: stretch; font-size: 12px; color: var(--w-ink-3); }
+.nova-compact summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px;
+  user-select: none;
+}
+.nova-compact summary::-webkit-details-marker { display: none; }
+.nova-compact summary::before, .nova-compact summary::after {
+  content: ""; flex: 1; height: 1px; background: var(--w-line);
+}
+.nova-compact summary span { padding: 3px 10px; border: 1px solid var(--w-line); border-radius: 99px; }
+.nova-compact summary:hover span { color: var(--w-ink-2); border-color: var(--w-ink-3); }
+.nova-compact-body {
+  margin-top: 8px; padding: 10px 12px; border: 1px dashed var(--w-line); border-radius: 12px;
+  font-size: 12.5px; line-height: 1.5; color: var(--w-ink-2);
 }
 
 /* Collapse / expand control pinned at the bottom of the rail. */
@@ -291,7 +326,7 @@ body[data-ui="new"] .nav-collapse .ic { width: 20px; height: 20px; transition: t
   body[data-ui="new"].nav-collapsed .nova-mascot-name,
   body[data-ui="new"].nav-collapsed .nova-mascot-sub,
   body[data-ui="new"].nav-collapsed .nova-mascot-bubble { display: none; }
-  body[data-ui="new"].nav-collapsed .nova-bot { width: 46px; height: 46px; }
+  body[data-ui="new"].nav-collapsed .nova-mascot .nova-bot { width: 48px; height: 48px; margin: 0; }
   body[data-ui="new"].nav-collapsed .ws-switch { display: none !important; }
   body[data-ui="new"].nav-collapsed .nav-collapse { justify-content: center; font-size: 0; padding: 10px; }
   /* A small count dot still shows on the Review item when collapsed. */
@@ -1117,24 +1152,18 @@ body[data-ui="new"] .sk {
 body[data-ui="new"] .nova-widget { position: fixed; right: 20px; bottom: 20px; z-index: 1200; }
 body[data-ui="new"] .nova-widget.hidden { display: none; }
 body[data-ui="new"] .nova-fab {
-  width: 60px; height: 60px; border-radius: 50%; border: 0; cursor: pointer;
-  background: linear-gradient(135deg, #8a74ff, #5a38d8);
-  box-shadow: 0 10px 26px rgba(74,44,194,.42); position: relative; padding: 0;
-  display: grid; place-items: center; transition: transform .16s ease, box-shadow .16s ease;
-  animation: novaFabIn .3s ease both;
+  width: 76px; height: 76px; border: 0; padding: 0; background: none; cursor: pointer;
+  display: block; border-radius: 50%; transition: transform .18s cubic-bezier(.3,1.4,.5,1);
+  animation: novaFabIn .35s cubic-bezier(.3,1.4,.5,1) both; -webkit-tap-highlight-color: transparent;
 }
-body[data-ui="new"] .nova-fab:hover { transform: translateY(-2px) scale(1.05); box-shadow: 0 14px 32px rgba(74,44,194,.5); }
-body[data-ui="new"] .nova-fab-bot { width: 44px; height: 44px; filter: drop-shadow(0 2px 3px rgba(0,0,0,.18)); }
-body[data-ui="new"] .nova-fab-dot {
-  position: absolute; top: 4px; right: 4px; width: 13px; height: 13px; border-radius: 50%;
-  background: #35e0a0; border: 2.5px solid #fff; animation: novaPing 2s ease-in-out infinite;
-}
-body[data-ui="new"] .nova-widget.open .nova-fab { transform: scale(.9); opacity: .75; }
+body[data-ui="new"] .nova-fab .nova-bot { width: 76px; height: 76px; }
+body[data-ui="new"] .nova-fab:hover { transform: translateY(-3px) scale(1.08); }
+body[data-ui="new"] .nova-fab:active { transform: scale(.94); }
+body[data-ui="new"] .nova-fab:focus-visible { outline: 2px solid #8a74ff; outline-offset: 2px; }
 @keyframes novaFabIn { from { transform: scale(0); } to { transform: scale(1); } }
-@keyframes novaPing { 0%,100% { box-shadow: 0 0 0 0 rgba(53,224,160,.5); } 70% { box-shadow: 0 0 0 7px rgba(53,224,160,0); } }
 
 body[data-ui="new"] .nova-widget-panel {
-  position: absolute; right: 0; bottom: 74px;
+  position: absolute; right: 0; bottom: 86px;
   width: min(380px, calc(100vw - 32px)); height: min(600px, calc(100vh - 120px));
   background: var(--w-surface, #fff); border: 1px solid var(--w-line); border-radius: 20px;
   box-shadow: 0 24px 60px rgba(30,20,70,.3); display: flex; flex-direction: column;
@@ -1144,18 +1173,17 @@ body[data-ui="new"] .nova-widget-panel[hidden] { display: none; }
 @keyframes novaPanelIn { from { transform: translateY(10px) scale(.96); opacity: 0; } to { transform: none; opacity: 1; } }
 body[data-ui="new"] .nova-whead {
   display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 14px;
-  background: linear-gradient(135deg, #7c63f5, #5a38d8); color: #fff;
+  background: var(--w-surface, #fff); color: var(--w-ink); border-bottom: 1px solid var(--w-line);
 }
-body[data-ui="new"] .nova-whead-bot { width: 34px; height: 34px; display: grid; place-items: center; }
-body[data-ui="new"] .nova-whead-bot .nova-fab-bot { width: 34px; height: 34px; }
+body[data-ui="new"] .nova-whead-bot { width: 40px; height: 40px; margin: -4px 0; }
 body[data-ui="new"] .nova-whead-txt { display: flex; flex-direction: column; line-height: 1.15; margin-right: auto; }
 body[data-ui="new"] .nova-whead-txt strong { font-size: 15px; }
-body[data-ui="new"] .nova-whead-txt span { font-size: 11px; opacity: .85; }
+body[data-ui="new"] .nova-whead-txt span { font-size: 11px; color: var(--w-ink-3); }
 body[data-ui="new"] .nova-wicon {
-  width: 32px; height: 32px; border: 0; background: rgba(255,255,255,.16); color: #fff;
+  width: 32px; height: 32px; border: 0; background: none; color: var(--w-ink-2);
   border-radius: 9px; display: grid; place-items: center; cursor: pointer; text-decoration: none;
 }
-body[data-ui="new"] .nova-wicon:hover { background: rgba(255,255,255,.28); }
+body[data-ui="new"] .nova-wicon:hover { background: var(--w-line-2); color: var(--w-ink); }
 body[data-ui="new"] .nova-wicon .ic { width: 17px; height: 17px; }
 body[data-ui="new"] .nova-wstream {
   flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
@@ -1165,7 +1193,7 @@ body[data-ui="new"] .nova-wintro {
   text-align: center; color: var(--w-ink-2); padding: 18px 10px; display: flex;
   flex-direction: column; align-items: center; gap: 10px;
 }
-body[data-ui="new"] .nova-wintro .nova-fab-bot { width: 64px; height: 64px; }
+body[data-ui="new"] .nova-wintro .nova-bot { width: 72px; height: 72px; }
 body[data-ui="new"] .nova-wintro p { font-size: 13px; line-height: 1.5; margin: 0; }
 body[data-ui="new"] .nova-wloading { color: var(--w-ink-3); font-size: 13px; text-align: center; padding: 20px; }
 body[data-ui="new"] .nova-wmsg { display: flex; max-width: 100%; }
@@ -1188,7 +1216,7 @@ body[data-ui="new"] .nova-winput {
 }
 body[data-ui="new"] .nova-winput textarea {
   flex: 1; resize: none; border: 1px solid var(--w-line); border-radius: 14px;
-  padding: 9px 12px; font: inherit; font-size: 13.5px; max-height: 120px; background: var(--w-bg);
+  padding: 9px 12px; font: inherit; font-size: 13.5px; height: 40px; min-height: 40px; max-height: 120px; background: var(--w-bg);
   color: var(--w-ink);
 }
 body[data-ui="new"] .nova-winput textarea:focus { outline: none; border-color: #8a74ff; }
@@ -1199,6 +1227,6 @@ body[data-ui="new"] .nova-wsend {
 body[data-ui="new"] .nova-wsend:disabled { opacity: .5; cursor: default; }
 body[data-ui="new"] .nova-wsend .ic { width: 17px; height: 17px; }
 @media (prefers-reduced-motion: reduce) {
-  body[data-ui="new"] .nova-fab-dot, body[data-ui="new"] .nova-fab,
+  body[data-ui="new"] .nova-fab,
   body[data-ui="new"] .nova-widget-panel { animation: none !important; }
 }
