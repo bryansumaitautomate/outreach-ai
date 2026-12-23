@@ -52,21 +52,33 @@
       <span class="nova-mascot-bubble" aria-hidden="true">Click me!</span>
       <svg class="nova-bot" viewBox="0 0 200 200" fill="none" aria-hidden="true">
         <defs>
-          <radialGradient id="novaBodyG" cx="40%" cy="30%" r="78%">
-            <stop offset="0" stop-color="#bcacff"/>
-            <stop offset="52%" stop-color="#7c5ef2"/>
-            <stop offset="100%" stop-color="#4a2cc2"/>
+          <radialGradient id="novaBodyG" cx="38%" cy="26%" r="82%">
+            <stop offset="0" stop-color="#c7b8ff"/>
+            <stop offset="34%" stop-color="#9a7bf6"/>
+            <stop offset="72%" stop-color="#6a45e6"/>
+            <stop offset="100%" stop-color="#3f23b4"/>
           </radialGradient>
-          <filter id="novaFur" x="-28%" y="-28%" width="156%" height="156%">
-            <feTurbulence type="fractalNoise" baseFrequency="0.74" numOctaves="2" seed="4" result="n"/>
-            <feDisplacementMap in="SourceGraphic" in2="n" scale="17" xChannelSelector="R" yChannelSelector="G"/>
+          <!-- fine, dense fur on the body -->
+          <filter id="novaFur" x="-30%" y="-30%" width="160%" height="160%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.92" numOctaves="3" seed="4" result="n"/>
+            <feDisplacementMap in="SourceGraphic" in2="n" scale="19" xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+          <!-- longer, softer strands behind, for a fluffy silhouette -->
+          <filter id="novaFurBack" x="-40%" y="-40%" width="180%" height="180%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.7" numOctaves="3" seed="9" result="n"/>
+            <feDisplacementMap in="SourceGraphic" in2="n" scale="30" xChannelSelector="R" yChannelSelector="G" result="d"/>
+            <feGaussianBlur in="d" stdDeviation="1.1"/>
           </filter>
         </defs>
         <ellipse class="nova-bot-shadow" cx="100" cy="184" rx="54" ry="9"/>
         <g class="nova-bot-float">
+          <g filter="url(#novaFurBack)" opacity="0.9">
+            <path d="${NOVA_TRI}" fill="#5a38d8"/>
+          </g>
           <g filter="url(#novaFur)">
             <path d="${NOVA_TRI}" fill="url(#novaBodyG)"/>
-            <ellipse cx="78" cy="78" rx="30" ry="20" fill="#fff" opacity="0.16"/>
+            <ellipse cx="76" cy="74" rx="32" ry="22" fill="#fff" opacity="0.2"/>
+            <ellipse cx="118" cy="138" rx="30" ry="24" fill="#2a157e" opacity="0.28"/>
           </g>
           <g class="nova-eyes" id="novaEyes">
             <g class="nova-eyes-inner">
@@ -2947,3 +2959,151 @@ function wireDnsHostGuide(prefix, domain) {
   });
   paint();
 }
+
+/* =====================================================================
+   Nova chat widget — a support-style launcher pinned to the bottom-right
+   that opens a compact Nova conversation on any page. Reuses the
+   /api/assistant/threads backend; Nova runs its own actions and confirms
+   destructive/outbound ones conversationally in chat, exactly as on the
+   full assistant page.
+   ===================================================================== */
+(function novaWidget() {
+  "use strict";
+  const MINI = `<svg class="nova-fab-bot" viewBox="0 0 200 200" aria-hidden="true">`
+    + `<defs><radialGradient id="novaMiniG" cx="38%" cy="28%" r="80%">`
+    + `<stop offset="0" stop-color="#c7b8ff"/><stop offset="100%" stop-color="#5a38d8"/>`
+    + `</radialGradient></defs>`
+    + `<path d="M61.2 99.1Q42 64 82.0 64.0L118.0 64.0Q158 64 138.8 99.1L119.2 134.9Q100 170 80.8 134.9Z" fill="url(#novaMiniG)"/>`
+    + `<rect x="83" y="96" width="11" height="25" rx="5.5" fill="#fff" transform="rotate(-8 88.5 108)"/>`
+    + `<rect x="106" y="96" width="11" height="25" rx="5.5" fill="#fff" transform="rotate(8 111.5 108)"/></svg>`;
+
+  let mounted = false, loaded = false, busy = false, thread = null, messages = [];
+
+  function mount() {
+    if (mounted) return;
+    if (typeof ME === "undefined" || !ME) return;      // only when signed in
+    mounted = true;
+    const w = document.createElement("div");
+    w.className = "nova-widget";
+    w.innerHTML =
+      `<button class="nova-fab" id="novaFab" type="button" aria-label="Chat with Nova">`
+      + MINI + `<span class="nova-fab-dot"></span></button>`
+      + `<section class="nova-widget-panel" id="novaWPanel" hidden aria-label="Nova chat">`
+      + `<header class="nova-whead"><span class="nova-whead-bot">` + MINI + `</span>`
+      + `<span class="nova-whead-txt"><strong>Nova</strong><span>Your AI assistant</span></span>`
+      + `<a class="nova-wicon" href="#/assistant" id="novaWFull" title="Open full assistant" aria-label="Open full assistant">`
+      + `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></a>`
+      + `<button class="nova-wicon" id="novaWClose" type="button" aria-label="Close">` + wic("x") + `</button></header>`
+      + `<div class="nova-wstream" id="novaWStream"></div>`
+      + `<form class="nova-winput" id="novaWForm" autocomplete="off">`
+      + `<textarea id="novaWText" rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>`
+      + `<button class="nova-wsend" type="submit" aria-label="Send">` + wic("send") + `</button></form></section>`;
+    document.body.appendChild(w);
+
+    const $w = (s) => w.querySelector(s);
+    const stream = $w("#novaWStream"), input = $w("#novaWText");
+    const intro = `<div class="nova-wintro">` + MINI
+      + `<p>Hi! I'm <strong>Nova</strong>. Ask me to find contacts, build a list or campaign, draft emails — I'll do it. I'll check before anything destructive.</p></div>`;
+
+    function toggle(openIt) {
+      const panel = $w("#novaWPanel");
+      const willOpen = (openIt == null) ? panel.hidden : openIt;
+      panel.hidden = !willOpen;
+      w.classList.toggle("open", willOpen);
+      if (willOpen) { if (!loaded) load(); setTimeout(() => input.focus(), 60); }
+    }
+    $w("#novaFab").addEventListener("click", () => toggle());
+    $w("#novaWClose").addEventListener("click", () => toggle(false));
+    $w("#novaWFull").addEventListener("click", () => toggle(false));
+    $w("#novaWForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const t = input.value.trim();
+      if (t && !busy) send(t);
+    });
+    input.addEventListener("input", () => {
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 120) + "px";
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault(); $w("#novaWForm").requestSubmit();
+      }
+    });
+    // Hide the launcher on the full assistant page (it would be redundant).
+    const syncRoute = () => w.classList.toggle("hidden",
+      (location.hash || "").indexOf("#/assistant") === 0);
+    window.addEventListener("hashchange", syncRoute);
+    syncRoute();
+
+    function lock(v) { busy = v; input.disabled = v; $w(".nova-wsend").disabled = v; }
+
+    function paint() {
+      stream.innerHTML = (messages.length ? "" : intro) + messages.map((m) => {
+        const who = m.role === "user" ? "me" : "nova";
+        const intent = (who === "nova" && m.intent)
+          ? `<div class="nova-intent">${fmtNova(m.intent)}</div>` : "";
+        const acts = (m === messages[messages.length - 1] && m.actions && m.actions.length)
+          ? `<div class="nova-acts">${m.actions.map((a, i) =>
+              `<button class="btn sm" data-wact="${i}">${esc(novaActLabel(a))}</button>`).join("")}</div>` : "";
+        return `<div class="nova-wmsg ${who}"><div class="nova-wbody">${intent}`
+             + `<div class="nova-text">${fmtNova(m.content)}</div>${acts}</div></div>`;
+      }).join("");
+      const last = messages[messages.length - 1];
+      if (last && last.actions) stream.querySelectorAll("[data-wact]").forEach((b) => {
+        const a = last.actions[parseInt(b.dataset.wact, 10)];
+        b.addEventListener("click", () => {
+          if (a.type === "navigate") { location.hash = a.href; toggle(false); }
+          else if (a.type === "find_people") { location.hash = `#/company/${a.company_id}`; toggle(false); }
+        });
+      });
+      stream.scrollTop = stream.scrollHeight;
+    }
+
+    async function load() {
+      loaded = true;
+      stream.innerHTML = `<div class="nova-wloading">Loading…</div>`;
+      try {
+        const r = await api("/api/assistant/threads");
+        const first = (r.threads || [])[0];
+        if (first) {
+          thread = first.id;
+          messages = (await api("/api/assistant/threads/" + first.id)).messages || [];
+        } else { thread = null; messages = []; }
+      } catch (e) { thread = null; messages = []; }
+      paint();
+    }
+
+    async function send(text) {
+      lock(true);
+      input.value = ""; input.style.height = "auto";
+      messages.push({ role: "user", content: text });
+      paint();
+      stream.insertAdjacentHTML("beforeend",
+        `<div class="nova-wmsg nova"><div class="nova-wbody"><div class="nova-typing">`
+        + `<span></span><span></span><span></span></div></div></div>`);
+      stream.scrollTop = stream.scrollHeight;
+      try {
+        const chat = await api(thread ? "/api/assistant/threads/" + thread : "/api/assistant/threads",
+          { body: { workspace: ME.workspace, length: messages.length - 1, text }, timeout: 90000 });
+        thread = chat.id;
+        messages = chat.messages || [];
+        if (typeof refreshReviewBadge === "function") refreshReviewBadge();
+      } catch (e) {
+        messages.pop(); input.value = text; toast(e.message, "bad");
+      } finally {
+        lock(false); paint();
+        if (w.classList.contains("open")) input.focus();
+      }
+    }
+  }
+
+  // Mount once the member is signed in. syncChrome runs on every navigation in
+  // the signed-in app, so wrapping it is a reliable hook; also retry on load.
+  if (window.OutreachUI && window.OutreachUI.syncChrome) {
+    const _sync = window.OutreachUI.syncChrome;
+    window.OutreachUI.syncChrome = function () { _sync.apply(this, arguments); mount(); };
+  }
+  window.addEventListener("hashchange", mount);
+  if (document.readyState !== "loading") setTimeout(mount, 400);
+  else document.addEventListener("DOMContentLoaded", () => setTimeout(mount, 400));
+})();
