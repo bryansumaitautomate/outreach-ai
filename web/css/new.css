@@ -10,6 +10,7 @@
 body[data-ui="new"] {
   --w-bg: #f6f7f9;
   --w-panel: #ffffff;
+  --w-surface: #ffffff;       /* floating surfaces (Nova chat widget) */
   --w-ink: #1b2330;
   --w-ink-2: #5b6676;
   --w-ink-3: #8a94a4;
@@ -1014,6 +1015,7 @@ body[data-ui="new"] .modal-head h3 { color: var(--w-ink); }
 body[data-ui="new"][data-theme="dark"] {
   --w-bg: #0f1420;
   --w-panel: #161c28;
+  --w-surface: #1a2130;       /* raised surface, sits above --w-bg/--w-panel */
   --w-ink: #e7ebf2;
   --w-ink-2: #9aa6b8;
   --w-ink-3: #6b7688;
