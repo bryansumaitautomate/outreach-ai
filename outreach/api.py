@@ -1612,6 +1612,45 @@ def message_draft(conn, params, body, message_id: int):
     return 200, {"message_id": message_id, "suggestion": suggestion}
 
 
+def message_delete(conn, params, body, message_id: int):
+    if not models.get_message(conn, message_id):
+        raise ApiError(404, "message not found")
+    try:
+        models.delete_message(conn, message_id)
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    return 200, {"ok": True}
+
+
+_BULK_ACTIONS = {"reject": models.reject_message, "restore": models.restore_message,
+                 "delete": models.delete_message}
+
+
+def messages_bulk(conn, params, body):
+    """Reject, restore or delete many drafts in one request. Each id is checked
+    against the acting member's scope and handled independently, so one draft
+    that can't be changed never blocks the rest; every failure is reported with
+    its reason."""
+    action = _BULK_ACTIONS.get(body.get("action"))
+    ids = body.get("ids")
+    if action is None:
+        raise ApiError(400, "'action' must be reject, restore or delete")
+    if (not isinstance(ids, list) or not ids or len(ids) > 5000
+            or not all(type(i) is int and i > 0 for i in ids)):
+        raise ApiError(400, "'ids' must be a list of 1-5000 message ids")
+    done, failed = [], []
+    for mid in dict.fromkeys(ids):
+        if not models.get_message(conn, mid):      # owner-scoped
+            failed.append({"id": mid, "reason": "message not found"})
+            continue
+        try:
+            action(conn, mid)
+            done.append(mid)
+        except ValueError as e:
+            failed.append({"id": mid, "reason": str(e)})
+    return 200, {"done": done, "failed": failed}
+
+
 def _message_action(conn, message_id: int, action: str, body: dict):
     msg = models.get_message(conn, message_id)
     if not msg:
@@ -1629,6 +1668,8 @@ def _message_action(conn, message_id: int, action: str, body: dict):
             models.approve_message(conn, message_id, rev, recipient)
         elif action == "reject":
             models.reject_message(conn, message_id)
+        elif action == "restore":
+            models.restore_message(conn, message_id)
         elif action == "replied":
             models.mark_replied(conn, message_id)
         elif action == "bounced":

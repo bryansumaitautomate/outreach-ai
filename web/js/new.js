@@ -2407,24 +2407,31 @@ function resultRow(cls, main, sub, action) {
    approve with revision+recipient binding; hold & report changed ones.
    ===================================================================== */
 NV.review = async (el) => {
-  const [mR, cR, mbR] = await Promise.all([
+  const [mR, skR, cR, mbR] = await Promise.all([
     api("/api/messages?status=pending_approval").catch(() => ({ messages: [] })),
+    api("/api/messages?status=skipped").catch(() => ({ messages: [] })),
     api("/api/campaigns").catch(() => ({ campaigns: [] })),
     api("/api/mailboxes").catch(() => ({ mailboxes: [] })),
   ]);
   const msgs = mR.messages || [];
+  const skipped = skR.messages || [];
   const campMap = {};
   (cR.campaigns || []).forEach((c) => { campMap[c.id] = c; });
   const verified = (mbR.mailboxes || []).find((m) => m.smtp_verified_at);
   const canLive = !!verified;
 
-  if (!msgs.length) {
-    el.innerHTML = wrap(wHead("Review queue", "Every draft waits here for your approval.") +
-      `<div class="w-panel">${emptyState("review", "Nothing to review",
-        "When you create drafts in a campaign, they appear here. You’ll see the exact From, To, subject and body before approving.",
-        '<a class="btn primary" href="#/campaigns">Go to campaigns</a>')}</div>`);
+  const emptyHtml = `<div class="w-panel">${emptyState("review", "Nothing to review",
+    "When you create drafts in a campaign, they appear here. You’ll see the exact From, To, subject and body before approving.",
+    '<a class="btn primary" href="#/campaigns">Go to campaigns</a>')}</div>`;
+  if (!msgs.length && !skipped.length) {
+    el.innerHTML = wrap(wHead("Review queue", "Every draft waits here for your approval.") + emptyHtml);
     return;
   }
+  const who = (m) => `${m.first_name || ""} ${m.last_name || ""}`.trim() || (m.email || "").trim() || "(no name)";
+  // Only a first email can be deleted: a deleted follow-up would be re-created
+  // by the worker when it comes due, so follow-ups are rejected instead.
+  const delBtn = (m) => m.step_number > 1 ? ""
+    : `<button class="btn sm danger" data-rv="delete" data-mid="${m.id}" data-name="${esc(who(m))}">Delete</button>`;
 
   // Group by campaign.
   const groups = {};
@@ -2450,6 +2457,9 @@ NV.review = async (el) => {
           <div class="hdr"><span class="k">To</span><span class="v">${esc(to || "(no email on contact)")}</span></div>
           <div class="hdr"><span class="k">Subject</span><span class="v">${esc(m.subject || "")}</span></div>
           <div class="msgbody">${esc(m.body || "")}</div>
+        </div>
+        <div class="w-row" style="gap:8px;justify-content:flex-end;padding:10px 0 4px">
+          <button class="btn sm" data-rv="reject" data-mid="${m.id}">Reject</button>${delBtn(m)}
         </div></div></div>
       </div>`;
     }).join("");
@@ -2464,20 +2474,84 @@ NV.review = async (el) => {
     ? `<div class="w-li-sub">Approved emails are sent automatically from <strong>${esc(verified.from_name ? verified.from_name + " · " : "")}${esc(verified.from_email)}</strong> once their campaign is <strong>Active</strong> and the sending worker runs.</div>`
     : `<div class="w-li-sub">No verified mailbox yet — <a href="#/mailbox">connect one</a> so approved emails can be sent. Until then, sending runs as a simulation.</div>`;
 
-  el.innerHTML = wrap(`
-    ${wHead("Review queue", "Inspect each email, then approve. Approval binds to the exact wording and recipient you saw — nothing is sent here.")}
-    ${modeNote()}
+  // Rejected drafts stay visible so a reject can be undone. Drafts the app
+  // skipped itself (the person replied, bounced or opted out) are listed too;
+  // restoring those is refused by the server with the reason.
+  const SHOWN = 100;
+  const rejectedHtml = !skipped.length ? "" : `
+    <div class="w-sec"><h2>Rejected · ${skipped.length}</h2>
+      <div class="w-panel"><ul class="w-list">${skipped.slice(0, SHOWN).map((m) => `
+        <li class="w-li"><span class="w-grow"><span class="w-li-main">${esc(who(m))}</span>
+          <div class="w-li-sub">${esc(m.campaign_name || "Campaign")} · ${esc(m.subject || "(no subject)")}</div></span>
+          <button class="btn sm" data-rv="restore" data-mid="${m.id}">Restore</button>${delBtn(m)}</li>`).join("")}
+      </ul>${skipped.length > SHOWN ? `<div class="w-panel-body w-faint">Showing the ${SHOWN} most recent of ${skipped.length}.</div>` : ""}
+      </div>
+      <div class="w-hint" style="margin-top:6px">Rejected drafts are never sent, and those people aren’t drafted again in that campaign. Restore one to put it back in the queue.</div></div>`;
+
+  const queueHtml = !msgs.length ? emptyHtml : `
     <div class="w-panel"><div class="w-panel-body">
-      <div class="w-row wrap">
+      <div class="w-row wrap" style="gap:8px">
         <label class="w-row" style="gap:7px;font-size:13px"><input type="checkbox" class="w-ck" id="rvAll" checked> Select all</label>
         <span class="w-grow"></span>
+        <button class="btn" id="rvReject">Reject selected</button>
+        <button class="btn danger" id="rvDelete">Delete selected</button>
         <button class="btn primary" id="rvApprove">Approve <span id="rvN">${msgs.length}</span> selected</button>
       </div>
       ${senderLine}
       <div class="w-note" id="rvResult" hidden style="margin-top:14px"></div>
     </div></div>
-    ${groupHtml}
+    ${groupHtml}`;
+
+  el.innerHTML = wrap(`
+    ${wHead("Review queue", "Inspect each email, then approve, reject or delete. Approval binds to the exact wording and recipient you saw — nothing is sent here.")}
+    ${modeNote()}
+    ${queueHtml}
+    ${rejectedHtml}
   `);
+
+  // Reject / restore / delete all go through one bulk endpoint; each draft is
+  // handled independently and any that couldn't change come back with a reason.
+  const PAST = { reject: "rejected", restore: "restored", delete: "deleted" };
+  const actOn = async (action, ids) => {
+    try {
+      const r = await api("/api/messages/bulk", { body: { action, ids }, timeout: 60000 });
+      const n = (r.done || []).length, why = {};
+      (r.failed || []).forEach((f) => { why[f.reason] = (why[f.reason] || 0) + 1; });
+      const problems = Object.keys(why).map((k) => `${why[k]} not ${PAST[action]}: ${k}`).join(" · ");
+      toast([n ? `${n} ${PAST[action]}` : "", problems].filter(Boolean).join(" · ") || "Nothing changed",
+        n && !problems ? "ok" : "warn");
+      if (typeof refreshReviewBadge === "function") refreshReviewBadge();
+      navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  };
+  const confirmDelete = (n, name) => confirmDialog(
+    (n === 1 ? `Delete the draft to ${name}?` : `Delete ${n} drafts?`) +
+    " This can’t be undone. The contact stays, and can be drafted again later." +
+    (n > 1 ? "\nFollow-up drafts can’t be deleted; reject those instead." : ""),
+    { title: "Delete draft" + (n > 1 ? "s" : ""), confirmLabel: "Delete", danger: true });
+  $$("[data-rv]", el).forEach((b) => b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const action = b.dataset.rv, id = parseInt(b.dataset.mid, 10);
+    if (action === "delete" && !(await confirmDelete(1, b.dataset.name))) return;
+    b.disabled = true;
+    actOn(action, [id]);
+  }));
+  const selectedIds = () => $$(".w-draft", el).filter((d) => d.querySelector(".rv-ck").checked)
+    .map((d) => parseInt(d.dataset.mid, 10));
+  const bulkBtn = (sel, action, ask) => {
+    const btn = $(sel);
+    if (btn) btn.addEventListener("click", async () => {
+      const ids = selectedIds();
+      if (!ids.length) return toast("Select at least one draft", "bad");
+      if (!(await ask(ids.length))) return;
+      btn.disabled = true;
+      actOn(action, ids);
+    });
+  };
+  bulkBtn("#rvReject", "reject", (n) => n === 1 ? true : confirmDialog(
+    `Reject ${n} drafts? They won’t be sent, and those people won’t be drafted again in that campaign. You can restore them from the Rejected list.`,
+    { title: "Reject drafts", confirmLabel: "Reject" }));
+  bulkBtn("#rvDelete", "delete", (n) => confirmDelete(n, "this contact"));
 
   // expand/collapse a draft to inspect the exact email
   $$(".w-draft-head", el).forEach((h) => h.addEventListener("click", () => {
@@ -2485,7 +2559,7 @@ NV.review = async (el) => {
   }));
   const cks = () => $$(".rv-ck", el);
   const updateN = () => { const n = cks().filter((c) => c.checked).length; const t = $("#rvN"); if (t) t.textContent = n; };
-  $("#rvAll").addEventListener("change", (e) => { cks().forEach((c) => { c.checked = e.target.checked; }); updateN(); });
+  if ($("#rvAll")) $("#rvAll").addEventListener("change", (e) => { cks().forEach((c) => { c.checked = e.target.checked; }); updateN(); });
   cks().forEach((c) => c.addEventListener("change", updateN));
 
   // Approve only — never sends. Each approval binds to the exact revision +
@@ -2521,7 +2595,7 @@ NV.review = async (el) => {
     setTimeout(() => navigate(), 1600);   // reload the (now shorter) queue
   };
 
-  $("#rvApprove").addEventListener("click", runApprove);
+  if ($("#rvApprove")) $("#rvApprove").addEventListener("click", runApprove);
 };
 
 /* =====================================================================

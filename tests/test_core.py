@@ -1846,6 +1846,45 @@ class ModelsTest(unittest.TestCase):
             models.reject_message(self.conn, mid2)
         self.assertEqual(models.get_message(self.conn, mid2)["status"], "sent")
 
+    def test_restore_returns_rejected_draft_unapproved(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        self._approve(mid, email)
+        with self.assertRaises(ValueError):
+            models.restore_message(self.conn, mid)      # not rejected
+        models.reject_message(self.conn, mid)
+        models.restore_message(self.conn, mid)
+        m = models.get_message(self.conn, mid)
+        self.assertEqual((m["status"], m["approved_at"], m["revision"]),
+                         ("pending_approval", None, 2))
+        self.assertEqual(models.run_send_simulation(self.conn, camp)["sent"], 0)
+        # Someone on the do-not-email list can't be restored into the queue.
+        models.reject_message(self.conn, mid)
+        models.add_suppression(self.conn, email, "manual")
+        with self.assertRaises(ValueError):
+            models.restore_message(self.conn, mid)
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "skipped")
+
+    def test_delete_only_unsent_first_emails(self):
+        camp, mid, email = self._campaign_with_message(quiet_start="00:00",
+                                                       quiet_end="00:00")
+        models.delete_message(self.conn, mid)
+        self.assertIsNone(models.get_message(self.conn, mid))
+        with self.assertRaises(ValueError):
+            models.delete_message(self.conn, mid)
+        # The contact can be drafted again once the draft is gone.
+        self.assertEqual(models.generate_messages(self.conn, camp)["created"], 1)
+        again = models.list_messages(self.conn, campaign_id=camp)[0]
+        self._approve(again["id"], email)
+        models.run_send_simulation(self.conn, camp)
+        with self.assertRaises(ValueError):             # sent mail is history
+            models.delete_message(self.conn, again["id"])
+        self.assertEqual(models.get_message(self.conn, again["id"])["status"], "sent")
+        self.conn.execute("UPDATE messages SET status='pending_approval', step_number=2 "
+                          "WHERE id=?", (again["id"],))
+        with self.assertRaises(ValueError):             # follow-ups would come back
+            models.delete_message(self.conn, again["id"])
+
     def test_mark_replied_only_from_sent(self):
         camp, mid, email = self._campaign_with_message()
         with self.assertRaises(ValueError):

@@ -1094,6 +1094,70 @@ def reject_message(conn, message_id: int) -> None:
     log_event(conn, "message_skipped", entity=f"message:{message_id}")
 
 
+_UNSENT_STATUSES = "('pending_approval','approved','scheduled','skipped')"
+
+
+def restore_message(conn, message_id: int) -> None:
+    """Undo a reject: a skipped draft returns to the review queue.
+
+    It comes back unapproved at a new revision, so it can never ride on an old
+    approval. Refused when sending to this person is no longer appropriate
+    (they are suppressed, or already replied/bounced in this campaign) — those
+    drafts were skipped for a reason a click must not override."""
+    row = conn.execute(
+        "SELECT m.campaign_id, m.contact_id, m.status, ct.email FROM messages m "
+        "JOIN contacts ct ON ct.id=m.contact_id WHERE m.id=?", (message_id,)).fetchone()
+    if row is None:
+        raise ValueError("message not found")
+    if row["status"] != "skipped":
+        raise ValueError("only a rejected draft can be restored")
+    email = (row["email"] or "").strip().lower()
+    if email and scheduler.is_suppressed(email, *suppression_sets(conn)):
+        raise ValueError(f"{email} is on your do-not-email list")
+    if conn.execute(
+            "SELECT 1 FROM messages WHERE campaign_id=? AND contact_id=? "
+            "AND status IN ('replied','bounced') LIMIT 1",
+            (row["campaign_id"], row["contact_id"])).fetchone():
+        raise ValueError("this contact already replied or bounced in this campaign")
+    cur = conn.execute(
+        "UPDATE messages SET status='pending_approval', approved_at=NULL, "
+        "approved_recipient=NULL, scheduled_at=NULL, revision=revision+1, updated_at=? "
+        "WHERE id=? AND status='skipped'", (_now_iso(), message_id))
+    if cur.rowcount == 0:
+        conn.rollback()
+        raise ValueError("message changed — refresh and retry")
+    dbmod.safe_commit(conn)
+    log_event(conn, "message_restored", entity=f"message:{message_id}")
+    reopen_if_unfinished(conn, row["campaign_id"])
+
+
+def delete_message(conn, message_id: int) -> None:
+    """Permanently remove a draft that was never sent, so the contact can be
+    drafted afresh. Sent, replied and bounced messages are the record of what
+    actually happened and are never deletable. Follow-up drafts are refused
+    too: the worker re-creates a missing follow-up when it comes due, so
+    deleting one would silently bring it back — rejecting is what stops it."""
+    row = conn.execute(
+        "SELECT campaign_id, contact_id, step_number, status FROM messages WHERE id=?",
+        (message_id,)).fetchone()
+    if row is None:
+        raise ValueError("message not found")
+    if row["status"] not in ("pending_approval", "approved", "scheduled", "skipped"):
+        raise ValueError("already sent — it stays as part of your history")
+    if row["step_number"] > 1:
+        raise ValueError("follow-ups are re-created automatically — reject it instead")
+    cur = conn.execute(
+        "DELETE FROM messages WHERE id=? AND status IN " + _UNSENT_STATUSES,
+        (message_id,))
+    if cur.rowcount == 0:
+        conn.rollback()
+        raise ValueError("message changed — refresh and retry")
+    dbmod.safe_commit(conn)
+    log_event(conn, "message_deleted", entity=f"campaign:{row['campaign_id']}",
+              meta={"message_id": message_id, "contact_id": row["contact_id"],
+                    "was": row["status"]})
+
+
 def schedule_message(conn, message_id: int, when_iso: str,
                      expected_revision: int) -> None:
     """Atomically transition approved -> scheduled, bound to the revision.

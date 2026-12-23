@@ -1876,6 +1876,55 @@ class AssistantApiTest(ServerTestBase):
                    client_timezone="Not/AZone")
         self.assertIn("Y", [c["name"] for c in self.get("/api/campaigns")[1]["campaigns"]])
 
+    def test_review_bulk_reject_restore_delete(self):
+        ids, warm, cid = self._audience()
+        self._nova("draft", {"type": "create_first_step", "campaign_id": cid, "subject": "Hi",
+                             "body": "Hello {{first_name}}"},
+                   {"type": "generate_drafts", "campaign_id": cid})
+        bulk = lambda action, mids: self.post("/api/messages/bulk",
+                                              {"action": action, "ids": mids})
+        by = lambda: {m["contact_id"]: m for m in self._drafts(cid)}
+        a, b, c = (by()[i]["id"] for i in ids)
+        self.assertEqual(bulk("explode", [a])[0], 400)
+        self.assertEqual(bulk("reject", [])[0], 400)
+        self.assertEqual(bulk("reject", ["1"])[0], 400)
+        status, r, _, _ = bulk("reject", [a, b, a, 999999])
+        self.assertEqual((status, r["done"]), (200, [a, b]))
+        self.assertEqual(r["failed"], [{"id": 999999, "reason": "message not found"}])
+        self.assertEqual({m["status"] for m in by().values()}, {"skipped", "pending_approval"})
+        # Rejected people are not drafted again; restoring needs fresh approval.
+        self.assertIn("already has drafts", self._nova(
+            "create drafts for everyone", {"type": "generate_drafts", "campaign_id": cid}))
+        self.assertEqual(bulk("restore", [a, c])[1]["done"], [a])
+        self.assertEqual((by()[ids[0]]["status"], by()[ids[0]]["revision"]),
+                         ("pending_approval", 2))
+        self.assertEqual(self.post(f"/api/messages/{b}/restore", {})[0], 200)
+        # Delete removes unsent drafts only, and that person can be drafted again.
+        self.assertEqual(self.request("DELETE", f"/api/messages/{b}")[0], 200)
+        self.assertEqual(self.request("DELETE", f"/api/messages/{b}")[0], 404)
+        self.assertEqual(bulk("delete", [a])[1]["done"], [a])
+        self.assertEqual(set(by()), {ids[2]})
+        self.assertIn("Drafted 2 emails", self._nova(
+            "create drafts for everyone", {"type": "generate_drafts", "campaign_id": cid}))
+        self.post(f"/api/messages/{c}/approve", {"expected_revision": 1,
+                                                 "expected_recipient": "lee@x.io"})
+        self.request("PUT", f"/api/campaigns/{cid}", {"quiet_start": "00:00",
+                                                      "quiet_end": "00:00"})
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/simulate-send", {})[1]["sent"], 1)
+        status, r, _, _ = bulk("delete", [c])
+        self.assertEqual(r["done"], [])
+        self.assertIn("history", r["failed"][0]["reason"])
+        self.assertEqual(by()[ids[2]]["status"], "sent")
+        # Another account can't touch these drafts.
+        mine, other = self.cookie, by()[ids[0]]["id"]
+        _, _, headers, _ = self.post("/api/auth/register", {
+            "email": "other@example.com", "password": "test-password-123"})
+        self.cookie = self._cookie_from(headers)
+        self.assertEqual(bulk("delete", [other])[1]["done"], [])
+        self.assertEqual(self.request("DELETE", f"/api/messages/{other}")[0], 404)
+        self.cookie = mine
+        self.assertEqual(by()[ids[0]]["status"], "pending_approval")
+
     def test_nova_first_step_and_drafts_through_chat(self):
         from unittest.mock import patch
         cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]

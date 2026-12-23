@@ -72,6 +72,8 @@ ROUTES = [
     ("GET",    r"^/api/messages$", api.messages_list),
     ("GET",    r"^/api/messages/(?P<message_id>\d+)$", api.message_get),
     ("PUT",    r"^/api/messages/(?P<message_id>\d+)$", api.message_update),
+    ("DELETE", r"^/api/messages/(?P<message_id>\d+)$", api.message_delete),
+    ("POST",   r"^/api/messages/bulk$", api.messages_bulk),
     ("POST",   r"^/api/messages/(?P<message_id>\d+)/draft$", api.message_draft),
     ("GET",    r"^/api/ai/key$", api.ai_key_get),
     ("PUT",    r"^/api/ai/key$", api.ai_key_set),
@@ -96,7 +98,7 @@ ROUTES = [
     ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/verify-imap$", api.mailbox_verify_imap),
     ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/send-test$", api.mailbox_send_test),
     ("POST",   r"^/api/mailboxes/(?P<mailbox_id>\d+)/poll$", api.mailbox_poll),
-    ("POST",   r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$",
+    ("POST",   r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|restore|replied|bounced|schedule)$",
      None),  # handled specially below
     ("GET",    r"^/api/suppressions$", api.suppressions_list),
     ("POST",   r"^/api/suppressions$", api.suppressions_create),
@@ -583,7 +585,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Special-cased routes that need extra path parts.
-        m = re.match(r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|replied|bounced|schedule)$", path)
+        m = re.match(r"^/api/messages/(?P<id>\d+)/(?P<action>approve|reject|restore|replied|bounced|schedule)$", path)
         if m and self.command == "POST":
             status, payload = api._message_action(self.conn, int(m["id"]),
                                                   m["action"], body)
