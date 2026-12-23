@@ -515,6 +515,10 @@ body[data-ui="new"] .w-status.replied { background: var(--w-ok-soft); color: var
 body[data-ui="new"] .w-status.bounced { background: var(--w-bad-soft); color: var(--w-bad); }
 body[data-ui="new"] .w-status.paused { background: var(--w-info-soft); color: var(--w-ink-2); }
 body[data-ui="new"] .w-status.neutral { background: var(--w-line-2); color: var(--w-ink-2); }
+/* Completed campaigns: a terminal "done/archived" indigo, distinct from the
+   green used for Active/Sent so a finished campaign never reads as still live. */
+body[data-ui="new"] .w-status.completed { background: #ede9fe; color: #6d28d9; }
+body[data-ui="new"][data-theme="dark"] .w-status.completed { background: rgba(167, 139, 250, .18); color: #c4b5fd; }
 
 /* ---- next-action callout on Home (one clear primary task) ---- */
 body[data-ui="new"] .w-next {

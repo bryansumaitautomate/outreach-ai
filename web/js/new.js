@@ -1734,7 +1734,7 @@ function openPasswordModal(mb) {
 function campaignStatusPill(s) {
   if (s === "active") return '<span class="w-status sent">Active</span>';
   if (s === "paused") return '<span class="w-status paused">Paused</span>';
-  if (s === "completed") return '<span class="w-status replied">Completed</span>';
+  if (s === "completed") return '<span class="w-status completed">Completed</span>';
   return '<span class="w-status neutral">Draft</span>';
 }
 
