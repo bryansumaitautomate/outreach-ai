@@ -1,0 +1,51 @@
+# AGENTS.md
+
+Outreach: a multi-tenant cold-email app with Nova, an AI assistant. Python stdlib server, vanilla JS, no build step.
+Production is Vercel + Postgres (Supabase). Local runs and default tests use SQLite.
+
+## Commands
+
+```bash
+python3 run.py                              # http://127.0.0.1:8765
+python3 -W ignore -m unittest discover -s tests
+OUTREACH_TEST_PG="host=127.0.0.1 port=5432 user=postgres" python3 tests/pg_suite.py
+node --check web/js/new.js                  # after any JS edit
+```
+
+Run the Postgres suite after touching SQL, `db.py` or `pg.py`; SQLite passing does not prove production works.
+It needs `psycopg` and a scratch server, never one with real data.
+
+## Map
+
+- `outreach/server.py`: routes, auth gate. `api.py`: handlers. `models.py`: data and business rules.
+- `outreach/worker.py`: scheduled sending and reply polling (`POST /api/worker/run`, every 15 min from n8n).
+- `outreach/assistant.py`: Nova's prompt and action validation. Its actions run in `api._run_nova_action`.
+- `outreach/pg.py`: makes Postgres look like `sqlite3`. `api/index.py`: Vercel entry point.
+- `web/js/new.js`: the UI. `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
+
+## Rules that must hold
+
+- **Approval gate:** nothing sends without approval bound to that exact revision and recipient. Editing a draft clears it.
+- **No double sends:** live sends go through `models._transmit`, which claims the message before sending.
+- **Never fake a send:** when hosted with no working sender, hold the mail; don't mark it sent.
+- **Isolation:** scope every member-facing query with `models._scope()`. No actor (worker, tests) means unscoped.
+- **Suppression:** opt-outs and bounces always win. Rows with a NULL owner apply to every workspace.
+- **Time zones:** quiet hours use the campaign's own zone.
+- **Secrets:** stored encrypted through `secrets.py`; never log or return them.
+
+## Conventions
+
+- Write SQL in SQLite dialect with `?` placeholders; `pg.translate` converts it. No literal `%` or `?` in SQL text.
+- Schema changes go in three places: `schema.sql`, a new numbered step in `migrations.py`, and `schema_pg.sql`
+  (existing tables need an explicit, idempotent `ALTER`).
+- Never query once per contact; each query is a network trip. Use `db.insert_many` / `db.update_many`.
+- Tables without an `id` column must be listed in `pg._NO_ID_TABLES`.
+- Core code stays stdlib-only; optional packages are imported lazily.
+- Escape user data in HTML with `esc()`. Send long lists of requests in small batches.
+- Nova acts when a request has one sensible reading, and asks one question when it is ambiguous.
+- Add a test with every behaviour change.
+
+## Shipping
+
+Pushing `main` deploys to production. Branch, run the tests, fast-forward merge, push, then check the live site.
+Never commit `.env`, credentials or `data/`.

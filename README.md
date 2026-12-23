@@ -1,129 +1,83 @@
-# Outreach — local-first sales outreach workspace
+# Outreach
 
-A self-contained sales-outreach application built entirely on the Python
-standard library, SQLite, and a vanilla-JS single-page UI. **Zero
-dependencies** — nothing to install beyond Python 3.10+.
+A cold-email outreach app: find companies, organise contacts, draft sequences
+(by template or AI), approve every email, and send from your own mailbox or
+domain. **Nova**, the built-in assistant, can do most of it from chat.
 
-It is an independent, clean-room project: no third-party application code,
-CSS, charts, icons, illustrations, or data were copied. See
-[docs/PROVENANCE.md](docs/PROVENANCE.md) for the origin statement and
-[docs/ROADMAP.md](docs/ROADMAP.md) for what is not built yet.
+It is an independent, clean-room project; see
+[docs/PROVENANCE.md](docs/PROVENANCE.md). Contributors and coding agents should
+start with [AGENTS.md](AGENTS.md).
 
-## Run
+## Run locally
 
 ```bash
-python3 run.py            # serves http://127.0.0.1:8765 (loopback only)
+python3 run.py            # http://127.0.0.1:8765
 ```
 
-- The first run loads a **synthetic** sample dataset — but only if the
-  database is completely empty. Existing data is never deleted or
-  overwritten (enforced transactionally; tested).
-- The database lives at `data/outreach.db` (gitignored). Override with
-  `OUTREACH_DB=/path/to/db`, port with `OUTREACH_PORT`.
-- The server binds to `127.0.0.1` only. It validates `Host`/`Origin`
-  headers against the actual loopback address and bound port.
-- **Membership login:** all data endpoints require a signed-in member. On
-  a fresh database the UI offers to create the first account; further
-  members are added via the API while signed in (`POST /api/auth/register`).
-- **Hosting:** loopback-only is the default. A hosted mode
-  (`OUTREACH_PUBLIC=1`) relaxes the Host check and switches the CSRF guard
-  to strict same-origin; the repo is Vercel-ready (`vercel.json`,
-  `api/index.py`). Note that Vercel storage is ephemeral — durable hosting
-  needs a hosted database. See [docs/DEPLOY.md](docs/DEPLOY.md).
+Local use needs only Python 3.10+; data is kept in SQLite at `data/outreach.db`.
+An empty database is filled with synthetic sample data; existing data is never
+overwritten. Set `OUTREACH_DB` or `OUTREACH_PORT` to change the path or port.
+
+`pip install -r requirements.txt` adds the optional parts: `psycopg` (Postgres),
+`cryptography` (required to connect a mailbox, email provider or AI key) and
+`dnspython` (mail-server checks).
+
+## Features
+
+- **Prospecting:** company search on OpenStreetMap, contact lookup from company
+  websites, CSV import and export, contact lists.
+- **Campaigns:** multi-step sequences with `{{token}}` templates and follow-ups,
+  each with its own daily limit, time zone and quiet hours.
+- **Review:** approve, reject, restore or delete drafts, one at a time or in bulk.
+- **Sending:** through Resend or Postmark, or any SMTP mailbox (including
+  SendGrid, SES, Mailgun and others). Guided domain setup checks SPF, DKIM,
+  DMARC and MX.
+- **Replies and bounces:** read from a connected IMAP mailbox. A reply stops the
+  follow-ups; a hard bounce blocks the address.
+- **AI:** each member brings their own key. AI drafts still need approval.
+- **Workspaces:** each member's data is private; owners can add other members.
+
+## Sending safeguards
+
+- Nothing sends without approval of that exact wording and recipient. Editing a
+  draft clears its approval.
+- Opt-outs, bounces, quiet hours and daily limits are checked on every pass, and
+  live emails carry an unsubscribe link (only if `OUTREACH_PUBLIC_URL` is set).
+- Hosted, approved email waits until a sender is connected. Running locally with
+  no sender, a pass is a labelled simulation and nothing is transmitted.
+
+## Hosting
+
+Production runs on Vercel with Postgres (Supabase). Pushing `main` deploys. See
+[docs/DEPLOY.md](docs/DEPLOY.md) for hosting options. Main settings:
+
+| Variable | Purpose |
+|---|---|
+| `OUTREACH_PG_DSN` | Postgres connection. Without it, Vercel storage is temporary |
+| `OUTREACH_SECRET_KEY` | Signs unsubscribe links |
+| `OUTREACH_CRED_KEY` | Encrypts saved credentials; changing it means reconnecting them |
+| `OUTREACH_PUBLIC_URL` | The site's address. **Without it, emails have no unsubscribe link** |
+| `OUTREACH_WORKER_TOKEN` | Turns on `POST /api/worker/run` |
+| `OUTREACH_OPEN_SIGNUP` | `1` lets anyone register (the default on Vercel); `0` is invite-only |
+
+Scheduled sending needs something to call `POST /api/worker/run` regularly with
+the token in an `X-Worker-Token` header; `ops/n8n` has a workflow for that. On an
+always-on server, use `python3 -m outreach.worker --loop` instead.
 
 ## Test
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -W ignore -m unittest discover -s tests      # SQLite
+OUTREACH_TEST_PG="host=127.0.0.1 port=5432 user=postgres" \
+    python3 tests/pg_suite.py                        # the same tests on Postgres
 ```
 
-160 tests, all local and synthetic: personalization tokens, email syntax
-checks, quiet-hours/daily-limit/suppression safeguards, timezone + DST
-schedule resolution (spring-forward gap and fall-back fold policy, plus
-in-zone quiet hours), offer previews (read-only render, token health),
-CSV import limits
-and duplicate handling (single-transaction imports), CSV formula-injection
-sanitization, seed atomicity
-(failure injection, concurrency, failed-lock retry, nesting rejection),
-schema migrations without data loss (and without fabricating approval
-evidence), the evidence-bound approval state model (revision/recipient
-binding, stale-review refusal, legacy fail-closed rows, recipient-change
-holds, conditional skip/bounce/reply transitions, race-resistant
-simulation marking), membership auth (scrypt hashing, session lifecycle,
-login lockout, 401 gating), member management (list/add/remove/unlock,
-self and last-member guards), per-member audit attribution,
-sending-domain validation, record
-templates and campaign sender sanity checks, and end-to-end server
-security (path traversal, Host/Origin,
-body limits, stored-XSS-as-data). Fixture databases are created in
-exclusive `mkdtemp` directories inside the workspace and removed on
-teardown; nothing outside is touched.
+The Postgres run needs a scratch server; never point it at real data.
 
-## Implemented (v0.1 vertical slice)
+## Known limits
 
-- **Prospecting lists** — companies with signal tags; search + industry/signal filters.
-- **Contacts** — CRUD, company links, syntax-only email checks with visible labels.
-- **CSV import/export** — header synonyms, created-vs-updated duplicate
-  reporting, row/field limits, formula-injection-safe export (leading
-  `=` `+` `-` `@` escaped with `'`).
-- **Campaigns** — editable multi-step sequences with `{{token}}`
-  templates; missing tokens fall back to neutral text and flag the draft
-  for review.
-- **Review queue** — approval-by-default: drafts start in "needs
-  approval"; per-draft edit/approve/schedule/skip. Approval binds to the
-  content revision AND recipient the reviewer saw; editing clears
-  approval (changed content never inherits it); stale reviews get a 409
-  refresh prompt; legacy/evidence-less rows are held fail-closed until
-  re-approved.
-- **Safeguards** — suppression list (email or domain) enforced at
-  generation and dispatch; quiet hours (judged in the campaign's stored
-  IANA timezone); per-campaign daily limits;
-  bounce handling bound to the dispatched recipient, atomic with its
-  suppression and same-recipient sibling skips; a recipient change after
-  approval holds dispatch. Enforced on every dispatch pass.
-- **Simulated dispatch** — clearly labeled pass that runs the full safety
-  pipeline and updates statuses locally.
-- **Dashboard** — metric row, message pipeline, 14-day activity bars,
-  upcoming meetings, recent activity — all from local data only.
-- **Sending domain** — save your email/sending domains; SPF/DKIM/DMARC
-  record templates and a manual checklist. Guidance only: no DNS lookups,
-  nothing verified (labeled as such in the UI).
-- **Membership login** — member accounts with scrypt-hashed passwords,
-  HttpOnly SameSite=Strict session cookies (DB stores only token hashes),
-  login throttling (5 failures → 15-minute lock), and a session gate on
-  every data endpoint. First account is created open; later members are
-  added by signed-in members. Single-machine membership — not a hardened
-  multi-tenant identity system.
-- **Usability** — responsive dark UI, keyboard-focus states, empty states,
-  inline disclaimers; icons and charts are original inline SVG.
-
-## Honest limits (labeled in the UI too)
-
-- **No email is sent.** "Simulate send" runs the safety pipeline locally
-  and marks eligible approved messages as `sent*`. Nothing leaves the
-  machine; "sent" counts are not comparable to real campaign results.
-- **Scheduling is zone-aware but still simulation-only.** Each campaign
-  stores an explicit IANA timezone; a schedule time is resolved against
-  it to an absolute UTC instant with a defined DST policy (spring-forward
-  gaps shift forward past the transition, ambiguous fall-back times take
-  the later instant) and quiet hours are judged in that zone. But no
-  scheduler process runs: schedules are honored only during an explicit,
-  labeled simulate-send pass. Real (opt-in, approval-gated) dispatch is
-  still unbuilt — see roadmap.
-- **Email checks are syntax-only** (format, role-account, disposable-domain
-  heuristics). **Deliverability is not verified** — no DNS/MX/SMTP probing
-  exists in this build. `valid*` means "syntactically valid".
-- **All sample data is synthetic.** Invented companies/contacts; emails use
-  reserved `.example` domains that cannot route anywhere.
-- Metrics reflect only local data; rates divide by simulated sends.
-
-## Remaining work
-
-See [docs/ROADMAP.md](docs/ROADMAP.md). Highlights: signal ingestion,
-deliverability checks (DNS/MX — including verifying the SPF/DKIM/DMARC
-records this app can now template), reply detection, real (opt-in,
-approval-gated) dispatch, a member-management UI, integrations. None of
-these are stubbed to look live; unbuilt features are labeled as unbuilt.
+- Replies are read only over IMAP, so a Resend-only setup won't detect them.
+- An email address marked valid can still bounce; no check guarantees delivery.
 
 ## Provenance (summary)
 
