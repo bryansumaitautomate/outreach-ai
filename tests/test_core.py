@@ -417,6 +417,28 @@ class AiBulkDraftTest(unittest.TestCase):
         self.assertEqual(subs, ["T Ann", "T Ben"])  # template used
         self.assertTrue(all(m["status"] == "pending_approval" for m in msgs))
 
+    def test_ai_prompt_includes_sender_and_signs_dangling_signoff(self):
+        """The model is told the sender name, and a body that still ends on a
+        bare "Best," gets the sender's name appended (the empty-signature bug)."""
+        models.update_campaign(self.conn, self.camp, {"from_name": "Maple Syrup"})
+        prompts = []
+        def client(system, prompt):
+            prompts.append(prompt)
+            return '{"subject": "Hi", "body": "Hello.\\n\\nBest,"}'
+        models.generate_messages(self.conn, self.camp, use_ai=True, ai_client=client)
+        self.assertIn("Maple Syrup", prompts[0])          # prompt carries the name
+        msgs = models.list_messages(self.conn, campaign_id=self.camp, limit=100)
+        self.assertTrue(all(m["body"].rstrip().endswith("Best,\nMaple Syrup")
+                            for m in msgs))               # signature filled in
+
+    def test_ai_signature_not_duplicated_when_already_signed(self):
+        models.update_campaign(self.conn, self.camp, {"from_name": "Maple Syrup"})
+        def client(system, prompt):
+            return '{"subject": "Hi", "body": "Hello.\\n\\nBest,\\nMaple Syrup"}'
+        models.generate_messages(self.conn, self.camp, use_ai=True, ai_client=client)
+        msgs = models.list_messages(self.conn, campaign_id=self.camp, limit=100)
+        self.assertTrue(all(m["body"].count("Maple Syrup") == 1 for m in msgs))
+
     def test_use_ai_false_never_calls_model(self):
         def client(system, prompt):
             raise AssertionError("must not call the model when use_ai is off")

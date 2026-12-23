@@ -247,8 +247,10 @@ _SYSTEM = (
     "You write concise, professional B2B cold-outreach emails. Keep the body "
     "under 120 words, specific and friendly, with one clear call to action. "
     "Write finished text — no placeholders, brackets or template tokens. "
-    "Respond with ONLY a JSON object of the form "
-    '{"subject": "...", "body": "..."}.'
+    "End with a short sign-off (e.g. \"Best,\") followed by the sender's name "
+    "on the next line; if no sender name is given, omit the sign-off entirely "
+    "rather than leaving it dangling. Respond with ONLY a JSON object of the "
+    'form {"subject": "...", "body": "..."}.'
 )
 
 
@@ -263,8 +265,32 @@ def _prompt(contact: dict, company: dict, campaign: dict, step: int) -> str:
         f"Campaign: {campaign.get('name') or ''}",
         f"Sequence step: {step}",
         f"Goal of this email: {goal}",
+        f"Sign the email as (sender name): {(campaign.get('from_name') or '').strip()}",
     ]
     return "Write the outreach email.\n" + "\n".join(lines)
+
+
+# Common sign-off words, so the safety net can spot a body that ends on a
+# dangling closing ("Best," / "Thanks" / "Regards") with no name after it.
+_SIGNOFFS = ("best", "thanks", "thank you", "regards", "best regards",
+             "cheers", "sincerely", "warm regards", "all the best", "best wishes")
+
+
+def _ensure_signature(body: str, sender_name: str) -> str:
+    """Append the sender's name when the model ended on a bare sign-off and
+    left the signature empty (the exact "Best,\\n" with nothing after it that
+    users were seeing). No-op when there's no sender name, or a name already
+    follows the sign-off, so a correctly signed email is never touched."""
+    name = (sender_name or "").strip()
+    if not name:
+        return body
+    stripped = body.rstrip()
+    lines = stripped.split("\n")
+    last = lines[-1].strip().rstrip(",").strip().lower() if lines else ""
+    if last in _SIGNOFFS:
+        # Body ends on a closing line with no name after it — add the name.
+        return stripped + "\n" + name
+    return body
 
 
 def _tracked_client(conn, key, model, provider):
@@ -454,6 +480,8 @@ def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,
     text = client(_SYSTEM, _prompt(contact or {}, company or {},
                                    campaign or {}, step or 1))
     subject, body = _parse(text)
+    # Safety net: some models still stop at "Best," and leave the name off.
+    body = _ensure_signature(body, (campaign or {}).get("from_name"))
     # Trim to the editor's field limits so the suggestion stays saveable.
     return {"subject": subject[:500], "body": body[:5000]}
 
