@@ -82,6 +82,13 @@ _SYSTEM = (
     "while sending setup is incomplete. Never claim everything is ready without verification.\n"
     '  {"type":"add_domain","domain":"example.com"} — save a domain the user owns.\n'
     '  {"type":"verify_domain","domain":"example.com"} — check DNS for a saved domain.\n'
+    "AMBIGUITY: If the request can reasonably mean two or more different things that "
+    "would change different data (which campaign, list or contact; everyone or one "
+    "list; reject or delete) and the conversation and snapshot do not settle it, do "
+    "not guess. Put ONE short question that names the options in \"clarify\" and "
+    "return no write actions. When only one sensible reading exists, or a default is "
+    "described here (such as picking a ready sender), act without asking. Never ask "
+    "the same question twice.\n"
     "HOW YOU ACT:\n"
     "- You can perform only the actions below, "
     "and you carry them out yourself — the user does not click buttons.\n"
@@ -192,6 +199,7 @@ _SYSTEM = (
     ' \'I\'ll check your workspace and set up the next step.\'>",'
     '"steps":["<short step describing your reasoning/plan>", ...],'
     '"reply":"<your final message to the user>",'
+    '"clarify":"<one question, only when the request is ambiguous; else omit>",'
     '"actions":[<zero or more actions>]}\n'
     "Keep \"reply\" short (1-4 sentences); you may wrap key phrases in **double "
     "asterisks** to bold them. \"steps\" is how you think: 2-5 brief steps (each "
@@ -756,6 +764,39 @@ def _bind_audience(text, snapshot, actions):
             a["list_id"] = named[0]["id"]
 
 
+def _ambiguity(text, snapshot, actions):
+    """A question to ask instead of acting, for the cases that are ambiguous
+    whatever the model thinks: the user named several lists and the drafts are
+    not tied to one of them, or the contact being changed shares a first name
+    with someone else and the message doesn't single one out."""
+    lists = snapshot.get("lists", [])
+    named = _named(lists, text) if _LIST_WORD.search(text) else []
+    created = [a["name"] for a in actions if a["type"] == "create_list"]
+    for a in actions:
+        if a["type"] == "generate_drafts" and len(named) > 1 and not created:
+            if not any(l["id"] == a.get("list_id") for l in named):
+                return ("Which list should I draft for: " +
+                        " or ".join(f"“{l['name']}”" for l in named[:4]) + "?")
+    low = text.lower()
+    people = snapshot.get("people", [])
+    first = lambda p: ((p.get("name") or "").split() or [""])[0].lower()
+    for a in actions:
+        if a["type"] not in ("edit_contact", "delete_contact", "edit_draft"):
+            continue
+        target = _find(people, "id", a.get("contact_id"))
+        if not target or not first(target):
+            continue
+        alike = [p for p in people if p is not target and first(p) and
+                 (first(p).startswith(first(target)) or first(target).startswith(first(p)))]
+        said = lambda p: ((p.get("email") or "").lower() in low if p.get("email") else False) \
+            or (p.get("name") or "").lower() in low
+        if alike and (not said(target) or any(said(p) for p in alike)):
+            options = [target, *alike][:4]
+            return ("Which contact do you mean: " + " or ".join(
+                f"{p['name']} ({p.get('email') or 'no email'})" for p in options) + "?")
+    return None
+
+
 def _setup_target(snapshot, messages, actions):
     """Keep all inferred work on a single campaign. Stop on conflicting clues."""
     campaigns = snapshot.get("campaigns", [])
@@ -926,6 +967,13 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
             # etc). Count it so the caller can tell the user instead of letting
             # Nova's prose claim it was done.
             dropped += 1
+    # The model says the request is ambiguous: ask, and change nothing. Sender
+    # requests are excluded; those always resolve to a ready sender below.
+    clarify = str(raw.get("clarify") or "").strip()[:400]
+    if clarify and not sender_request:
+        return {"persona": PERSONA, "intent": "", "steps": [], "reply": clarify,
+                "actions": [a for a in actions if a["type"] in NAV_TYPES],
+                "dropped": 0, "setup_note": ""}
     if read_only and (prepare or sender_request):
         actions = [a for a in actions if a["type"] in (*NAV_TYPES, "show_drafts")]
     elif prepare or sender_request:
@@ -1002,6 +1050,13 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
             and not any(a["type"] in ("set_campaign_status", "approve_and_send") for a in actions)):
         setup_note = (setup_note + " I haven't activated the campaign yet. "
                       "Say “activate” and its name to switch it on.").strip()
+    # Don't re-ask when the user is answering a question Nova just put to them.
+    answering = (len(messages) > 1 and messages[-2].get("role") != "user"
+                 and str(messages[-2].get("content") or "").rstrip().endswith("?"))
+    question = None if answering else _ambiguity(text, snapshot, actions)
+    if question:
+        actions = [a for a in actions if a["type"] in NAV_TYPES]
+        reply, setup_note, dropped, intent, steps = question, "", 0, "", []
     if setup_note:
         reply = setup_note
     if not reply and not actions:

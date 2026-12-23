@@ -837,6 +837,40 @@ class AssistantTest(unittest.TestCase):
         snap["campaigns"].append({"id": 8, "name": "Cold Leads"})
         self.assertIn("Which campaign", plan("set my sender")["reply"])
 
+    def test_ambiguous_requests_ask_instead_of_acting(self):
+        snap = dict(self.snap, lists=[{"id": 1, "name": "Warm"}, {"id": 2, "name": "Cold"}],
+                    people=[{"id": 1, "name": "sample dimple", "email": "a@x.io"},
+                            {"id": 2, "name": "sample11 dimple", "email": "b@x.io"},
+                            {"id": 3, "name": "Dana Lee", "email": "d@x.io"}])
+
+        def ask(text, *actions, history=(), **extra):
+            return self.a.respond(None, [*history, {"role": "user", "content": text}],
+                                  client=self._client(dict({"actions": actions}, **extra)),
+                                  snapshot_fn=lambda c: snap)
+
+        draft = {"type": "generate_drafts", "campaign_id": 7}
+        # The model flags it: its question is asked and nothing is changed.
+        r = ask("draft it", draft, clarify="For everyone or just one list?")
+        self.assertEqual((r["reply"], r["actions"]), ("For everyone or just one list?", []))
+        # Two lists named, drafts tied to neither.
+        r = ask("draft for the Warm and Cold lists", draft)
+        self.assertEqual(r["actions"], [])
+        self.assertIn("“Warm” or “Cold”", r["reply"])
+        self.assertEqual(len(ask("move the Warm list into Cold, then draft the Cold list",
+                                 dict(draft, list_id=2))["actions"]), 1)
+        # Two people share the name the user used.
+        edit = {"type": "edit_contact", "contact_id": 1, "title": "CEO"}
+        r = ask("make sample the CEO", edit)
+        self.assertEqual(r["actions"], [])
+        self.assertIn("sample dimple (a@x.io) or sample11 dimple (b@x.io)", r["reply"])
+        for clear in ("make sample dimple the CEO", "make a@x.io the CEO"):
+            self.assertEqual(len(ask(clear, edit)["actions"]), 1, clear)
+        self.assertEqual(len(ask("make Dana the CEO", dict(edit, contact_id=3))["actions"]), 1)
+        # Answering Nova's question is not ambiguous a second time.
+        history = [{"role": "user", "content": "make sample the CEO"},
+                   {"role": "assistant", "content": r["reply"]}]
+        self.assertEqual(len(ask("the first one", edit, history=history)["actions"]), 1)
+
     def test_extended_actions_validate(self):
         r = self._respond({"reply": "ok", "actions": [
             {"type": "set_campaign_from", "campaign_id": 7,
