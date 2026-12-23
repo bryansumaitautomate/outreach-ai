@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
     -- Email of the member who owns this campaign; the scheduled worker sends
     -- its due messages from this member's verified mailbox.
     owner_email       TEXT,
+    -- Why the worker could not send for this campaign at all, if it couldn't.
+    send_problem      TEXT,
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -103,6 +105,9 @@ CREATE TABLE IF NOT EXISTS messages (
     revision      INTEGER NOT NULL DEFAULT 1,
     scheduled_at  TEXT,
     sent_at       TEXT,
+    -- Why the last send attempt failed, in words for the member.
+    send_error    TEXT,
+    send_attempts INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );

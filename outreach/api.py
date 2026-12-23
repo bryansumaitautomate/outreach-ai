@@ -706,6 +706,17 @@ def campaign_approve_send(conn, params, body, campaign_id: int, max_send=None):
     return 200, result
 
 
+def campaign_retry(conn, params, body, campaign_id: int):
+    """Queue failed emails again: the ones in ``ids``, or all of them."""
+    ids = body.get("ids")
+    if ids is not None and (not isinstance(ids, list) or any(type(i) is not int for i in ids)):
+        raise ApiError(400, "'ids' must be a list of message ids")
+    try:
+        return 200, {"retried": models.retry_failed(conn, campaign_id, ids)}
+    except KeyError:
+        raise ApiError(404, "campaign not found")
+
+
 def campaign_simulate_send(conn, params, body, campaign_id: int):
     """Explicitly a simulation. Sends nothing; flips approved->sent locally."""
     try:
@@ -760,9 +771,11 @@ def _id_param(params: dict, name: str):
 
 
 def messages_list(conn, params, body):
-    return 200, {"messages": models.list_messages(
-        conn, status=params.get("status", ""),
-        campaign_id=_id_param(params, "campaign_id"))}
+    cid = _id_param(params, "campaign_id")
+    msgs = models.list_messages(conn, status=params.get("status", ""), campaign_id=cid)
+    if cid and msgs:
+        models.add_send_issues(conn, msgs, (models.get_campaign(conn, cid) or {}).get("owner_email"))
+    return 200, {"messages": msgs}
 
 
 def message_get(conn, params, body, message_id: int):

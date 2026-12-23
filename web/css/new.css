@@ -1459,3 +1459,30 @@ body[data-ui="new"] .nova-widget-panel .nova-input { margin: 8px auto 6px; }
   .nova-card .nova-acts, .nova-card .nova-acts .btn, .nova-card > .btn { width: 100%; }
   .nova-card > .btn, .nova-card .nova-acts .btn { text-align: center; justify-content: center; }
 }
+
+/* ---- AI provider cards ---- */
+.ai-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.ai-card { display: flex; align-items: center; gap: 10px; padding: 12px; text-align: left; font: inherit; color: var(--w-ink); background: var(--w-panel); border: 1px solid var(--w-line); border-radius: var(--w-radius); cursor: pointer; }
+.ai-card:hover { border-color: var(--w-accent); }
+.ai-card:focus-visible { outline: 2px solid var(--w-accent); outline-offset: 2px; }
+.ai-card.is-active { border-color: var(--w-accent); background: var(--w-accent-soft); }
+.ai-logo { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; background: #fff; border: 1px solid var(--w-line); }
+.ai-card-txt, .ai-head > span:last-child, .ai-key > span:first-child { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.ai-card-txt strong, .ai-head strong, .ai-key strong { font-size: 14px; overflow-wrap: anywhere; }
+.ai-card-txt strong { overflow-wrap: normal; }
+.ai-card-txt span, .ai-head span span, .ai-key span span { font-size: 12.5px; color: var(--w-ink-2); overflow-wrap: anywhere; }
+.ai-tag { flex: none; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap; color: var(--w-ink-2); background: var(--w-subtle); }
+.ai-tag.on, .ai-tag.saved { color: var(--w-ok-ink); background: var(--w-ok-soft); }
+.ai-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.ai-keys { display: grid; gap: 8px; }
+.ai-key { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--w-line); border-radius: var(--w-radius); }
+.ai-sub { margin: 18px 0 10px; font-size: 14px; }
+.ai-error { margin: 0 0 10px; color: var(--w-bad-ink); font-size: 13px; }
+#ai_remove { margin-right: auto; }
+
+/* ---- sending problems ---- */
+.w-why { margin-top: 4px; max-width: 280px; font-size: 12.5px; line-height: 1.4; color: var(--w-ink-2); white-space: normal; }
+.w-note ul { margin: 6px 0 0; padding-left: 18px; }
+body[data-ui="new"] .nav-count.is-alert { background: var(--w-bad); color: #fff; }
+.w-problems { display: grid; gap: 10px; margin-bottom: 12px; }
+body[data-ui="new"] .w-status.warn { background: var(--w-warn-soft); color: var(--w-warn-ink); }

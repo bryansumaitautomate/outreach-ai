@@ -334,6 +334,17 @@ def _m18_nova_turns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE nova_threads ADD COLUMN turn_id INTEGER")
 
 
+def _m19_send_failures(conn: sqlite3.Connection) -> None:
+    """Record why a send failed so members can see it."""
+    cols = _table_columns(conn, "messages")
+    if "send_error" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN send_error TEXT")
+    if "send_attempts" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN send_attempts INTEGER NOT NULL DEFAULT 0")
+    if "send_problem" not in _table_columns(conn, "campaigns"):
+        conn.execute("ALTER TABLE campaigns ADD COLUMN send_problem TEXT")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -353,6 +364,7 @@ MIGRATIONS = [
     (16, "domain_provider", _m16_domain_provider),
     (17, "scoped_suppressions_meetings", _m17_scoped_suppressions_meetings),
     (18, "nova_turns", _m18_nova_turns),
+    (19, "send_failures", _m19_send_failures),
 ]
 
 

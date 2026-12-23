@@ -495,6 +495,25 @@ class NovaApprovalTest(NovaTestBase):
         self.decide(chat, "approve")
         self.assertEqual(status(), "active")
 
+    def test_failed_send_is_reported_and_retried_by_its_owner_only(self):
+        self.draft()
+        mid = self.get(f"/api/messages?campaign_id={self.cid}")[1]["messages"][0]["id"]
+        self.db("UPDATE messages SET status='approved', approved_recipient=(SELECT email FROM "
+                "contacts WHERE id=contact_id), send_error='Couldn’t reach it', send_attempts=3 "
+                "WHERE id=?", mid)
+        path = f"/api/campaigns/{self.cid}/retry"
+        issue = lambda: {m["id"]: m.get("issue") for m in self.get(
+            f"/api/messages?campaign_id={self.cid}")[1]["messages"]}[mid]
+        self.assertEqual(issue(), {"state": "failed", "text": "Couldn’t reach it"})
+        self.assertEqual(self.get("/api/campaigns")[1]["campaigns"][0]["stats"]["failed"], 1)
+        self.assertEqual(self.post(path, {"ids": ["x"]})[0], 400)
+        self.assertEqual(self.post(path, {"ids": [mid + 999]})[1], {"retried": 0})
+        mine, self.cookie = self.cookie, self.other_member()
+        self.assertEqual(self.post(path, {})[0], 404)
+        self.cookie = mine
+        self.assertEqual(self.post(path, {"ids": [mid]})[1], {"retried": 1})
+        self.assertIsNone(issue())
+
     def test_batch_approval_stays_in_its_campaign_and_workspace(self):
         a, b, c = self.draft()
         other = self.post("/api/campaigns", {"name": "Other"})[1]["id"]
@@ -588,6 +607,16 @@ class NovaAudienceTest(NovaTestBase):
         self.ok("rename the VIPs list to Top", {"type": "rename_list", "list_id": self.vip,
                                                 "name": "Top"})
         self.assertIn("Top", self.lists())
+
+
+class ProviderCardTest(unittest.TestCase):
+    def test_every_provider_has_a_card_and_a_logo(self):
+        from outreach import config, drafter
+        cards = (config.WEB_DIR / "js/providers.js").read_text(encoding="utf-8")
+        for p in drafter._PROVIDERS:
+            with self.subTest(p):
+                self.assertRegex(cards, rf"(?m)^  {p}: \[")
+                self.assertTrue((config.WEB_DIR / f"img/ai/{p}.svg").is_file())
 
 
 class NovaUpgradeTest(unittest.TestCase):

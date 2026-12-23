@@ -154,3 +154,30 @@ def _connect(st: "SmtpSettings"):
         s.starttls(context=ssl.create_default_context())
         s.ehlo()
     return s
+
+
+def explain(error) -> tuple[str, bool]:
+    """(what went wrong in plain words, whether retrying is pointless) for a
+    failed send. The raw error stays in the event log only."""
+    cause = error.__cause__ or error
+    raw = str(error)
+    low = raw.lower()
+    if isinstance(cause, smtplib.SMTPRecipientsRefused):
+        codes = [c for c, _ in cause.recipients.values()]
+        if codes and all(c >= 500 for c in codes):
+            return ("The recipient’s mail server refused this address. Check that it’s correct.", True)
+        return "The recipient’s mail server is refusing mail for now.", False
+    if "invalid recipient" in low:
+        return "This email address isn’t valid. Correct it on the contact.", True
+    if isinstance(cause, smtplib.SMTPAuthenticationError) or any(
+            w in low for w in ("authentication", "api key", "unauthorized", "username and password")):
+        return "Your mail account refused the sign-in. Update its password or key, then retry.", False
+    if isinstance(cause, smtplib.SMTPSenderRefused) or "not verified" in low \
+            or "sender signature" in low:
+        return "Your mail service won’t send from this From address. Verify the domain or pick another sender.", False
+    if any(w in low for w in ("rate limit", "too many", "quota", "limit exceeded")):
+        return "Your mail service’s sending limit was reached.", False
+    if isinstance(cause, OSError) and not isinstance(cause, smtplib.SMTPException) \
+            or "could not reach" in low or "timed out" in low:
+        return "Couldn’t reach your mail service.", False
+    return "Your mail service refused this email.", False

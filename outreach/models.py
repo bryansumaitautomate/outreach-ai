@@ -452,10 +452,19 @@ def list_campaigns(conn) -> list[dict]:
         # Outcome breakdown so the campaigns list can show what happened
         # (sent / replied / bounced / still-needs-review …) at a glance.
         stats = {}
+        failed = retrying = 0
         for r in conn.execute(
-                "SELECT status, COUNT(*) FROM messages WHERE campaign_id=? "
-                "GROUP BY status", (c["id"],)).fetchall():
+                "SELECT status, COUNT(*), "
+                "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts>=? THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts<? THEN 1 ELSE 0 END) "
+                "FROM messages WHERE campaign_id=? GROUP BY status",
+                (MAX_SEND_ATTEMPTS, MAX_SEND_ATTEMPTS, c["id"])).fetchall():
             stats[r[0]] = r[1]
+            if r[0] in ("approved", "scheduled"):
+                failed += r[2]
+                retrying += r[3]
+        # Both are also counted under approved/scheduled above.
+        stats.update({k: n for k, n in (("failed", failed), ("retrying", retrying)) if n})
         c["stats"] = stats
     return out
 
@@ -993,6 +1002,9 @@ class StaleReviewError(ValueError):
     prompt; the current values are named in the message."""
 
 
+# After this many failed attempts an email waits for the member to press Retry.
+MAX_SEND_ATTEMPTS = 3
+
 _NON_TERMINAL_STATUSES = "('pending_approval','approved','scheduled')"
 
 
@@ -1011,6 +1023,7 @@ def update_message_content(conn, message_id: int, subject: str, body: str,
     cur = conn.execute(
         "UPDATE messages SET subject=?, body=?, status='pending_approval', "
         "approved_at=NULL, approved_recipient=NULL, scheduled_at=NULL, "
+        "send_error=NULL, send_attempts=0, "
         "revision=revision+1, updated_at=? "
         "WHERE id=? AND revision=? AND status IN " + _NON_TERMINAL_STATUSES,
         (subject, body, _now_iso(), message_id, expected_revision),
@@ -1080,7 +1093,8 @@ def approve_message(conn, message_id: int, expected_revision: int,
             "UPDATE messages SET "
             "  status = CASE WHEN status='pending_approval' THEN 'approved' "
             "           ELSE status END, "
-            "  approved_at=?, approved_recipient=?, updated_at=? "
+            "  approved_at=?, approved_recipient=?, updated_at=?, "
+            "  send_error=NULL, send_attempts=0 "
             "WHERE id=? AND revision=? AND status IN "
             + _NON_TERMINAL_STATUSES,
             (now, expected_recipient, now, message_id, expected_revision),
@@ -1131,6 +1145,7 @@ def approve_batch(conn, campaign_id: int, items: list[tuple[int, int, str]]):
             done = {r[0] for r in conn.execute(
                 "UPDATE messages SET status=CASE WHEN status='pending_approval' "
                 "THEN 'approved' ELSE status END, approved_at=?, updated_at=?, "
+                "send_error=NULL, send_attempts=0, "
                 "approved_recipient=(SELECT LOWER(TRIM(ct.email)) FROM contacts ct "
                 "WHERE ct.id=messages.contact_id) "
                 "WHERE status IN " + _NON_TERMINAL_STATUSES +
@@ -1608,13 +1623,15 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
         msgs = conn.execute(
             "SELECT m.id, m.status, m.approved_at, m.approved_recipient, "
             "       m.revision, m.scheduled_at, m.subject, m.body, "
-            "       ct.email AS email "
+            "       m.send_attempts, ct.email AS email "
             "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
             "WHERE m.campaign_id=? AND m.status IN "
             "('approved','scheduled','pending_approval')",
             (campaign_id,),
         ).fetchall()
         msgs = [dict(r) for r in msgs if only_ids is None or r["id"] in only_ids]
+        given_up = sum(m["send_attempts"] >= MAX_SEND_ATTEMPTS for m in msgs)
+        msgs = [m for m in msgs if m["send_attempts"] < MAX_SEND_ATTEMPTS]
         sup_emails, sup_domains = suppression_sets(conn, campaign["owner_email"])
 
         decisions = scheduler.evaluate(
@@ -1625,7 +1642,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             tz=quiet_tz, max_send=max_send,
         )
         by_id = {m["id"]: m for m in msgs}
-        sent, held = 0, {}
+        sent, held = 0, {"send_failed": given_up} if given_up else {}
         to_send: list[dict] = []
         when_iso = now.replace(microsecond=0).isoformat()
         for d in decisions:
@@ -1676,7 +1693,7 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
                                *suppression_sets(conn, campaign["owner_email"])):
         return "suppressed"
     claimed = conn.execute(
-        "UPDATE messages SET status='sent', sent_at=?, updated_at=? "
+        "UPDATE messages SET status='sent', sent_at=?, updated_at=?, send_error=NULL "
         "WHERE id=? AND status=? AND revision=? AND approved_at IS NOT NULL "
         "AND EXISTS (SELECT 1 FROM contacts ct WHERE ct.id=messages.contact_id "
         "            AND LOWER(TRIM(ct.email))=?) "
@@ -1696,10 +1713,13 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
                 campaign.get("from_email"), campaign.get("from_name"),
                 message_id=m["id"])
     except Exception as e:  # mailer/provider errors; stay defensive
+        from . import mailer
+        why, final = mailer.explain(e)
         conn.execute(
-            "UPDATE messages SET status=?, sent_at=NULL, updated_at=? "
+            "UPDATE messages SET status=?, sent_at=NULL, updated_at=?, send_error=?, "
+            "send_attempts=CASE WHEN ? THEN ? ELSE send_attempts+1 END "
             "WHERE id=? AND status='sent' AND revision=?",
-            (m["status"], _now_iso(), m["id"], m["revision"]))
+            (m["status"], _now_iso(), why, final, MAX_SEND_ATTEMPTS, m["id"], m["revision"]))
         dbmod.safe_commit(conn)
         log_event(conn, "message_send_failed", entity=f"message:{m['id']}",
                   meta={"error": str(e)[:300]}, actor=campaign.get("owner_email"))
@@ -1707,6 +1727,50 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
     log_event(conn, "message_sent", entity=f"message:{m['id']}",
               meta={"simulated": False}, actor=campaign.get("owner_email"))
     return "sent"
+
+
+def add_send_issues(conn, msgs: list[dict], owner: str | None) -> None:
+    """Give each approved email that isn't going out an ``issue``: what state
+    it is in and why, so nobody has to guess."""
+    blocked = suppression_sets(conn, owner)
+    for m in msgs:
+        if m["status"] not in ("approved", "scheduled"):
+            continue
+        email = (m.get("email") or "").strip().lower()
+        if not email:
+            m["issue"] = {"state": "blocked", "text": "This contact has no email address."}
+        elif scheduler.is_suppressed(email, *blocked):
+            m["issue"] = {"state": "blocked", "text": "On your do-not-email list, so it won’t be sent."}
+        elif email != m.get("approved_recipient"):
+            m["issue"] = {"state": "blocked", "reapprove": True,
+                          "text": "The address changed after you approved it. Approve it again to send."}
+        elif m.get("send_error"):
+            final = m["send_attempts"] >= MAX_SEND_ATTEMPTS
+            m["issue"] = {"state": "failed" if final else "retrying", "text": m["send_error"]}
+
+
+def retry_failed(conn, campaign_id: int, ids=None) -> int:
+    """Let failed emails be tried again. Approval is untouched, so exactly what
+    was approved goes out. Returns how many were released."""
+    if not get_campaign(conn, campaign_id):
+        raise KeyError(campaign_id)
+    rows = [r[0] for r in conn.execute(
+        "SELECT id FROM messages WHERE campaign_id=? AND send_error IS NOT NULL "
+        "AND status IN ('approved','scheduled')", (campaign_id,)).fetchall()]
+    rows = [i for i in rows if ids is None or i in ids]
+    for part in dbmod._chunks(rows):
+        conn.execute("UPDATE messages SET send_attempts=0, send_error=NULL, updated_at=? "
+                     "WHERE status IN ('approved','scheduled') AND id IN ("
+                     + ",".join("?" * len(part)) + ")", [_now_iso(), *part])
+    dbmod.safe_commit(conn)
+    return len(rows)
+
+
+def set_send_problem(conn, campaign: dict, text: str | None) -> None:
+    """Remember why the worker could not send for a campaign (None: it could)."""
+    if campaign.get("send_problem") != text:
+        conn.execute("UPDATE campaigns SET send_problem=? WHERE id=?", (text, campaign["id"]))
+        dbmod.safe_commit(conn)
 
 
 def sent_today_by_owner(conn, day: str | None = None) -> dict:

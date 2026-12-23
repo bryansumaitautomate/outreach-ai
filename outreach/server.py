@@ -69,6 +69,7 @@ ROUTES = [
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/approve-send$", api.campaign_approve_send),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/simulate-send$", api.campaign_simulate_send),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/send$", api.campaign_send),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/retry$", api.campaign_retry),
     ("GET",    r"^/api/messages$", api.messages_list),
     ("GET",    r"^/api/messages/(?P<message_id>\d+)$", api.message_get),
     ("PUT",    r"^/api/messages/(?P<message_id>\d+)$", api.message_update),

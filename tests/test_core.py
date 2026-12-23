@@ -2191,6 +2191,81 @@ class LiveSendTest(unittest.TestCase):
         # Never marked sent on failure — stays approved for a later retry.
         self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
 
+    def _issue(self, camp):
+        msgs = models.list_messages(self.conn, campaign_id=camp)
+        models.add_send_issues(self.conn, msgs, None)
+        return msgs[0].get("issue")
+
+    def _stats(self):
+        s = models.list_campaigns(self.conn)[0]["stats"]
+        return s.get("failed", 0), s.get("retrying", 0)
+
+    def test_failure_is_explained_then_stops_until_retried(self):
+        from outreach import mailer
+        camp, mid = self._approved()
+        tries = []
+
+        def down(*a, **k):
+            tries.append(1)
+            raise mailer.MailerError("SMTP send failed: timed out secret-host")
+        models.run_send_simulation(self.conn, camp, send_fn=down)
+        self.assertEqual(self._issue(camp), {"state": "retrying",
+                                             "text": "Couldn’t reach your mail service."})
+        self.assertEqual(self._stats(), (0, 1))
+        for _ in range(4):
+            r = models.run_send_simulation(self.conn, camp, send_fn=down)
+        self.assertEqual((len(tries), r["held"]), (3, {"send_failed": 1}))
+        self.assertEqual((self._issue(camp)["state"], self._stats()), ("failed", (1, 0)))
+        # Retry keeps the approval, and a success clears the problem.
+        self.assertEqual(models.retry_failed(self.conn, camp), 1)
+        self.assertIsNone(self._issue(camp))
+        r = models.run_send_simulation(self.conn, camp, send_fn=lambda *a, **k: None)
+        self.assertEqual((r["sent"], self._issue(camp), self._stats()), (1, None, (0, 0)))
+        self.assertEqual(models.retry_failed(self.conn, camp), 0)
+
+    def test_refused_address_is_not_retried_and_editing_clears_it(self):
+        import smtplib
+        from outreach import mailer
+        camp, mid = self._approved()
+
+        def refuse(*a, **k):
+            try:
+                raise smtplib.SMTPRecipientsRefused({"one@a.example": (550, b"no such user")})
+            except smtplib.SMTPException as e:
+                raise mailer.MailerError(f"SMTP send failed: {e}") from e
+        models.run_send_simulation(self.conn, camp, send_fn=refuse)
+        self.assertEqual(self._issue(camp)["state"], "failed")
+        self.assertIn("refused this address", self._issue(camp)["text"])
+        models.update_message_content(self.conn, mid, "S", "B", 1)
+        self.assertEqual(self._stats(), (0, 0))
+
+    def test_approved_mail_that_cannot_go_says_why(self):
+        camp, mid = self._approved()
+        self.assertIsNone(self._issue(camp))
+        self.conn.execute("UPDATE contacts SET email='new@a.example'")
+        self.conn.commit()
+        self.assertIn("address changed", self._issue(camp)["text"])
+        self.assertTrue(self._issue(camp)["reapprove"])
+        models.approve_message(self.conn, mid, 1, "new@a.example")
+        self.assertIsNone(self._issue(camp))
+        models.add_suppression(self.conn, email="new@a.example", reason="opt_out")
+        self.assertIn("do-not-email", self._issue(camp)["text"])
+
+    def test_send_errors_are_plain_and_leak_nothing(self):
+        import smtplib
+        from outreach import mailer, providers
+        cases = [(smtplib.SMTPAuthenticationError(535, b"bad pw hunter2"), "refused the sign-in"),
+                 (providers.ProviderError("The acme.io domain is not verified"), "From address"),
+                 (providers.ProviderError("Too many requests"), "sending limit"),
+                 (OSError("connection refused 10.0.0.1"), "Couldn’t reach"),
+                 (RuntimeError("weird hunter2"), "refused this email")]
+        for error, expected in cases:
+            with self.subTest(expected):
+                text, final = mailer.explain(error)
+                self.assertIn(expected, text)
+                self.assertNotIn("hunter2", text)
+                self.assertFalse(final)
+
     def test_overlapping_passes_email_each_person_once(self):
         """The worker and a manual Send can evaluate the same approved draft;
         only the pass that wins the claim may transmit it."""
@@ -3104,6 +3179,24 @@ class WorkerTest(unittest.TestCase):
         for m in models.list_messages(self.conn, campaign_id=camp):
             models.approve_message(self.conn, m["id"], m["revision"], m["email"])
         return camp
+
+    def test_campaign_that_cannot_send_says_so_until_it_can(self):
+        from unittest import mock
+        from outreach import config, worker
+        camp, _ = self._approved_in("active")
+        problem = lambda: models.get_campaign(self.conn, camp)["send_problem"]
+        with mock.patch.object(worker, "_sender_for", side_effect=RuntimeError("bad key hunter2")):
+            self.assertEqual(worker.run_once(self.conn, poll=False)["errors"], 1)
+        self.assertIn("couldn’t be used", problem())
+        self.assertNotIn("hunter2", problem())
+        with mock.patch.object(worker, "_sender_for", return_value=(None, "simulation")), \
+                mock.patch.object(config, "PUBLIC", True):
+            worker.run_once(self.conn, poll=False)
+        self.assertIn("No connected mailbox", problem())
+        with mock.patch.object(worker, "_sender_for",
+                               return_value=(lambda *a, **k: None, "fake")):
+            self.assertEqual(worker.run_once(self.conn, poll=False)["sent"], 1)
+        self.assertIsNone(problem())
 
     def test_hosted_worker_holds_mail_when_nothing_can_send(self):
         """With no sender connected, a hosted pass must not record approved

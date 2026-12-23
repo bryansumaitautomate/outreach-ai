@@ -245,6 +245,11 @@ def _snapshot(conn, text="", open_campaign=None) -> dict:
                       "timezone": c["timezone"], "quiet_start": c["quiet_start"],
                       "quiet_end": c["quiet_end"],
                       "drafts": c.get("message_count") or 0})
+        failing = c["stats"].get("failed", 0) + c["stats"].get("retrying", 0)
+        if failing:
+            camps[-1]["emails_failing_to_send"] = failing
+        if c.get("send_problem") and c.get("status") == "active":
+            camps[-1]["sending_problem"] = c["send_problem"]
     all_lists = models.list_contact_lists(conn)
     lists = [{"id": l["id"], "name": l.get("name") or "",
               "contacts": l.get("member_count") or 0}

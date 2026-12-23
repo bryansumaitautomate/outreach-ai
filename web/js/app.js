@@ -2752,5 +2752,5 @@ async function refreshLive() {
   syncUserChip();
   wireWorkspaceSwitcher();
   navigate();
-  if (ME) refreshReviewBadge();
+  if (ME) { refreshReviewBadge(); window.refreshCampaignAlerts?.(); }
 })();

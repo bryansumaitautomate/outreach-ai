@@ -536,7 +536,7 @@ NV.assistant = async (el) => {
       <div class="nova-sr" data-status role="status"></div>
       ${AI_DRAFTING ? novaComposer(NOVA_SEND)
       : `<div data-notice hidden></div><div data-context hidden></div>
-        <a class="btn primary" href="#/settings">Connect your AI key to chat with Nova</a>`}
+        <button type="button" class="btn primary" id="novaConnect">Choose an AI provider to start</button>`}
     </div></section>`;
   const shell = $(".nova-shell", el), find = (s) => $(s, shell);
   const search = find("#novaSearch"), toggle = find("#novaToggle"), options = find(".nova-options");
@@ -588,6 +588,8 @@ NV.assistant = async (el) => {
     if (await confirmDialog("Permanently delete this chat?", { danger: true, confirmLabel: "Delete" }))
       guard(() => NovaChat.remove());
   };
+  const connect = find("#novaConnect");
+  if (connect) connect.onclick = () => openAiPicker(() => NV.assistant(el));
   refreshNovaModels();
   NovaChat.load();
   if (!small()) input?.focus();

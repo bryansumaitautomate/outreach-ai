@@ -108,6 +108,13 @@ def _poll_replies(conn) -> dict:
     return agg
 
 
+def _note_problem(conn, campaign, text) -> None:
+    try:
+        models.set_send_problem(conn, campaign, text)
+    except Exception as e:  # reporting must never sink the pass
+        print(f"[worker] note error c{campaign['id']}: {e!r}", flush=True)
+
+
 def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
     """One autonomous pass: send every active campaign's due, approved
     messages from its owner's verified mailbox (env/simulation fallback), then
@@ -169,6 +176,8 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
                 # here would record real approved emails as sent when nobody
                 # received them.
                 held["no_sender"] = held.get("no_sender", 0) + 1
+                _note_problem(conn, c, "No connected mailbox or domain can send from "
+                                       f"{c.get('from_email') or 'this campaign'}.")
                 per.append({"campaign_id": c["id"], "name": c.get("name"),
                             "sent": 0, "via": "no sender connected"})
                 continue
@@ -181,7 +190,10 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
             print(f"[worker] send error c{c['id']}: {e!r}", flush=True)
             per.append({"campaign_id": c["id"], "name": c.get("name"),
                         "sent": 0, "error": str(e)[:200]})
+            _note_problem(conn, c, "Your sending account couldn’t be used. "
+                                   "Check its connection and password.")
             continue
+        _note_problem(conn, c, None)
         sent += r["sent"]
         if batch:
             batch_left[owner] -= r["sent"]

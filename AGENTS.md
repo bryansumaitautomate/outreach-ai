@@ -22,7 +22,7 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - `outreach/assistant.py`: Nova's prompt and action validation. `nova.py`: chats, turns, approval cards.
   Its actions run in `api._run_nova_action`.
 - `outreach/pg.py`: makes Postgres look like `sqlite3`. `api/index.py`: Vercel entry point.
-- `web/js/new.js`: the UI. `web/js/nova.js`: Nova's chat, full page and widget. `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
+- `web/js/new.js`: the UI. `web/js/providers.js`: AI provider cards. `web/js/nova.js`: Nova's chat, full page and widget. `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
 
 ## Rules that must hold
 
@@ -32,6 +32,8 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.
 - **No double sends:** live sends go through `models._transmit`, which claims the message before sending.
 - **Never fake a send:** when hosted with no working sender, hold the mail; don't mark it sent.
+- **Say why:** a failed send keeps its approval and records a plain reason (`mailer.explain`). It stops after
+  `models.MAX_SEND_ATTEMPTS` until someone presses Retry. Raw errors go to the event log only.
 - **Isolation:** scope every member-facing query with `models._scope()`. No actor (worker, tests) means unscoped.
 - **Suppression:** opt-outs and bounces always win. Rows with a NULL owner apply to every workspace.
 - **Time zones:** quiet hours use the campaign's own zone.

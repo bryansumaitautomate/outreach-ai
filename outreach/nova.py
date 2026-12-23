@@ -792,7 +792,8 @@ def _chosen(body, detail):
 
 _HELD = {"quiet_hours": "it is quiet hours", "daily_limit_reached": "today's limit is reached",
          "rate_capped": "they go out in batches", "suppressed": "on your do-not-email list",
-         "send_error": "the mail service refused them",
+         "send_error": "sending failed, and the reason is on each contact in the campaign",
+         "send_failed": "sending failed too many times; press Retry in the campaign",
          "recipient_changed": "the address changed", "stale_state": "the draft or campaign changed"}
 
 

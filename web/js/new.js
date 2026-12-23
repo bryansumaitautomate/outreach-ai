@@ -252,7 +252,7 @@
     </a>
     <a href="#/campaigns" class="nav-item" data-view="campaigns">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 6h16M4 6v12h5l3-3v3h8V6M4 18l4.5-6 3.5 3"/></svg>
-      Campaigns
+      Campaigns <span class="nav-count is-alert" id="nvCampaignAlerts" hidden>0</span>
     </a>
     <a href="#/review" class="nav-item" data-view="review">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2zM9 17l2 2 4-4"/></svg>
@@ -530,7 +530,9 @@ const HELD_REASON = {
   not_approved: "not approved yet",
   recipient_changed: "recipient address changed since review",
   stale_state: "the draft changed during sending — review again",
-  send_error: "the mail server rejected it — check your mailbox and retry",
+  send_error: "failed to send — the reason is on each contact in the campaign",
+  send_failed: "failed too many times — open the campaign and press Retry",
+  no_sender: "no connected mailbox or domain can send it",
   scheduled_future: "scheduled for a later time",
 };
 function heldReasonText(k) { return HELD_REASON[k] || k.replace(/_/g, " "); }
@@ -554,6 +556,10 @@ NV.home = async (el) => {
   const funnel = m.funnel || {};
   const pending = dashR.review_queue_count || 0;
   const camps = campsR.campaigns || [];
+  paintCampaignAlerts(camps);
+  const alerts = campaignProblems(camps).slice(0, 3).map(([c, text]) => `
+    <div class="w-note bad w-note-cta" role="status">${wic("send")}<div><strong>${esc(c.name)}</strong> ${esc(text)}</div>
+      <a class="btn sm" href="#/campaign/${c.id}">See why</a></div>`).join("");
   const contacts = m.contacts || 0;
   const sent = funnel.sent || 0, replied = funnel.replied || 0, bounced = funnel.bounced || 0;
 
@@ -700,6 +706,7 @@ NV.home = async (el) => {
 
   el.innerHTML = wrap(`
     ${wHead(`${greet}${firstName ? ", " + esc(firstName) : ""}`, esc(dateLine))}
+    ${alerts ? `<div class="w-problems">${alerts}</div>` : ""}
     ${hero}
     ${statsRow}
     <div class="w-home-cols">
@@ -935,140 +942,6 @@ function novaActLabel(a) {
   if (a.type === "find_people") return `🔎 Find people at “${a.company_name}”`;
   if (a.type === "navigate") return `→ ${a.label || a.href}`;
   return a.type;
-}
-
-/* =====================================================================
-   AI — the hub for everything AI: Nova, and your drafting key (BYOK).
-   ===================================================================== */
-// The BYOK drafting/model panel, shared by the AI page and Settings so the
-// "AI setup" lives in both places. Pass the /api/ai/key payload.
-function aiSetupPanelHtml(ai) {
-  const aiProv = ai.provider || "anthropic";
-  const aiProvs = ai.providers || ["anthropic", "openrouter"];
-  const aiModel = ai.model || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[aiProv] : "") || "";
-  const provLabel = (p) => (typeof AI_PROVIDER_LABEL !== "undefined" && AI_PROVIDER_LABEL[p]) || p;
-  const provOpts = aiProvs.map((p) => `<option value="${p}"${p === aiProv ? " selected" : ""}>${esc(provLabel(p))}</option>`).join("");
-  const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
-  const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
-  return `
-    <div class="w-panel" id="aiSetupPanel" data-profile="${ai.profiles?.find(p => p.active)?.id || ""}">
-      <div class="w-panel-head"><h2>AI profiles</h2>
-        <a class="btn sm" href="#/assistant">${wic("spark")} Chat with Nova</a></div>
-      <div class="w-panel-body">
-        <p class="w-muted" style="margin:0 0 14px">Nova and AI drafts share the active profile. Add a profile to keep another model or key.</p>
-        <details class="nova-usage"><summary>What your AI provider receives</summary>
-          <p>With each message: your chat, your saved memories, and names and counts from this workspace (campaigns, lists, companies, up to about 150 contacts), plus your sending addresses and domains.</p>
-          <p>Contacts’ email addresses are included only when your message is about addresses, and unsent draft text only when it’s about an email or draft.</p>
-          <p>AI drafting sends each recipient’s first name, title and company. Your keys and passwords are never included.</p></details>
-        ${!ai.available ? `
-          <div class="w-note warn">${wic("send")}<div>Key storage isn’t configured on this server yet.
-            Ask the operator to set an encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
-        : `
-          ${ai.profiles?.length > 1 ? `<div class="w-field"><label class="w-label" for="ai_profile">Active profile</label>
-            <select id="ai_profile">${novaProfileOptions(ai)}</select></div>` : ""}
-          ${ai.usage?.length ? `<details class="nova-usage"><summary>Usage · ${ai.usage.reduce((sum,u) => sum + Number(u.requests), 0)} requests</summary>
-            ${ai.usage.map(u => `<p>${esc(u.provider)} · ${esc(u.model)}<br>${novaUsage(u)}</p>`).join("")}
-            <p>All-time model requests including retries. Token totals include only reported counts.</p></details>` : ""}
-          ${ai.configured && !(ai.profiles?.length > 1) ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>
-            <strong>${esc(aiProv)}</strong> · ${esc(aiModel)} · …${esc(ai.hint || "")}</div></div>` : ""}
-          <div class="w-grid2">
-            <div class="w-field"><label class="w-label" for="ai_provider">Provider</label>
-              <select id="ai_provider">${provOpts}</select></div>
-            <div class="w-field"><label class="w-label" for="ai_model_select">Model</label>
-              <select id="ai_model_select">${modelOpts}</select>
-              <input type="text" id="ai_model_custom" placeholder="type a model id"
-                style="margin-top:6px;${inList ? "display:none" : ""}" value="${inList ? "" : esc(aiModel)}">
-              <div class="w-row" style="margin-top:6px;gap:8px;align-items:center">
-                <button type="button" class="w-link" id="ai_load_models">↻ Load available models</button>
-                <span class="w-faint" id="ai_models_msg"></span></div></div>
-          </div>
-          <div class="w-field"><label class="w-label" for="ai_key">${ai.configured ? "API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
-            <input type="password" id="ai_key" autocomplete="new-password" placeholder="${ai.configured ? "Leave blank to reuse this key" : "sk-… your provider key"}">
-            <p class="w-hint" id="ai_hint"></p></div>
-          <div class="w-row" style="flex-wrap:wrap">
-            ${ai.configured ? `<button class="btn primary" id="ai_add">Add profile</button>` : ""}
-            <button class="btn ${ai.configured ? "" : "primary"}" id="ai_save">${ai.configured ? "Update active" : "Save key"}</button>
-            ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
-          </div>`}
-      </div>
-    </div>`;
-}
-
-// Wire the shared AI setup panel. `rerender` re-renders the host view after a
-// save/remove (so it works identically from the AI page and from Settings).
-function wireAiSetup(el, ai, rerender) {
-  const aiHintEl = $("#ai_hint", el);
-  const setHint = () => {
-    const p = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
-    if (aiHintEl) aiHintEl.innerHTML = (typeof AI_PROVIDER_HINT !== "undefined" && AI_PROVIDER_HINT[p]) || "Your key is encrypted and never shown again.";
-  };
-  const modelToggle = () => {
-    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
-    if (sel && custom) custom.style.display = sel.value === "__custom__" ? "" : "none";
-  };
-  const chosenModel = () => {
-    const sel = $("#ai_model_select"), custom = $("#ai_model_custom");
-    if (!sel) return "";
-    return sel.value === "__custom__" ? (custom ? custom.value.trim() : "") : sel.value;
-  };
-  if ($("#ai_model_select")) $("#ai_model_select").addEventListener("change", modelToggle);
-  if ($("#ai_provider")) $("#ai_provider").addEventListener("change", (e) => {
-    const sel = $("#ai_model_select");
-    if (sel && typeof aiModelOptions === "function") {
-      sel.innerHTML = aiModelOptions(e.target.value, (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[e.target.value] : "") || "");
-    }
-    modelToggle(); setHint();
-  });
-  setHint(); modelToggle();
-  async function loadModels(auto) {
-    const sel = $("#ai_model_select"); const msg = $("#ai_models_msg");
-    if (!sel) return;
-    const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
-    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
-    if (!key && !ai.configured) { if (!auto && msg) msg.textContent = "Enter your key first, then load."; return; }
-    if (msg) msg.textContent = "Loading…";
-    try {
-      const r = await api("/api/ai/models", { body: { provider, api_key: key || undefined } });
-      const list = (r.models || []);
-      if (!list.length) { if (msg) msg.textContent = "No models returned."; return; }
-      const cur = chosenModel() || (typeof AI_DEFAULT_MODEL !== "undefined" ? AI_DEFAULT_MODEL[provider] : "") || "";
-      sel.innerHTML = list.map((m) => `<option value="${esc(m)}"${m === cur ? " selected" : ""}>${esc(m)}</option>`).join("")
-        + `<option value="__custom__">Custom…</option>`;
-      modelToggle();
-      if (msg) msg.textContent = `${list.length} models loaded`;
-    } catch (e) { if (msg) msg.textContent = e.message; }
-  }
-  if ($("#ai_load_models")) $("#ai_load_models").addEventListener("click", () => loadModels(false));
-  if ($("#ai_profile")) $("#ai_profile").onchange = async e => {
-    try {
-      await api("/api/ai/key", {method: "PUT", body: {profile_id: Number(e.target.value)}});
-      refreshNovaModels(); rerender();
-    } catch (err) { toast(err.message, "bad"); rerender(); }
-  };
-  async function saveProfile(add) {
-    const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
-    const model = chosenModel();
-    const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
-    if (!key && !ai.configured) return toast("Enter your API key", "bad");
-    if ($("#ai_model_select") && $("#ai_model_select").value === "__custom__" && !model)
-      return toast("Type a model id, or pick one from the list", "bad");
-    try {
-      await api("/api/ai/key", { method: "PUT", body: { add, api_key: key || undefined, model: model || undefined, provider } });
-      if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI settings saved", "ok"); refreshNovaModels(); rerender();
-    } catch (e) { toast(e.message, "bad"); }
-  }
-  if ($("#ai_save")) $("#ai_save").onclick = () => saveProfile(false);
-  if ($("#ai_add")) $("#ai_add").onclick = () => saveProfile(true);
-  if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
-    if (!(await confirmDialog("Remove the active profile and its saved key? Another saved profile will become active if available.",
-      { title: "Remove AI key", confirmLabel: "Remove", danger: true }))) return;
-    try {
-      await api("/api/ai/key", { method: "DELETE" });
-      if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI key removed", "ok"); refreshNovaModels(); rerender();
-    } catch (e) { toast(e.message, "bad"); }
-  });
 }
 
 // The dedicated AI page is retired — Nova lives behind the mascot (#/assistant)
@@ -1490,8 +1363,8 @@ function campaignStatusPill(s) {
 
 // Compact per-campaign outcome chips for the list view. Shows what has
 // actually happened to this campaign's messages — sent / replied / bounced /
-// still needing review — skipping buckets that are zero. (There is no separate
-// "failed" state: a send error just leaves the message to retry next run.)
+// still needing review — skipping buckets that are zero. Failing emails are
+// approved ones too, so they are taken out of "queued".
 function campaignOutcome(stats) {
   const s = stats || {};
   const parts = [];
@@ -1500,8 +1373,30 @@ function campaignOutcome(stats) {
   add(s.replied || 0, "replied", "replied");
   add(s.bounced || 0, "bounced", "bounced");
   add((s.pending_approval || 0), "review", "to review");
-  add((s.scheduled || 0) + (s.approved || 0), "scheduled", "queued");
+  add(s.failed || 0, "bounced", "failed");
+  add(s.retrying || 0, "warn", "retrying");
+  add((s.scheduled || 0) + (s.approved || 0) - (s.failed || 0) - (s.retrying || 0), "scheduled", "queued");
   return parts.length ? `<div class="w-chips">${parts.join("")}</div>` : `<span class="w-faint">—</span>`;
+}
+
+// Campaigns whose emails aren't going out: [campaign, what to tell the member].
+function campaignProblems(camps) {
+  return camps.flatMap((c) => {
+    const s = c.stats || {}, waiting = (s.approved || 0) + (s.scheduled || 0);
+    if (c.status === "active" && c.send_problem && waiting)
+      return [[c, `${waiting} email${waiting === 1 ? " is" : "s are"} waiting. ${c.send_problem}`]];
+    if (s.failed) return [[c, `${s.failed} email${s.failed === 1 ? "" : "s"} failed to send.`]];
+    return [];
+  });
+}
+function paintCampaignAlerts(camps) {
+  const n = campaignProblems(camps).length, badge = $("#nvCampaignAlerts");
+  if (!badge) return;
+  badge.hidden = !n; badge.textContent = n;
+  badge.title = `${n} campaign${n === 1 ? " has" : "s have"} emails that aren’t sending`;
+}
+async function refreshCampaignAlerts() {
+  try { paintCampaignAlerts((await api("/api/campaigns")).campaigns || []); } catch { /* next visit */ }
 }
 
 NV.campaigns = async (el) => {
@@ -1512,6 +1407,7 @@ NV.campaigns = async (el) => {
   const camps = cR.campaigns || [];
   const senders = sndR.senders || [];
   const domains = sndR.domains || [];
+  paintCampaignAlerts(camps);
 
   const head = `<div class="w-row"><div class="w-grow">${wHead("Campaigns", "Each campaign turns contacts into drafts you review before anything sends.")}</div>
     <button class="btn primary" id="cNew">New campaign</button></div>`;
@@ -1848,12 +1744,23 @@ NV.campaign = async (el, id) => {
     const [cls, lbl] = map[s] || ["neutral", s || "—"];
     return `<span class="w-status ${cls}">${esc(lbl)}</span>`;
   };
+  // An approved email that isn't going out says so, with the reason.
+  const ISSUE = { failed: ["bounced", "Failed to send"], retrying: ["warn", "Failed, will retry"],
+    blocked: ["bounced", "Won’t send"] };
+  const issueCell = (list) => {
+    const m = list.find((x) => x.issue);
+    if (!m) return "";
+    const [cls, label] = ISSUE[m.issue.state];
+    return `<span class="w-status ${cls}">${label}</span><div class="w-why">${esc(m.issue.text)}</div>`;
+  };
   const RANK = { replied: 6, bounced: 5, sent: 4, scheduled: 3, approved: 2, pending_approval: 1 };
   const byContact = {};
   msgs.forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
   const peopleCount = Object.keys(byContact).length;
   const recipients = total === 0 ? "" : (() => {
-    const rows = Object.keys(byContact).map((k) => {
+    // People whose email isn't going out come first.
+    const stuck = (k) => (byContact[k].some((m) => m.issue) ? 0 : 1);
+    const rows = Object.keys(byContact).sort((a, b) => stuck(a) - stuck(b)).map((k) => {
       const list = byContact[k];
       const lead = list.slice().sort((a, b) => (a.step_number || 0) - (b.step_number || 0))[0];
       const best = list.slice().sort((a, b) => (RANK[b.status] || 0) - (RANK[a.status] || 0))[0];
@@ -1862,8 +1769,10 @@ NV.campaign = async (el, id) => {
       return `<tr><td><div class="ct-name">${avatarFor(lead)}<span class="w-li-main">${esc(name)}</span>${steps}</div></td>
         <td>${esc(lead.company_name || "—")}</td>
         <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
-        <td>${msgChip(best.status)}</td>
-        <td class="w-cell-actions"><button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
+        <td>${issueCell(list) || msgChip(best.status)}</td>
+        <td class="w-cell-actions">${list.some((x) => x.issue?.state === "failed")
+          ? `<button class="btn sm" data-retry="${list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join()}">Retry</button> ` : ""}${list.filter((x) => x.issue?.reapprove).slice(0, 1).map((x) =>
+          `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
     }).join("");
     return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
       <div class="w-panel w-panel-body flush"><table class="w-table" id="cgPeople">
@@ -1883,12 +1792,32 @@ NV.campaign = async (el, id) => {
       </ul></div></div>`;
 
   const isActive = c.status === "active";
+  const inState = (s) => msgs.filter((m) => m.issue?.state === s);
+  const failed = inState("failed"), retrying = inState("retrying"), blocked = inState("blocked");
+  const goingOut = msgs.filter((m) => m.status === "approved" && !["failed", "blocked"].includes(m.issue?.state)).length;
+  const reasons = (list) => {
+    const n = {};
+    list.forEach((m) => { n[m.issue.text] = (n[m.issue.text] || 0) + 1; });
+    return `<ul>${Object.entries(n).sort((a, b) => b[1] - a[1]).map(([t, k]) => `<li>${k} × ${esc(t)}</li>`).join("")}</ul>`;
+  };
+  const problem = [
+    isActive && c.send_problem && scheduled + approved ? `<div class="w-note bad w-note-cta" role="status">${wic("send")}
+      <div><strong>Sending has stopped.</strong> ${esc(c.send_problem)} Approved emails are safe and wait until this is fixed.</div>
+      <a class="btn sm" href="#/mailbox">Fix sender</a></div>` : "",
+    failed.length ? `<div class="w-note bad w-note-cta" role="status">${wic("send")}
+      <div><strong>${failed.length} email${failed.length === 1 ? "" : "s"} failed to send.</strong> Outreach has stopped trying. Fix the cause, then retry.${reasons(failed)}</div>
+      <button class="btn sm primary" id="cgRetry">Retry ${failed.length === 1 ? "it" : "all " + failed.length}</button></div>` : "",
+    retrying.length ? `<div class="w-note warn" role="status">${wic("send")}
+      <div><strong>${retrying.length} email${retrying.length === 1 ? "" : "s"} didn’t go out yet.</strong> ${isActive ? "They are tried again automatically, up to 3 times." : "They are tried again once the campaign is active."}${reasons(retrying)}</div></div>` : "",
+    blocked.length ? `<div class="w-note warn" role="status">${wic("send")}
+      <div><strong>${blocked.length} approved email${blocked.length === 1 ? "" : "s"} won’t be sent.</strong>${reasons(blocked)}</div></div>` : "",
+  ].join("");
   const isDone = c.status === "completed";
   const actTitle = isActive ? "Active — sending is on"
     : isDone ? "Completed — everything has been sent"
     : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off");
   const actSub = isActive
-    ? `The worker sends approved emails on schedule.${approved ? ` <strong>${approved}</strong> approved and waiting to go out.` : ""}`
+    ? `The worker sends approved emails on schedule.${goingOut ? ` <strong>${goingOut}</strong> approved and waiting to go out.` : ""}`
     : isDone
       ? "This campaign sent every approved email with nothing left in flight, so the worker stopped it automatically. Add contacts or drafts and reactivate to send more."
       : "Activate to schedule approved emails. Unapproved drafts stay in Review.";
@@ -1911,6 +1840,7 @@ NV.campaign = async (el, id) => {
       ${AI_DRAFTING ? `<button class="btn primary sm" id="cgNova">${wic("spark")} Ask Nova</button>` : ""}
       <button class="btn sm" id="cgEdit">Edit</button>
       <button class="btn sm danger" id="cgDelete">Delete</button></div>
+    ${problem ? `<div class="w-problems">${problem}</div>` : ""}
     ${senderBanner(c, senders, domains) || modeNote()}
     ${scheduleSummary(c)}
     <div class="w-panel"><div class="w-steps">
@@ -1939,6 +1869,46 @@ NV.campaign = async (el, id) => {
     ${results}
   `);
 
+  const retry = async (button, ids) => {
+    button.disabled = true;
+    try {
+      const { retried } = await api(`/api/campaigns/${id}/retry`, { body: ids ? { ids } : {} });
+      toast(`${retried} email${retried === 1 ? "" : "s"} queued again. ${isActive
+        ? "They go out on the next sending run." : "Activate the campaign to send."}`, "ok");
+      refreshCampaignAlerts();
+      navigate();
+    } catch (e) { button.disabled = false; toast(e.message, "bad"); }
+  };
+  if ($("#cgRetry")) $("#cgRetry").onclick = (e) => retry(e.currentTarget);
+  $$("[data-retry]", el).forEach((b) => {
+    b.onclick = () => retry(b, b.dataset.retry.split(",").map(Number));
+  });
+
+  // The address changed after approval: show the exact email again, then
+  // approve it for the new address.
+  $$("[data-reapprove]", el).forEach((b) => {
+    b.onclick = () => {
+      const m = msgs.find((x) => x.id === Number(b.dataset.reapprove));
+      openModal("Approve for the new address", `<div class="w-email">
+          <div class="hdr"><span class="k">To</span><span class="v">${esc(m.email)}</span></div>
+          <div class="hdr"><span class="k">Was</span><span class="v">${esc(m.approved_recipient || "")}</span></div>
+          <div class="hdr"><span class="k">Subject</span><span class="v">${esc(m.subject || "")}</span></div>
+          <div class="msgbody">${esc(m.body || "")}</div></div>
+        <div class="modal-actions"><button class="btn" id="raCancel">Cancel</button>
+          <button class="btn primary" id="raOk">Approve</button></div>`);
+      $("#raCancel").onclick = closeModal;
+      $("#raOk").onclick = async (e) => {
+        e.currentTarget.disabled = true;
+        try {
+          await api(`/api/messages/${m.id}/approve`, { body: {
+            expected_revision: m.revision, expected_recipient: m.email.trim().toLowerCase() } });
+          toast("Approved for the new address", "ok");
+        } catch (err) { toast(err.message, "bad"); }
+        closeModal(); navigate();
+      };
+    };
+  });
+
   const askNova = $("#cgNova");
   if (askNova) askNova.onclick = () => {
     const list = $("#cgAudience");
@@ -1952,7 +1922,7 @@ NV.campaign = async (el, id) => {
         + "“" + c.name + "”. Use " + who + "."
       : "";
     if (!$("#novaWPanel") || $("#novaWPanel").hidden) $("#novaFab")?.click();
-    const field = $("#novaWText");
+    const field = $("#novaWPanel textarea");
     if (!field) { location.hash = "#/assistant"; return; }
     if (prefill && (!field.value.trim() || field.value === field.dataset.prefill)) {
       field.dataset.prefill = prefill;
