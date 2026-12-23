@@ -310,9 +310,42 @@ CREATE TABLE IF NOT EXISTS nova_threads (
     workspace TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
     title TEXT NOT NULL,
     messages TEXT NOT NULL,
-    updated TEXT NOT NULL
+    updated TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    turn_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS nova_recent ON nova_threads(user_id, workspace, updated);
+
+-- One row per chat request. The request id makes a retry return the first
+-- outcome instead of acting twice; beat is a lease (epoch seconds) that lets a
+-- request cut off by the host be recovered.
+CREATE TABLE IF NOT EXISTS nova_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    thread_id INTEGER,
+    status TEXT NOT NULL,
+    text TEXT NOT NULL,
+    outcomes TEXT NOT NULL,
+    error TEXT,
+    beat INTEGER NOT NULL,
+    UNIQUE(user_id, workspace, request_id)
+);
+
+-- Decisions Nova may only carry out after the member approves the exact scope.
+CREATE TABLE IF NOT EXISTS nova_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
+    thread_id INTEGER NOT NULL REFERENCES nova_threads(id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nova_proposals_thread ON nova_proposals(thread_id);
 
 CREATE TABLE IF NOT EXISTS nova_memory (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

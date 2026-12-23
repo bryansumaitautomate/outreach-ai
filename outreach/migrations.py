@@ -324,6 +324,16 @@ def _m17_scoped_suppressions_meetings(conn: sqlite3.Connection) -> None:
         "WHERE owner_email IS NULL")
 
 
+def _m18_nova_turns(conn: sqlite3.Connection) -> None:
+    """Chat turns are claimed on the thread before anything runs. The turn and
+    proposal tables are new, so schema.sql creates them. Additive."""
+    cols = _table_columns(conn, "nova_threads")
+    if "revision" not in cols:
+        conn.execute("ALTER TABLE nova_threads ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+    if "turn_id" not in cols:
+        conn.execute("ALTER TABLE nova_threads ADD COLUMN turn_id INTEGER")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -342,6 +352,7 @@ MIGRATIONS = [
     (15, "domain_verification", _m15_domain_verification),
     (16, "domain_provider", _m16_domain_provider),
     (17, "scoped_suppressions_meetings", _m17_scoped_suppressions_meetings),
+    (18, "nova_turns", _m18_nova_turns),
 ]
 
 

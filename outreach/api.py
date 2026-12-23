@@ -18,10 +18,11 @@ from . import config, csv_io, db as dbmod, models, timezones
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, code: str | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code        # lets the UI react without parsing the text
 
 
 # ---- validation helpers ---------------------------------------------------
@@ -617,7 +618,7 @@ def campaign_review(conn, params, body, campaign_id: int):
     }
 
 
-def campaign_approve_send(conn, params, body, campaign_id: int):
+def campaign_approve_send(conn, params, body, campaign_id: int, max_send=None):
     """One-click batch: approve exactly the reviewed items (each bound to the
     revision + recipient the reviewer saw) and then dispatch.
 
@@ -625,6 +626,10 @@ def campaign_approve_send(conn, params, body, campaign_id: int):
       screen loaded is HELD (not approved) and reported under held_review —
       the rest of the batch still proceeds. This preserves the permanent
       approval invariant.
+    * Only the approved items are dispatched; other approved mail in the
+      campaign is not part of this decision and stays where it is.
+    * A live batch with no working sender is refused before anything is
+      approved.
     * live=true actually sends over SMTP (member's verified mailbox or env);
       live=false is a labeled simulation. In simulation, auto=true approves the
       current drafts hands-free (no per-item revisions needed) for testing.
@@ -655,7 +660,7 @@ def campaign_approve_send(conn, params, body, campaign_id: int):
     if len(items) > 5000:
         raise ApiError(400, "too many items in one batch (max 5000)")
 
-    approved, held_review = [], []
+    batch = []
     for it in items:
         if not isinstance(it, dict):
             raise ApiError(400, "each item must be an object")
@@ -665,20 +670,17 @@ def campaign_approve_send(conn, params, body, campaign_id: int):
         if mid is None or rev is None or not rcpt:
             raise ApiError(400, "each item needs id, expected_revision, "
                                 "expected_recipient")
-        try:
-            models.approve_message(conn, mid, rev, rcpt)
-            approved.append(mid)
-        except models.StaleReviewError as e:
-            held_review.append({"id": mid, "reason": "changed", "detail": str(e)})
-        except ValueError as e:
-            held_review.append({"id": mid, "reason": "ineligible", "detail": str(e)})
+        batch.append((mid, rev, rcpt))
 
     send_fn = None
     via = None
     if live:
         send_fn, via = _resolve_live_send_fn(conn, campaign.get("from_email"))
+    approved, held_review = models.approve_batch(conn, campaign_id, batch)
     try:
-        result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
+        result = models.run_send_simulation(
+            conn, campaign_id, send_fn=send_fn, max_send=max_send,
+            only_ids=None if auto else set(approved))
     except KeyError:
         raise ApiError(404, "campaign not found")
     except mailer.MailerError as e:
@@ -878,10 +880,19 @@ def enrich_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
+def _only_match(rows, name, kind):
+    """The one row with this name. Two with the same name could each be the one
+    the member means, so that is reported instead of guessed."""
+    matches = [r for r in rows if (r.get("name") or "").strip().lower() == name]
+    if len(matches) > 1:
+        raise ApiError(409, f"There are {len(matches)} {kind}s called "
+                            f"“{matches[0]['name']}”. Rename one, or tell me which you mean.")
+    return matches[0] if matches else None
+
+
 def _resolve_list(conn, a):
-    """Find the target list by id, else by name. Resolving by name lets an
-    add_to_list land on a list created earlier in the same turn (whose id wasn't
-    in the snapshot). Returns the list row or None."""
+    """Find the target list by id, else by its unique name. Lists created
+    earlier in the same turn arrive with their id (see nova._bind)."""
     lid = a.get("list_id")
     if isinstance(lid, int):
         found = models.get_contact_list(conn, lid)
@@ -889,16 +900,12 @@ def _resolve_list(conn, a):
             return found
     name = (a.get("list_name") or "").strip().lower()
     if name:
-        matches = [l for l in models.list_contact_lists(conn)
-                   if (l.get("name") or "").strip().lower() == name]
-        if matches:
-            return max(matches, key=lambda l: l["id"])   # newest with that name
+        return _only_match(models.list_contact_lists(conn), name, "list")
     return None
 
 
 def _resolve_campaign(conn, a):
-    """Find the target campaign by id, else by name (newest match) — so an action
-    can target a campaign created earlier in the same turn. Returns row or None."""
+    """Find the target campaign by id, else by its unique name."""
     cid = a.get("campaign_id")
     if isinstance(cid, int):
         found = models.get_campaign(conn, cid)
@@ -906,11 +913,13 @@ def _resolve_campaign(conn, a):
             return found
     name = (a.get("campaign_name") or "").strip().lower()
     if name:
-        matches = [c for c in models.list_campaigns(conn)
-                   if (c.get("name") or "").strip().lower() == name]
-        if matches:
-            return max(matches, key=lambda c: c["id"])
+        return _only_match(models.list_campaigns(conn), name, "campaign")
     return None
+
+
+def _miss(text, status="failed"):
+    """A Nova step that changed nothing, and why."""
+    return {"status": status, "text": text}
 
 
 def _nova_edit(conn, a, camp):
@@ -921,7 +930,7 @@ def _nova_edit(conn, a, camp):
         old = next((s for s in models.get_campaign(conn, cid)["steps"]
                     if s["step_number"] == number), None)
         if not old:
-            return f"“{cname}” has no step {number}. Nothing changed."
+            return _miss(f"“{cname}” has no step {number}. Nothing changed.")
         new = dict(old, **changes)
         _validate_steps([new])
         conn.execute("UPDATE sequence_steps SET subject=?,body=?,wait_days=? "
@@ -937,9 +946,9 @@ def _nova_edit(conn, a, camp):
             and m["status"] in ("pending_approval", "approved", "scheduled")
             and a.get("step_number") in (None, m["step_number"])]
     if not rows:
-        return f"There is no unsent draft for that contact in “{cname}”. Nothing changed."
+        return _miss(f"There is no unsent draft for that contact in “{cname}”. Nothing changed.")
     if len(rows) > 1:
-        return "That contact has several unsent drafts. Which step should I edit?"
+        return _miss("That contact has several unsent drafts. Which step should I edit?")
     m = rows[0]
     message_update(conn, {}, {"subject": changes.get("subject", m["subject"]),
                               "body": changes.get("body", m["body"]),
@@ -951,11 +960,11 @@ def _nova_edit_contact(conn, a):
     fields = dict(a["fields"])
     contact = models.get_contact(conn, a["contact_id"])
     if not contact:
-        return "I couldn't find that contact. Nothing changed."
+        return _miss("I couldn't find that contact. Nothing changed.")
     email = fields.get("email", "").lower()
     if email and any((c.get("email") or "").lower() == email and c["id"] != contact["id"]
                      for c in models.list_contacts(conn, limit=100000)):
-        return f"Another contact already uses {email}. Nothing changed."
+        return _miss(f"Another contact already uses {email}. Nothing changed.")
     company = fields.pop("company_name", None)
     if company:
         match = next((c for c in models.list_companies(conn)
@@ -973,7 +982,7 @@ def _draft_note(conn, cid, cname, lst, r, made_step, refreshed):
     scope = f" using the list “{lst['name']}”" if lst else " from all contacts"
     lead = "Created a starter step 1 (edit it anytime). " if made_step else ""
     if not made and not r["items"]:
-        text = (f"{'Created a starter step 1, but ' if made_step else ''}no drafts for "
+        text = (f"{'Created a starter step 1, but no ' if made_step else 'No '}drafts for "
                 f"“{cname}”{scope} — no eligible recipients (add contacts or pick a list).")
     elif made:
         text = (f"{lead}Drafted {made} email{'s' if made != 1 else ''} for “{cname}”{scope} "
@@ -1004,9 +1013,10 @@ def _draft_note(conn, cid, cname, lst, r, made_step, refreshed):
 
 
 def _run_nova_action(conn, a, client_tz=None):
-    """Carry out ONE Nova action server-side, in the acting member's scope, and
-    return a short human note of what happened. Covers both the plain writes and
-    (once the user has confirmed them) the destructive / outbound actions."""
+    """Carry out ONE Nova action in the acting member's scope. Returns what
+    happened: a sentence when it worked, or a dict with a status and extras.
+    Actions that need approval only get here through nova.py's proposals, which
+    also handle sending."""
     t = a.get("type")
     if t == "add_domain":
         domain_create(conn, {}, {"domain": a["domain"]})
@@ -1028,8 +1038,8 @@ def _run_nova_action(conn, a, client_tz=None):
                 "DMARC records from your provider at your DNS host, allow time for "
                 "DNS propagation, then ask me to check again. No email was sent.")
     if t == "create_list":
-        list_create(conn, {}, {"name": a["name"]})
-        return f"Created the list \u201c{a['name']}\u201d."
+        _, r = list_create(conn, {}, {"name": a["name"]})
+        return {"text": f"Created the list \u201c{a['name']}\u201d.", "list_id": r["id"]}
     if t == "rename_list":
         models.rename_contact_list(conn, a["list_id"], a["name"])
         return f"Renamed the list to \u201c{a['name']}\u201d."
@@ -1039,8 +1049,8 @@ def _run_nova_action(conn, a, client_tz=None):
     if t == "add_to_list":
         lst = _resolve_list(conn, a)
         if not lst:
-            return (f"I couldn't find a list called \u201c{a.get('list_name') or ''}\u201d "
-                    f"to add contacts to \u2014 nothing was added.")
+            return _miss(f"I couldn't find a list called \u201c{a.get('list_name') or ''}\u201d "
+                         f"to add contacts to \u2014 nothing was added.")
         lid, name = lst["id"], lst.get("name") or a.get("list_name") or ""
         if a.get("all"):
             ids = [c["id"] for c in models.list_contacts(conn, limit=100000)]
@@ -1055,10 +1065,10 @@ def _run_nova_action(conn, a, client_tz=None):
             return (f"Added {added} contact{'s' if added != 1 else ''} to "
                     f"\u201c{name}\u201d \u2014 it now has {total}.")
         if not ids:
-            return (f"No contacts matched, so \u201c{name}\u201d is unchanged "
-                    f"(it has {total}).")
-        return (f"Those contacts were already on \u201c{name}\u201d \u2014 "
-                f"it still has {total}.")
+            return _miss(f"No contacts matched, so \u201c{name}\u201d is unchanged "
+                    f"(it has {total}).", "unchanged")
+        return _miss(f"Those contacts were already on \u201c{name}\u201d \u2014 "
+                     f"it still has {total}.", "unchanged")
     if t == "remove_from_list":
         models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
         return f"Removed that contact from \u201c{a['list_name']}\u201d."
@@ -1075,17 +1085,18 @@ def _run_nova_action(conn, a, client_tz=None):
         models.delete_contact(conn, a["contact_id"])
         return f"Deleted the contact {a.get('contact_name') or ''}.".strip()
     if t == "create_campaign":
-        campaign_create(conn, {}, {"name": a["name"], "timezone": client_tz})
-        return f"Created the campaign \u201c{a['name']}\u201d."
+        _, r = campaign_create(conn, {}, {"name": a["name"], "timezone": client_tz})
+        return {"text": f"Created the campaign \u201c{a['name']}\u201d.",
+                "campaign_id": r["id"]}
     if t == "rename_campaign":
         campaign_update(conn, {}, {"name": a["name"]}, a["campaign_id"])
         return f"Renamed the campaign to \u201c{a['name']}\u201d."
     if t in ("delete_campaign", "create_first_step", "add_followup", "configure_campaign",
-             "edit_step", "edit_draft", "generate_drafts", "show_drafts", "set_campaign_from", "set_campaign_status", "approve_and_send"):
+             "edit_step", "edit_draft", "generate_drafts", "show_drafts", "set_campaign_from", "set_campaign_status"):
         camp = _resolve_campaign(conn, a)
         if not camp:
-            return (f"I couldn't find a campaign called "
-                    f"\u201c{a.get('campaign_name') or ''}\u201d \u2014 nothing changed.")
+            return _miss(f"I couldn't find a campaign called "
+                         f"\u201c{a.get('campaign_name') or ''}\u201d \u2014 nothing changed.")
         cid, cname = camp["id"], camp.get("name") or a.get("campaign_name") or ""
     if t == "delete_campaign":
         models.delete_campaign(conn, cid)
@@ -1097,7 +1108,7 @@ def _run_nova_action(conn, a, client_tz=None):
             "WHERE m.campaign_id=? AND m.status='pending_approval' ORDER BY m.id LIMIT 4 OFFSET ?",
             (cid, start)).fetchall()
         if not rows:
-            return f"No pending drafts on page {a['page']} for “{cname}”."
+            return _miss(f"No pending drafts on page {a['page']} for “{cname}”.", "unchanged")
         lines = [f"“{cname}” · From {camp.get('from_email') or 'not set'} · pending approval"]
         lines.extend(f"To {r['email']}\n{r['subject']}\n{r['body']}" for r in rows[:3])
         if len(rows) > 3:
@@ -1113,9 +1124,9 @@ def _run_nova_action(conn, a, client_tz=None):
         number = a.get("step_number", 1)
         count = len(models.get_campaign(conn, cid)["steps"])
         if number <= count:
-            return f"Step {number} already exists for “{cname}”. I left it unchanged."
+            return _miss(f"Step {number} already exists for “{cname}”. I left it unchanged.", "unchanged")
         if number != count + 1:
-            return f"Create step {count + 1} first for “{cname}”."
+            return _miss(f"Create step {count + 1} first for “{cname}”.")
         _validate_steps([a])
         # Append only. A concurrent edit must never replace an existing step.
         inserted = conn.execute(
@@ -1124,7 +1135,7 @@ def _run_nova_action(conn, a, client_tz=None):
             (cid, number, a["subject"], a["body"], a.get("wait_days", 0)))
         dbmod.safe_commit(conn)
         if not inserted.rowcount:
-            return f"Step {number} was already added to “{cname}”."
+            return _miss(f"Step {number} was already added to “{cname}”.", "unchanged")
         models.reopen_if_unfinished(conn, cid)
         return f"Created step {number} for “{cname}” with subject “{a['subject']}”."
     if t == "generate_drafts":
@@ -1132,8 +1143,8 @@ def _run_nova_action(conn, a, client_tz=None):
         if a.get("list_id") or a.get("list_name"):
             lst = _resolve_list(conn, a)
             if not lst:     # never widen a missing list to every contact
-                return (f"I couldn't find the list “{a.get('list_name') or ''}”, "
-                        f"so I drafted nothing for “{cname}”.")
+                return _miss(f"I couldn't find the list “{a.get('list_name') or ''}”, "
+                             f"so I drafted nothing for “{cname}”.")
         made_step = False
         if not models.get_campaign(conn, cid)["steps"]:
             # Don't dead-end the user: create a sensible starter step 1 so
@@ -1150,8 +1161,25 @@ def _run_nova_action(conn, a, client_tz=None):
             dbmod.safe_commit(conn)
             made_step = True
         refreshed = models.refresh_template_drafts(conn, cid, 1)
-        _, r = campaign_review(conn, {}, {"list_id": lst["id"] if lst else None}, cid)
-        return _draft_note(conn, cid, cname, lst, r, made_step, refreshed)
+        audience = {"list_id": lst["id"] if lst else None}
+        left_out = set(a.get("exclude_contact_ids") or [])
+        for lid in a.get("exclude_list_ids") or []:
+            left_out.update(models.contact_ids_in_list(conn, lid))
+        if left_out:
+            ids = (models.contact_ids_in_list(conn, lst["id"]) if lst else
+                   [c["id"] for c in models.list_contacts(conn, limit=100000)])
+            audience = {"contact_ids": [i for i in ids if i not in left_out]}
+        _, r = campaign_review(conn, {}, audience, cid)
+        text = _draft_note(conn, cid, cname, lst, r, made_step, refreshed)
+        if left_out:
+            text += f" Left out {len(left_out)} as you asked."
+        made, ready = r.get("drafted", 0), sum(
+            i["status"] == "pending_approval" for i in r["items"])
+        return {"text": text, "status": "done" if made or made_step or refreshed else "unchanged",
+                "title": f"{ready} draft{'s' if ready != 1 else ''} ready" if ready else "",
+                "about": cname + (f" · {lst['name']}" if lst else " · All contacts"),
+                "href": "#/review" if ready else f"#/campaign/{cid}",
+                "link": "Open Review" if ready else "Open campaign"}
     if t == "set_campaign_from":
         data = {"from_email": a["from_email"]}
         # Never blank a name that is already set, or replace it with a default.
@@ -1178,52 +1206,10 @@ def _run_nova_action(conn, a, client_tz=None):
                 + (f" {waiting} draft{'s' if waiting != 1 else ''} still need your approval "
                    "first." if waiting else "")
                 + (f" Timezone set to {client_tz}." if moved else ""))
-    if t == "approve_and_send":
-        # Approve every pending draft at its current revision/recipient, then send
-        # live. The user confirmed this action, which stands in for per-item review.
-        msgs = models.list_messages(conn, campaign_id=cid, limit=100000)
-        items = [{"id": m["id"], "expected_revision": m["revision"],
-                  "expected_recipient": (m.get("email") or "").strip().lower()}
-                 for m in msgs if m["status"] == "pending_approval"]
-        if not items:
-            return (f"\u201c{cname}\u201d has no pending drafts to send "
-                    f"\u2014 draft some first.")
-        _, r = campaign_approve_send(conn, {}, {"live": True, "items": items}, cid)
-        held = len(r.get("held_review") or [])
-        return (f"Approved and sent {r.get('sent', 0)} email"
-                f"{'s' if r.get('sent', 0) != 1 else ''} for "
-                f"\u201c{cname}\u201d."
-                + (f" {held} were held (changed since drafting)." if held else ""))
     if t == "suppress_address":
         suppressions_create(conn, {}, {"email": a["email"], "reason": "nova"})
         return f"{a['email']} is now suppressed \u2014 it will never be emailed."
     return None
-
-
-def _execute_nova_actions(conn, actions, client_tz=None):
-    """Run Nova's actions. Confirmation is CONVERSATIONAL: the model asks the user
-    in chat before any destructive/outbound action and only includes the action
-    once the user has agreed — so by the time an action reaches here it is meant
-    to run. One action can be bulk (e.g. add every contact, send a whole
-    campaign), so a single "yes" covers thousands without per-item clicks.
-
-    All actions execute immediately except navigation (assistant.NAV_TYPES), which
-    is a UI concern and handed back as a link. Returns (notes, nav_actions)."""
-    from . import assistant
-    notes, nav = [], []
-    for a in actions:
-        if a.get("type") in assistant.NAV_TYPES:
-            nav.append(a)
-            continue
-        try:
-            note = _run_nova_action(conn, a, client_tz)
-            if note:
-                notes.append(note)
-        except ApiError as e:
-            notes.append(f"Couldn't complete that step: {e.message}")
-        except Exception as e:  # keep one bad action from sinking the whole turn
-            notes.append(f"Couldn't complete that step: {e}")
-    return notes, nav
 
 
 def assistant_memory(conn, user_id, method, body):
@@ -1262,18 +1248,32 @@ def assistant_memory(conn, user_id, method, body):
     return {"workspace": scope[1], "notes": notes, "revision": revision + 1}
 
 
-# Only the member's message can change memory, never a proposed model action.
-def _memory_command(conn, user_id, text, memory, messages):
-    notes = memory["notes"].copy()
-    revision = memory["revision"]
+def memory_match(text):
+    """(show, save, edit, forget) when the message manages memory, else None."""
     show = re.fullmatch(r"(?:show|list|view) (?:my )?memor(?:y|ies)|what do you remember(?: about me)?\??",
                         text, re.I)
     save = re.fullmatch(r"(?:please +)?(?:remember that |remember[:,] *|save to memory:? |remember (?!when |what |how |me\b))(.+)",
                         text, re.I | re.S) if not text.endswith("?") else None
     edit = re.fullmatch(r"(?:edit|update|change) memory #?(\d{1,3})(?: to |: *)(.+)", text, re.I | re.S)
     forget = re.fullmatch(r"(?:forget|remove|delete) memory #?(\d{1,3})", text, re.I)
-    if not (show or save or edit or forget):
+    return (show, save, edit, forget) if show or save or edit or forget else None
+
+
+def memory_label(text):
+    """Stands in for a memory message in history, so notes stay out of it."""
+    found = memory_match(text)
+    return found and next(label for hit, label in zip(found, (
+        "Show my memories", "Save a memory", "Manage memory", "Manage memory")) if hit)
+
+
+# Only the member's message can change memory, never a proposed model action.
+def _memory_command(conn, user_id, text, memory, messages):
+    found = memory_match(text)
+    if not found:
         return None
+    show, save, edit, forget = found
+    notes = memory["notes"].copy()
+    revision = memory["revision"]
     if show:
         return "Show my memories", "Saved memories", True
     if save:
@@ -1332,129 +1332,10 @@ def _profile_command(conn, text):
         for p in profiles)
 
 
-def assistant_threads(conn, user_id, method, thread_id, body):
-    """Keep Nova conversations private even between members of one workspace."""
-    from time import monotonic
-
-    scope = (user_id, models.current_actor())
-    where = " WHERE user_id=? AND workspace=? AND id=?"
-    key = (*scope, thread_id)
-    if method == "GET" and thread_id is None:
-        rows = conn.execute(
-            "SELECT id,title,updated FROM nova_threads WHERE user_id=? AND workspace=? "
-            "ORDER BY updated DESC,id DESC", scope)
-        return {"threads": [dict(row) for row in rows.fetchall()]}
-
-    messages = []
-    if thread_id is not None:
-        row = conn.execute("SELECT title,messages FROM nova_threads" + where, key).fetchone()
-        if not row:
-            raise ApiError(404, "Chat not found")
-        title = row["title"]
-        messages = json.loads(row["messages"])
-        if method == "GET":
-            return {"id": thread_id, "title": title, "messages": messages}
-        if method == "DELETE":
-            conn.execute("DELETE FROM nova_threads" + where, key)
-            conn.commit()
-            return {"ok": True}
-        if method == "PUT":
-            title = req_str(body, "title")
-            conn.execute("UPDATE nova_threads SET title=?" + where, (title, *key))
-            conn.commit()
-            return {"title": title}
-        if body.get("length") != len(messages):
-            raise ApiError(409, "Chat changed in another tab. Reopen it to continue.")
-    if method != "POST":
-        raise ApiError(405, "Unsupported chat operation")
-    if body.get("workspace") != scope[1]:
-        raise ApiError(409, "Workspace changed. Reload before continuing.")
-
-    text = req_str(body, "text", max_key="nova_text")
-    memory = assistant_memory(conn, user_id, "GET", {})
-    command = _memory_command(conn, user_id, text, memory, messages)
-    profile_reply = _profile_command(conn, text) if not command else None
-    if command:
-        text, reply, show_memory = command  # Keep note contents out of history and summaries.
-    if not thread_id:
-        title = " ".join(text.split())[:72]
-    messages.append({"role": "user", "content": text})
-    start = monotonic()
-    if command:
-        result = {"reply": reply}
-    elif profile_reply:
-        result = {"reply": profile_reply}
-    else:
-        _, result = assistant_chat(conn, {}, {
-            "messages": messages, "open_campaign_id": body.get("open_campaign_id")},
-            memory=memory["notes"])
-    # Nova carries out its actions itself (it asks in chat before anything
-    # destructive/outbound). Only navigation comes back as a UI link.
-    client_tz = opt_str(body, "client_timezone")
-    if client_tz and not timezones.is_valid_zone(client_tz):
-        client_tz = None
-    notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [], client_tz)
-    if result.get("setup_note"):
-        notes.append(result["setup_note"])
-    if result.get("dropped"):
-        # Some step the model planned didn't validate (bad/invented id). Say so,
-        # so Nova's own wording can't claim an action that never happened.
-        notes.append("I couldn't carry out one of the steps I planned because "
-                     "its details were missing or invalid.")
-    # The model wrote its prose before execution. Only server results can
-    # describe writes, including partial success in a multi-action turn.
-    reply = result.get("reply") or "…"
-    if notes:
-        # Server results replace the model's prose, but a question it asked the
-        # user (e.g. a confirmation) must not vanish with it.
-        question = re.search(r"[^.!?\n]+\?\s*$", reply)
-        if question and not result.get("setup_note") and not result.get("dropped"):
-            notes.append(question[0].strip())
-        reply = notes[0] if len(notes) == 1 else "\n".join("• " + n for n in notes)
-    messages.append({"role": "assistant", "content": reply,
-                     "intent": None if notes else result.get("intent"),
-                     "steps": [] if notes else result.get("steps") or [],
-                     "actions": nav_actions,
-                     "secs": max(1, round(monotonic() - start))})
-    if command and show_memory:
-        messages[-1]["memory_revision"] = memory["revision"]
-    if any(a["type"] in ("create_first_step", "add_followup", "configure_campaign", "generate_drafts", "set_campaign_from",
-                         "create_campaign", "edit_step", "edit_draft", "edit_contact",
-                         "set_campaign_status")
-           for a in result.get("actions", [])):
-        messages[-1]["campaign_changed"] = True
-    # Long chat? Fold the older turns into a summary so the conversation can
-    # go on indefinitely without Nova losing the thread.
-    from . import assistant as _assistant
-    messages = _assistant.compact(conn, messages)
-
-    data = json.dumps(messages)
-    updated = datetime.now(timezone.utc).isoformat()
-    if thread_id is None:
-        thread_id = conn.execute(
-            "INSERT INTO nova_threads(user_id,workspace,title,messages,updated) VALUES(?,?,?,?,?)",
-            (*scope, title, data, updated)).lastrowid
-    else:
-        changed = conn.execute("UPDATE nova_threads SET messages=?,updated=?" + where +
-                               " AND messages=?", (data, updated, *key, row["messages"]))
-        conn.commit()
-        if not changed.rowcount:
-            raise ApiError(409, "Chat changed. Reopen it to continue.")
-    conn.commit()
-    if command and show_memory:
-        # Display the list for this response only, never persist it in a thread.
-        lines = [f"{i}. {n}" for i, n in enumerate(memory["notes"], 1)]
-        messages[-1]["content"] += ("\n" + "\n".join(lines) +
-            "\nSay “edit memory 1 to …” or “forget memory 1”." if lines else
-            "\nNothing saved yet. Say “Remember that …” to add a note.")
-    return {"id": thread_id, "title": title, "messages": messages}
-
-
 def assistant_chat(conn, params, body, *, memory=None):
     """Nova, the workspace assistant: BYOK chat that returns a reply plus
-    validated actions. The threads endpoint carries out the write actions itself
-    (api._execute_nova_actions) — no confirm step. Live sending still goes through
-    the human review gate, so the assistant can draft but never send or approve."""
+    validated actions. The threads endpoint carries out the actions (nova.py);
+    sends, deletions and releasing approved mail wait for the member's approval."""
     from . import assistant, drafter
     msgs = body.get("messages")
     if not isinstance(msgs, list) or not msgs:
@@ -1482,7 +1363,8 @@ def assistant_chat(conn, params, body, *, memory=None):
             return 200, assistant.respond(conn, clean, memory=memory)
         return 200, assistant.respond(conn, clean)
     except drafter.DraftError as e:
-        raise ApiError(502, str(e))
+        print(f"[nova] model call failed: {type(e.__cause__ or e).__name__}", flush=True)
+        raise ApiError(502, drafter.friendly_error(e) + " Nothing was changed.", "provider")
 
 
 def prospect_search(conn, params, body):

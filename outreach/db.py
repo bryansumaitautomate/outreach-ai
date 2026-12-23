@@ -1,9 +1,8 @@
 """SQLite connection management and schema initialization.
 
 Connections use `sqlite3.Row` so rows behave like dicts. Foreign keys are
-enabled per-connection. A single module-level connection is used by the
-server (SQLite handles our low concurrency fine with check_same_thread off
-plus a short busy timeout); tests create isolated connections.
+enabled per-connection. The server opens one connection per API request:
+threads sharing one corrupt each other's statements and transactions.
 
 Also provides the transaction gate used by the models layer:
 
@@ -45,12 +44,18 @@ def connect(db_path: Path | str | None = None) -> sqlite3.Connection:
     path = Path(db_path) if db_path is not None else config.DB_PATH
     if str(path) != ":memory:":
         path.parent.mkdir(parents=True, exist_ok=True)
+    conn = open_sqlite(path)
+    conn.execute("PRAGMA journal_mode = WAL")
+    init_schema(conn)
+    return conn
+
+
+def open_sqlite(path: Path | str) -> sqlite3.Connection:
+    """A connection to a database whose schema is already in place."""
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    init_schema(conn)
     return conn
 
 

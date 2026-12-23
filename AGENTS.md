@@ -9,23 +9,27 @@ Production is Vercel + Postgres (Supabase). Local runs and default tests use SQL
 python3 run.py                              # http://127.0.0.1:8765
 python3 -W ignore -m unittest discover -s tests
 OUTREACH_TEST_PG="host=127.0.0.1 port=5432 user=postgres" python3 tests/pg_suite.py
-node --check web/js/new.js                  # after any JS edit
+node --check web/js/new.js                  # after any JS edit (each file you touched)
 ```
 
 Run the Postgres suite after touching SQL, `db.py` or `pg.py`; SQLite passing does not prove production works.
-It needs `psycopg` and a scratch server, never one with real data.
+It needs `psycopg`, `cryptography` and a scratch server, never one with real data.
 
 ## Map
 
 - `outreach/server.py`: routes, auth gate. `api.py`: handlers. `models.py`: data and business rules.
 - `outreach/worker.py`: scheduled sending and reply polling (`POST /api/worker/run`, every 15 min from n8n).
-- `outreach/assistant.py`: Nova's prompt and action validation. Its actions run in `api._run_nova_action`.
+- `outreach/assistant.py`: Nova's prompt and action validation. `nova.py`: chats, turns, approval cards.
+  Its actions run in `api._run_nova_action`.
 - `outreach/pg.py`: makes Postgres look like `sqlite3`. `api/index.py`: Vercel entry point.
-- `web/js/new.js`: the UI. `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
+- `web/js/new.js`: the UI. `web/js/nova.js`: Nova's chat, full page and widget. `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
 
 ## Rules that must hold
 
 - **Approval gate:** nothing sends without approval bound to that exact revision and recipient. Editing a draft clears it.
+- **Nova's cards:** its deletes, suppressions, sends and mail-releasing activations need a click on a server-written card.
+  A typed "yes" never counts, and a card whose scope changed is refused.
+- **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.
 - **No double sends:** live sends go through `models._transmit`, which claims the message before sending.
 - **Never fake a send:** when hosted with no working sender, hold the mail; don't mark it sent.
 - **Isolation:** scope every member-facing query with `models._scope()`. No actor (worker, tests) means unscoped.

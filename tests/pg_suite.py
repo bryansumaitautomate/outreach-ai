@@ -168,6 +168,19 @@ class PostgresTest(unittest.TestCase):
             models.set_actor(owner)
             self.assertTrue(models.add_suppression(c, email="same@x.example"))
         models.set_actor(None)
+        # Chats from before turns were claimed keep working after the upgrade.
+        c.execute("DELETE FROM app_schema")
+        c.executescript(
+            "DROP TABLE nova_proposals; DROP TABLE nova_turns; "
+            "ALTER TABLE nova_threads DROP COLUMN revision; "
+            "ALTER TABLE nova_threads DROP COLUMN turn_id; "
+            "INSERT INTO users (email, password_hash) VALUES ('u@u.example', 'x'); "
+            "INSERT INTO nova_threads (user_id, workspace, title, messages, updated) "
+            "SELECT id, email, 't', '[]', '' FROM users")
+        pg._ensure_schema(c)
+        row = c.execute("SELECT revision, turn_id FROM nova_threads").fetchone()
+        self.assertEqual((row[0], row[1]), (0, None))
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM nova_turns").fetchone()[0], 0)
         ran = []
         c.executescript = ran.append
         pg._ensure_schema(c)
@@ -204,11 +217,11 @@ def main():
     admin.execute(f"CREATE DATABASE {PREFIX}tpl")
     config.PG_DSN = dsn(PREFIX + "tpl")
     pg.connect().close()
-    names = ["tests.test_core", "tests.test_server", "tests.pg_suite"]
+    names = ["tests.test_core", "tests.test_server", "tests.test_nova", "tests.pg_suite"]
     count = collections.Counter(t.id().rsplit(".", 1)[0] for t in _tests(load(names))
                                 if t._testMethodName not in SQLITE_ONLY)
     groups = [[0, []] for _ in range(WORKERS)]
-    weight = lambda k: count[k] * (4 if "test_server" in k else 1)
+    weight = lambda k: count[k] * (4 if "test_server" in k or "test_nova" in k else 1)
     for k in sorted(count, key=weight, reverse=True):
         g = min(groups, key=lambda g: g[0])
         g[0] += weight(k)

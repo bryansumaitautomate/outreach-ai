@@ -3,6 +3,7 @@
 A cold-email outreach app: find companies, organise contacts, draft sequences
 (by template or AI), approve every email, and send from your own mailbox or
 domain. **Nova**, the built-in assistant, can do most of it from chat.
+It asks for a click before it deletes, suppresses or sends anything.
 
 It is an independent, clean-room project; see
 [docs/PROVENANCE.md](docs/PROVENANCE.md). Contributors and coding agents should

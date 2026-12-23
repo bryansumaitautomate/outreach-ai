@@ -1050,12 +1050,14 @@ def approve_message(conn, message_id: int, expected_revision: int,
     * Idempotent only for already-evidenced ELIGIBLE states at the matching
       revision/recipient; terminal states are always refused.
     """
+    s, a = _scope("cp.owner_email")
     with dbmod.atomic(conn):
         row = conn.execute(
             "SELECT m.status, m.approved_at, m.approved_recipient, m.revision, "
             "ct.email AS current_email "
             "FROM messages m JOIN contacts ct ON ct.id = m.contact_id "
-            "WHERE m.id=?", (message_id,)).fetchone()
+            "JOIN campaigns cp ON cp.id = m.campaign_id "
+            "WHERE m.id=?" + s, [message_id, *a]).fetchone()
         if row is None:
             raise ValueError("message not found")
         current_email = (row["current_email"] or "").strip().lower()
@@ -1088,6 +1090,64 @@ def approve_message(conn, message_id: int, expected_revision: int,
             raise StaleReviewError(
                 "message state changed during approval — refresh and retry")
     log_event(conn, "message_approved", entity=f"message:{message_id}")
+
+
+def approve_batch(conn, campaign_id: int, items: list[tuple[int, int, str]]):
+    """approve_message for a reviewed batch of (id, revision, recipient), in a
+    fixed number of queries. Every message must belong to ``campaign_id`` in the
+    acting workspace. Returns (approved ids, held {id, reason, detail})."""
+    s, a = _scope("cp.owner_email")
+    approved, held = [], []
+    items = list({i[0]: i for i in items}.values())
+    with dbmod.atomic(conn):
+        rows = {r["id"]: r for r in conn.execute(
+            "SELECT m.id, m.status, m.revision, ct.email FROM messages m "
+            "JOIN contacts ct ON ct.id=m.contact_id "
+            "JOIN campaigns cp ON cp.id=m.campaign_id WHERE m.campaign_id=?" + s,
+            [campaign_id, *a]).fetchall()}
+        ready = []
+        for mid, revision, recipient in items:
+            row = rows.get(mid)
+            recipient = (recipient or "").strip().lower()
+            current = ((row["email"] if row else "") or "").strip().lower()
+            if row is None:
+                held.append({"id": mid, "reason": "ineligible",
+                             "detail": "message not found in this campaign"})
+            elif not current:
+                held.append({"id": mid, "reason": "ineligible",
+                             "detail": "contact has no email address to approve for"})
+            elif row["revision"] != revision or current != recipient:
+                held.append({"id": mid, "reason": "changed",
+                             "detail": "content or recipient changed since review"})
+            elif row["status"] not in ("pending_approval", "approved", "scheduled"):
+                held.append({"id": mid, "reason": "ineligible",
+                             "detail": f"message in status '{row['status']}' cannot be approved"})
+            else:
+                ready.append((mid, revision, recipient))
+        now = _now_iso()
+        # Re-checks revision and status, so an edit that slips in is not covered.
+        for part in dbmod._chunks(ready):
+            marks = ",".join("(?,?,?)" for _ in part)
+            done = {r[0] for r in conn.execute(
+                "UPDATE messages SET status=CASE WHEN status='pending_approval' "
+                "THEN 'approved' ELSE status END, approved_at=?, updated_at=?, "
+                "approved_recipient=(SELECT LOWER(TRIM(ct.email)) FROM contacts ct "
+                "WHERE ct.id=messages.contact_id) "
+                "WHERE status IN " + _NON_TERMINAL_STATUSES +
+                " AND (id, revision, (SELECT LOWER(TRIM(ct.email)) FROM contacts ct "
+                f"WHERE ct.id=messages.contact_id)) IN (VALUES {marks}) RETURNING id",
+                [now, now, *(v for item in part for v in item)]).fetchall()}
+            for mid, _, _ in part:
+                if mid in done:
+                    approved.append(mid)
+                else:
+                    held.append({"id": mid, "reason": "changed",
+                                 "detail": "message changed during approval"})
+        actor = current_actor()
+        dbmod.insert_many(conn, "events", "type,entity,summary,meta,actor",
+                          [("message_approved", f"message:{mid}", "", "{}", actor)
+                           for mid in approved])
+    return approved, held
 
 
 def reject_message(conn, message_id: int) -> None:
@@ -1492,7 +1552,8 @@ def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
 
 
 def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
-                        send_fn=None, max_send: int | None = None) -> dict:
+                        send_fn=None, max_send: int | None = None,
+                        only_ids=None) -> dict:
     """Run a dispatch pass honoring all safeguards.
 
     When ``send_fn`` is None (the default) nothing goes on the wire — this is
@@ -1509,6 +1570,9 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
     against that snapshot, so an edit or schedule change that slips in
     cannot be marked sent (it is counted as held 'stale_state'). Live sends
     happen after that unit commits, so a slow mail server never holds a lock.
+
+    ``only_ids`` limits the pass to the messages someone just reviewed, so
+    sending one batch never releases other approved mail.
 
     Returns which messages were 'sent' and which were held and why.
     """
@@ -1550,7 +1614,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             "('approved','scheduled','pending_approval')",
             (campaign_id,),
         ).fetchall()
-        msgs = [dict(r) for r in msgs]
+        msgs = [dict(r) for r in msgs if only_ids is None or r["id"] in only_ids]
         sup_emails, sup_domains = suppression_sets(conn, campaign["owner_email"])
 
         decisions = scheduler.evaluate(

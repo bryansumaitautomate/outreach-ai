@@ -61,7 +61,7 @@ async function api(path, opts = {}) {
       if (location.hash !== "#/login") location.hash = "#/login";
     }
     const msg = data.error || `Request failed (${res.status})`;
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status, code: data.code });
   }
   return data;
 }

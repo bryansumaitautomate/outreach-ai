@@ -832,8 +832,11 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(plan("don't change the sender")["actions"], [])
         self.assertFalse(plan("use my sending domain missing.test")["actions"])
         snap["campaigns"][0]["from_email"] = "existing@test.com"
-        self.assertEqual([a["type"] for a in plan("get it ready")["actions"]],
+        self.assertEqual([a["type"] for a in plan("for all contacts, get it ready")["actions"]],
                          ["generate_drafts"])
+        asked = plan("get it ready")            # nobody said who: ask once
+        self.assertEqual((asked["reply"], asked["actions"]), ("Who should I draft for?", []))
+        self.assertIn("The list “Clients”", asked["choices"])
         snap["campaigns"].append({"id": 8, "name": "Cold Leads"})
         self.assertIn("Which campaign", plan("set my sender")["reply"])
 

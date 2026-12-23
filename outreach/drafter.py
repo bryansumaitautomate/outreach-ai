@@ -18,8 +18,11 @@ synthetic data and never touch the network.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 
 from . import config, models, secrets
 from . import db as dbmod
@@ -78,7 +81,7 @@ def list_models(provider: str | None, api_key: str) -> list[str]:
     req = urllib.request.Request(url, headers={
         "accept": "application/json", "user-agent": _UA, **headers})
     try:
-        with urllib.request.urlopen(req, timeout=config.AI_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=_time_left()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -101,6 +104,52 @@ def list_models(provider: str | None, api_key: str) -> list[str]:
 
 def _default_model(provider: str) -> str:
     return _DEFAULT_MODEL.get(provider) or config.AI_MODEL
+
+
+_budget = threading.local()
+
+
+@contextmanager
+def time_budget(seconds: float):
+    """Cap the total time every model call in this block may take, so a chat turn
+    that needs several calls still answers before the browser gives up."""
+    _budget.until = time.monotonic() + seconds
+    try:
+        yield
+    finally:
+        _budget.until = None
+
+
+def _time_left() -> float:
+    until = getattr(_budget, "until", None)
+    if until is None:
+        return config.AI_TIMEOUT
+    left = until - time.monotonic()
+    if left < 2:
+        raise DraftError("the AI model took too long")
+    return min(config.AI_TIMEOUT, left)
+
+
+def friendly_error(e: Exception) -> str:
+    """What to tell the member about a failed model call. Provider text can hold
+    account details, so it is never passed on."""
+    cause = e.__cause__
+    if isinstance(cause, urllib.error.HTTPError):
+        if cause.code in (401, 403):
+            return "Your AI provider rejected the saved key. Update it in Settings, then try again."
+        if cause.code == 429:
+            return "Your AI provider is limiting requests or is out of credit. Wait a minute, then try again."
+        if cause.code in (400, 404):
+            return "Your AI provider refused the request. Check the selected model in Settings."
+        return "Your AI provider is having trouble. Try again in a moment."
+    reason = getattr(cause, "reason", cause)
+    if isinstance(reason, TimeoutError) or "too long" in str(e):
+        return "Your AI model took too long to answer. Try again."
+    if isinstance(cause, OSError):
+        return "I couldn't reach your AI provider. Try again in a moment."
+    if "AI key" in str(e):
+        return str(e)
+    return "Your AI model sent a reply I couldn't use. Try again, or pick another model."
 
 
 class DraftError(RuntimeError):
@@ -355,7 +404,7 @@ def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
             "x-title": "Outreach",
         })
     try:
-        with urllib.request.urlopen(req, timeout=config.AI_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=_time_left()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, ValueError, OSError) as e:
         raise DraftError(f"model request failed: {e}") from e
@@ -368,7 +417,7 @@ def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
             err = f" ({data['error'].get('message', '')})"
         raise DraftError(f"unexpected response from the model{err}")
-    if not text.strip():
+    if not isinstance(text, str) or not text.strip():
         raise DraftError("empty response from the model")
     return text
 
@@ -390,14 +439,14 @@ def _anthropic_call(system: str, prompt: str, api_key: str, model: str, usage=No
             "anthropic-version": "2023-06-01",
         })
     try:
-        with urllib.request.urlopen(req, timeout=config.AI_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=_time_left()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, ValueError, OSError) as e:
         raise DraftError(f"Anthropic request failed: {e}") from e
     if usage is not None and isinstance(data, dict) and isinstance(data.get("usage"), dict):
         usage.update(data["usage"])
-    parts = data.get("content") or []
-    text = "".join(p.get("text", "") for p in parts
+    parts = data.get("content") if isinstance(data, dict) else None
+    text = "".join(str(p.get("text") or "") for p in (parts if isinstance(parts, list) else [])
                    if isinstance(p, dict) and p.get("type") == "text")
     if not text.strip():
         raise DraftError("empty response from the model")

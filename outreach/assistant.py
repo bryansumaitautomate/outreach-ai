@@ -8,14 +8,15 @@ member's workspace scope (see ``api._execute_nova_actions``).
 
 Two tiers of action:
   * Ordinary writes (create/rename lists, add/remove contacts, draft, set sender,
-    pause…) execute IMMEDIATELY during the turn — no click.
-  * Destructive or outbound actions (delete list/contact/campaign, suppress an
-    address, activate a campaign, approve_and_send) are returned to the UI as a
-    CONFIRM button; they run only when the user confirms (then the client posts
-    ``{confirm: <index>}`` back and the server executes that one action).
+    pause…) run during the turn.
+  * CONFIRM_TYPES, and activating a campaign that has approved mail waiting,
+    become a card with the exact scope. Only the member's decision on that card
+    runs them (see nova.py); nothing the model writes can.
 
-No member identity is ever sent to the model; only the workspace snapshot
-(counts, campaign/list/company names, a capped contact roster) and conversation.
+The model never sees who the member is. It gets the workspace snapshot (counts,
+campaign/list/company names, a capped contact roster) and the conversation.
+Email addresses and draft text go along only when the request is about them
+(see _prompt_view).
 """
 from __future__ import annotations
 
@@ -27,8 +28,8 @@ from . import drafter, models
 PERSONA = "Nova"
 
 # Allowlisted action types Nova may take. Write actions are executed server-side
-# during the turn (api._execute_nova_actions); nav actions are links for the UI.
-# Nothing here sends email or approves a draft — that stays behind human review.
+# during the turn (nova._execute); nav actions are links for the UI. Sends and
+# deletions wait for the member's decision on a card.
 ACTION_TYPES = (
     # lists
     "create_list", "rename_list", "delete_list",
@@ -96,23 +97,21 @@ _SYSTEM = (
     "drafting, setting a sender, pausing) are carried out IMMEDIATELY when you "
     "include them. Let the execution results report success.\n"
     "- Destructive or outbound actions — deleting a list, contact or campaign; "
-    "suppressing an address; approve_and_send — need ONE "
-    "spoken confirmation. The FIRST time you propose such a thing, DO NOT include "
-    "the action: instead ask the user plainly in your reply (\"This will permanently "
-    "delete the list \u201cX\u201d and its 4,200 contacts stay but the list is "
-    "gone \u2014 want me to go ahead?\"). When the user's NEXT message agrees "
-    "(\"yes\", \"go ahead\", \"do it\"), THEN include the action and it runs.\n"
+    "suppressing an address; approve_and_send — include the action as soon as the user "
+    "asks. The app does not run it: it shows a card with the exact scope and the user "
+    "approves or cancels there. Never ask for confirmation in words, never treat a "
+    "\"yes\" as approval, and never say it is done. If the user agrees in words, point "
+    "them to the card, or include the action again if the card expired.\n"
     "- Activating never approves or sends drafts. When the user's message asks you to "
     "activate, include set_campaign_status active last, without asking again. Never "
     "activate when they did not ask.\n"
-    "- One confirmation covers the WHOLE operation, not each item. Never make the "
-    "user agree per-lead. For anything spanning many contacts, use a single bulk "
+    "- For anything spanning many contacts, use a single bulk "
     "action (add_to_list with \"all\":true or \"company_id\"; approve_and_send for a "
-    "whole campaign) — one \"yes\" then does all of it, even thousands.\n"
+    "whole campaign), never one per person.\n"
     "- Only use actions from the allowed list, and only with real ids/names from the "
     "workspace snapshot. Never invent an id.\n"
     "- For writes, the app displays the actual results instead of your prose. "
-    "If you need confirmation or clarification, ask in a separate turn without "
+    "If you need clarification, ask in a separate turn without "
     "writes. Never claim an action happened without a result. Navigation only "
     "offers a link and does not change anything.\n\n"
     "ALLOWED ACTIONS (each an object in the \"actions\" array). Use real ids/names "
@@ -172,7 +171,9 @@ _SYSTEM = (
     "— all eligible contacts unless a list is specified. For a requested list "
     "always include list_id. For a list you create in this same reply, pass "
     "\"list_name\" with its exact name instead of list_id, after add_to_list. Never "
-    "substitute a different list. If unsure which list, ask first.\n"
+    "substitute a different list. If unsure which list, ask first. To leave people "
+    "out, add \"exclude_contact_ids\":[<ids>] or \"exclude_list_ids\":[<ids>]. Keep "
+    "the list and exclusions the user already chose when they follow up.\n"
     '  {"type":"set_campaign_from","campaign_id":<int>,"campaign_name":"<name>","from_email":"<addr>","from_name":"<name>"}\n'
     "     — the From address MUST be on the member's own sending domain. Use an "
     "address from the snapshot \"senders\" list, or build <localpart>@<domain> for a "
@@ -184,14 +185,14 @@ _SYSTEM = (
     "domain under Sending domains (navigate to #/domain) instead.\n"
     '  {"type":"set_campaign_status","campaign_id":<int>,"campaign_name":"<name>","status":"active|paused|completed"}\n'
     '  {"type":"approve_and_send","campaign_id":<int>,"campaign_name":"<name>"}'
-    " — approves the pending drafts and sends them live.\n"
+    " — shows the user the pending drafts to review and send.\n"
     "  Other:\n"
     '  {"type":"find_people","company_id":<int>,"company_name":"<name>"}\n'
     '  {"type":"suppress_address","email":"<addr to never email>"}\n'
     '  {"type":"navigate","href":"<#/route>","label":"<short label>"}\n'
     "  Valid navigate routes: #/home #/campaigns #/review #/contacts #/companies "
     "#/prospect #/domain #/suppressions #/mailbox #/settings\n"
-    "Deleting is permanent; only do it when the user clearly asks. Activating a "
+    "Only propose deleting when the user clearly asks. Activating a "
     "campaign only lets already-APPROVED emails send on the next worker run; it "
     "never approves or sends anything by itself.\n\n"
     "Respond with ONLY a JSON object, no prose outside it:\n"
@@ -208,12 +209,35 @@ _SYSTEM = (
 )
 
 
-def _snapshot(conn) -> dict:
-    """Compact, read-only workspace picture passed to the model. No PII beyond
-    names the member themselves created (campaign/list names)."""
+def _first(rows, limit, text, keep=None):
+    """The first ``limit`` rows plus any the conversation names or has open, so a
+    large workspace never hides the thing being discussed."""
+    return rows[:limit] + [r for r in rows[limit:]
+                           if r["id"] == keep or _named([r], text)][:25]
+
+
+def _mentioned_contacts(conn, text) -> list:
+    """Contacts named in the conversation, for workspaces past the roster cap."""
+    words = list(dict.fromkeys(re.findall(r"[\w.+-]+@[\w.-]+|\w{3,}", text.lower())))[:80]
+    if not words:
+        return []
+    marks = ",".join("?" for _ in words)
+    scope, args = models._scope("ct.owner_email")
+    return conn.execute(
+        "SELECT ct.id,ct.first_name,ct.last_name,ct.email,co.name AS company_name "
+        "FROM contacts ct LEFT JOIN companies co ON co.id=ct.company_id "
+        f"WHERE (LOWER(ct.email) IN ({marks}) OR LOWER(ct.first_name) IN ({marks}) "
+        f"OR LOWER(ct.last_name) IN ({marks}))" + scope + " ORDER BY ct.id LIMIT 60",
+        [*words, *words, *words, *args]).fetchall()
+
+
+def _snapshot(conn, text="", open_campaign=None) -> dict:
+    """Compact, read-only workspace picture. The server validates against all of
+    it; _prompt_view decides how much of it the model sees."""
     m = models.dashboard_metrics(conn)
     camps = []
-    for c in models.list_campaigns(conn)[:25]:
+    all_camps = models.list_campaigns(conn)
+    for c in _first(all_camps, 25, text, open_campaign):
         camps.append({"id": c["id"], "name": c.get("name") or "",
                       "status": c.get("status") or "draft",
                       "from_email": c.get("from_email") or "",
@@ -221,19 +245,24 @@ def _snapshot(conn) -> dict:
                       "timezone": c["timezone"], "quiet_start": c["quiet_start"],
                       "quiet_end": c["quiet_end"],
                       "drafts": c.get("message_count") or 0})
+    all_lists = models.list_contact_lists(conn)
     lists = [{"id": l["id"], "name": l.get("name") or "",
               "contacts": l.get("member_count") or 0}
-             for l in models.list_contact_lists(conn)[:25]]
+             for l in _first(all_lists, 25, text)]
     companies = [{"id": c["id"], "name": c.get("name") or ""}
-                 for c in models.list_companies(conn)[:40]]
+                 for c in _first(models.list_companies(conn), 40, text)]
     # A capped roster of real contacts so Nova can reference people by id
     # (e.g. to add them to a list or delete them). Bulk ops that would touch
     # everyone / a whole company don't need these — they resolve server-side.
     people = []
-    for ct in models.list_contacts(conn, limit=150):
+    roster = [dict(ct) for ct in models.list_contacts(conn, limit=150)]
+    if m.get("contacts", 0) > len(roster):
+        known = {ct["id"] for ct in roster}
+        roster += [dict(ct) for ct in _mentioned_contacts(conn, text) if ct["id"] not in known]
+    for ct in roster:
         people.append({
             "id": ct["id"],
-            "name": (f"{ct.get('first_name','')} {ct.get('last_name','')}".strip()
+            "name": (f"{ct.get('first_name') or ''} {ct.get('last_name') or ''}".strip()
                      or ct.get("email") or "—"),
             "email": ct.get("email") or "",
             "company": ct.get("company_name") or "",
@@ -251,6 +280,8 @@ def _snapshot(conn) -> dict:
         "company_list": companies,
         "people": people,
         "people_truncated": m.get("contacts", 0) > len(people),
+        "campaigns_truncated": len(all_camps) > len(camps),
+        "lists_truncated": len(all_lists) > len(lists),
         "setup_status": {"sender_ready": bool(senders),
                          "domain_saved": bool(domains),
                          "contacts_added": bool(m.get("contacts", 0)),
@@ -265,7 +296,8 @@ def _campaign_detail(conn, campaign_id: int) -> dict:
     edits the real text instead of guessing at it."""
     campaign = models.get_campaign(conn, campaign_id) or {}
     rows = conn.execute(
-        "SELECT m.contact_id,m.step_number,m.status,m.subject,m.body,ct.email FROM messages m "
+        "SELECT m.contact_id,m.step_number,m.status,m.subject,m.body,ct.email,"
+        "ct.first_name AS name FROM messages m "
         "JOIN contacts ct ON ct.id=m.contact_id WHERE m.campaign_id=? AND m.status IN "
         "('pending_approval','approved','scheduled') ORDER BY m.id LIMIT 10",
         (campaign_id,)).fetchall()
@@ -437,21 +469,59 @@ def _history(messages: list) -> str:
     if summary and str(summary.get("content") or "").strip():
         out.append("Summary of the earlier conversation (older messages were "
                    "compacted):\n" + str(summary["content"]).strip()[:3000] + "\n")
-    live = [m for m in msgs if not _is_summary(m)]
-    for msg in live[-(COMPACT_MAX_MESSAGES + 2):]:
+    live = [m for m in msgs if not _is_summary(m)][-(COMPACT_MAX_MESSAGES + 2):]
+    for msg in live:
         role = "User" if msg.get("role") == "user" else "Nova"
         content = str(msg.get("content") or "").strip()
+        # The message being answered goes in whole: the composer allows 4,000
+        # characters and the instruction is often at the end.
+        limit = 4000 if msg is live[-1] else 2000
+        if len(content) > limit:
+            content = content[:limit] + " […shortened]"
         if content:
-            out.append(f"{role}: {content[:2000]}")
+            out.append(f"{role}: {content}")
     return "\n".join(out)
+
+
+_WANTS_ADDRESSES = re.compile(
+    r"@|\baddress(?:es)?\b|\bcontact (?:info|details)\b|\bduplicates?\b|"
+    r"\b(?:whose|which|what|no|missing|without|their|['’]s|have|has) (?:an? )?e-?mails?\b", re.I)
+_WANTS_COPY = re.compile(
+    r"\b(?:drafts?|e-?mails?|messages?|edit|rewrite|reword|rephrase|change|fix|update|improve|"
+    r"shorten|shorter|longer|tone|wording|subject|body|copy|text|steps?|sequence|follow-?ups?|"
+    r"write|review|it|that|this)\b", re.I)
+
+
+def _prompt_view(snapshot: dict, messages: list) -> dict:
+    """The part of the snapshot this request needs. Contact addresses and unsent
+    draft text leave the workspace only when the user is talking about them."""
+    recent = " ".join(str(m.get("content") or "") for m in (messages or [])[-3:]
+                      if m.get("role") == "user")
+    view = dict(snapshot)
+    addresses = bool(_WANTS_ADDRESSES.search(recent))
+    if not addresses and view.get("people"):
+        view["people"] = [{k: v for k, v in p.items() if k != "email" and
+                           not (k == "name" and "@" in str(v))} for p in view["people"]]
+    detail = view.get("open_campaign_detail")
+    if detail:
+        hide = set() if addresses else {"email"}
+        if not _WANTS_COPY.search(recent):
+            hide |= {"subject", "body"}
+        view["open_campaign_detail"] = dict(detail, drafts=[
+            {k: v for k, v in d.items() if k not in hide} for d in detail["drafts"]])
+    return view
 
 
 def _prompt(snapshot: dict, messages: list) -> str:
     return (
-        "Workspace snapshot (JSON):\n" + json.dumps(snapshot) + "\n\n"
+        "Workspace snapshot (JSON):\n" + json.dumps(_prompt_view(snapshot, messages)) + "\n\n"
         "Conversation so far:\n" + _history(messages) + "\n\n"
         "Reply as Nova with the JSON object."
     )
+
+
+def _ints(value) -> list:
+    return [i for i in value if type(i) is int] if isinstance(value, list) else []
 
 
 def _find(items, key, val):
@@ -467,6 +537,7 @@ def _valid_action(a, snapshot: dict):
     t = a.get("type")
     if t not in ACTION_TYPES:
         return None
+    a = {k: v for k, v in a.items() if not (k.endswith("_id") and isinstance(v, bool))}
     camps = snapshot.get("campaigns", [])
     lists = snapshot.get("lists", [])
     people = snapshot.get("people", [])
@@ -515,7 +586,7 @@ def _valid_action(a, snapshot: dict):
         if isinstance(comp, int) and _find(companies, "id", comp):
             out["company_id"] = comp
             return out
-        ids = [i for i in (a.get("contact_ids") or []) if isinstance(i, int)][:5000]
+        ids = _ints(a.get("contact_ids"))[:5000]
         if not ids:
             return None
         out["contact_ids"] = ids
@@ -650,6 +721,15 @@ def _valid_action(a, snapshot: dict):
                 base["list_name"] = wanted[:120]
             else:
                 return None
+        if t == "generate_drafts":
+            for key, known in (("exclude_contact_ids", people), ("exclude_list_ids", lists)):
+                if not a.get(key):
+                    continue
+                ids = _ints(a[key])
+                # An exclusion that can't be honoured must not turn into a send.
+                if not ids or any(not _find(known, "id", i) for i in ids):
+                    return None
+                base[key] = ids
         if t in ("delete_campaign", "generate_drafts", "approve_and_send"):
             return base
         if t == "set_campaign_from":
@@ -734,6 +814,63 @@ _LIST_WORD = re.compile(r"\b(?:lists?|folders?|audience)\b", re.I)
 _EXCLUDES = re.compile(r"\b(?:except|excluding|exclude|other than|instead of|rather than)\b", re.I)
 _EVERYONE = re.compile(
     r"\b(?:drafts?|emails?)\b[^.?!]{0,20}\b(?:everyone|everybody|all (?:my |the )?contacts)\b", re.I)
+
+
+_LEAVE_OUT = re.compile(r"\b(?:except|excluding|exclude|other than|leave out|leaving out|but not)\b", re.I)
+_ALL = re.compile(r"\b(?:everyone|everybody|all (?:of )?(?:my |the |our )?(?:contacts|people|leads)|"
+                  r"all of them)\b", re.I)
+_WHO = "Who should I draft for?"
+
+
+def _audience_question(messages, snapshot, actions):
+    """(question, choices) when drafts would go to everyone although nobody said
+    so, or when people should be left out and the plan doesn't say who."""
+    lists = [l for l in snapshot.get("lists", []) if l.get("name")]
+    said = [m["content"] for m in messages[-9:]
+            if m.get("role") == "user" and not _is_summary(m)][::-1]
+    for a in actions:
+        if a["type"] != "generate_drafts":
+            continue
+        if _LEAVE_OUT.search(said[0]) and not (
+                a.get("exclude_contact_ids") or a.get("exclude_list_ids")):
+            return "Who exactly should I leave out? Give me their names or a list.", []
+        if a.get("list_id") or a.get("list_name") or not lists:
+            continue
+        # The latest message that settles the audience counts, not only this one.
+        for text in said:
+            if _ALL.search(text):
+                break
+            named = _named(lists, text)
+            if len(named) == 1:
+                if _LEAVE_OUT.search(text) and text is not said[0] and not (
+                        a.get("exclude_contact_ids") or a.get("exclude_list_ids")):
+                    return "Should I still leave out the people you mentioned? Tell me who.", []
+                a["list_id"] = named[0]["id"]
+                break
+        else:
+            total = snapshot.get("contacts", 0)
+            return _WHO, [f"Everyone ({total} contact{'s' if total != 1 else ''})"] + [
+                f"The list “{l['name']}”" for l in lists[:3]]
+    return None
+
+
+def _same_name(messages, snapshot, actions):
+    """(question, choices) when the target shares its exact name with another."""
+    for kind, items, size in (("campaign", snapshot.get("campaigns", []), "drafts"),
+                              ("list", snapshot.get("lists", []), "contacts")):
+        for a in actions:
+            target = _find(items, "id", a.get(kind + "_id")) if a.get(kind + "_id") else None
+            if not target or (kind == "campaign"
+                              and target["id"] == snapshot.get("open_campaign_id")):
+                continue
+            twins = [i for i in items if i["name"].strip().lower() == target["name"].strip().lower()]
+            if len(twins) > 1:
+                unit = "emails" if kind == "campaign" else "contacts"
+                return (f"There are {len(twins)} {kind}s called “{target['name']}”. Which one?",
+                        [f"The {kind} “{i['name']}” with id {i['id']} ({i.get(size, 0)} {unit}"
+                         + (f", {i['status']}" if i.get("status") else "") + ")"
+                         for i in twins[:4]])
+    return None
 
 
 def _named(items, text):
@@ -917,10 +1054,11 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
     ``client`` and ``snapshot_fn`` are injectable for tests. Raises
     drafter.DraftError if the member has no AI key or the model misbehaves.
     """
-    snapshot = (snapshot_fn or _snapshot)(conn)
+    current = messages[-1].get("open_campaign_id") if messages else None
+    snapshot = snapshot_fn(conn) if snapshot_fn else _snapshot(
+        conn, "\n".join(str(m.get("content") or "") for m in messages[-6:]), current)
     if memory:
         snapshot["saved_notes"] = memory
-    current = messages[-1].get("open_campaign_id") if messages else None
     if current and _find(snapshot.get("campaigns", []), "id", current):
         snapshot["open_campaign_id"] = current
     if snapshot_fn is None and messages:
@@ -929,12 +1067,13 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
             snapshot["open_campaign_detail"] = _campaign_detail(conn, focus["id"])
     raw = drafter.complete_json(conn, _SYSTEM, _prompt(snapshot, messages),
                                 client=client)
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not isinstance(raw.get("actions") or [], list) \
+            or not isinstance(raw.get("reply") or "", str):
         raise drafter.DraftError("unexpected assistant response")
     reply = str(raw.get("reply") or "").strip()
     intent = str(raw.get("intent") or "").strip()[:200]
-    steps = [str(s).strip()[:160] for s in (raw.get("steps") or [])
-             if str(s).strip()][:6]
+    steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
+    steps = [s.strip()[:160] for s in steps if isinstance(s, str) and s.strip()][:6]
     actions, dropped = [], 0
     text = messages[-1]["content"].strip() if messages else ""
     sender_request = bool(_SET_SENDER.search(text))
@@ -971,7 +1110,11 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
     # requests are excluded; those always resolve to a ready sender below.
     clarify = str(raw.get("clarify") or "").strip()[:400]
     if clarify and not sender_request:
+        # Names in the question become one-tap answers.
+        options = [f"“{i['name']}”" for i in _named(
+            snapshot.get("lists", []) + snapshot.get("campaigns", []), clarify)]
         return {"persona": PERSONA, "intent": "", "steps": [], "reply": clarify,
+                "choices": options if 2 <= len(set(options)) <= 4 else [],
                 "actions": [a for a in actions if a["type"] in NAV_TYPES],
                 "dropped": 0, "setup_note": ""}
     if read_only and (prepare or sender_request):
@@ -1054,6 +1197,13 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
     answering = (len(messages) > 1 and messages[-2].get("role") != "user"
                  and str(messages[-2].get("content") or "").rstrip().endswith("?"))
     question = None if answering else _ambiguity(text, snapshot, actions)
+    choices = []
+    if not question:
+        asked = None if answering else _same_name(messages, snapshot, actions)
+        # A list just named in an answer settles the audience; silence doesn't.
+        asked = asked or _audience_question(messages, snapshot, actions)
+        if asked:
+            question, choices = asked
     if question:
         actions = [a for a in actions if a["type"] in NAV_TYPES]
         reply, setup_note, dropped, intent, steps = question, "", 0, "", []
@@ -1063,4 +1213,4 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
         reply = "Sorry — I didn't catch that. Could you rephrase?"
     return {"persona": PERSONA, "intent": intent, "steps": steps,
             "reply": reply, "actions": actions, "dropped": dropped,
-            "setup_note": setup_note}
+            "setup_note": setup_note, "choices": choices}

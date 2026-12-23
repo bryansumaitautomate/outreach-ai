@@ -18,7 +18,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import api, config, db
+from . import api, config, db, nova
 from .api import ApiError
 
 MAX_BODY = 1024 * 1024          # 1 MiB JSON cap
@@ -135,6 +135,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # Injected by serve(): open sqlite connection + web root.
     conn: db.sqlite3.Connection
+    sqlite_path: str | None = None   # set: each API request opens its own connection
     web_root: Path
 
     # ---- infrastructure ---------------------------------------------------
@@ -467,10 +468,14 @@ class Handler(BaseHTTPRequestHandler):
 
         # API?
         if path.startswith("/api/"):
+            own = db.open_sqlite(self.sqlite_path) if self.sqlite_path else None
+            if own:
+                self.conn = own     # never share one between threads
             try:
                 self._handle_api(path, params)
             except ApiError as e:
-                self._json(e.status, {"error": e.message})
+                self._json(e.status, dict({"error": e.message},
+                                          **({"code": e.code} if e.code else {})))
             except Exception as e:  # noqa: BLE001 — convert to 500, log details
                 print(f"[http] internal error on {path}: {e!r}")
                 self._json(500, {"error": "Something went wrong on our side. "
@@ -479,6 +484,9 @@ class Handler(BaseHTTPRequestHandler):
                 release = getattr(self.conn, "release", None)
                 if release:          # Postgres: hand this thread's link back
                     release()
+                if own:
+                    del self.conn
+                    own.close()
             return
 
         if self.command in ("GET", "HEAD"):
@@ -536,8 +544,16 @@ class Handler(BaseHTTPRequestHandler):
         chat = re.fullmatch(r"/api/assistant/threads(?:/([1-9][0-9]{0,17}))?", path)
         if chat:
             thread_id = int(chat[1]) if chat[1] else None
-            self._json(200, api.assistant_threads(self.conn, user["id"], self.command,
-                                                  thread_id, body))
+            self._json(200, nova.threads(self.conn, user["id"], self.command,
+                                         thread_id, body))
+            return
+        chat = re.fullmatch(r"/api/assistant/requests/([A-Za-z0-9_-]{8,64})", path)
+        if chat and self.command == "GET":
+            self._json(200, nova.request_status(self.conn, user["id"], chat[1]))
+            return
+        chat = re.fullmatch(r"/api/assistant/proposals/([1-9][0-9]{0,17})", path)
+        if chat and self.command == "GET":
+            self._json(200, nova.proposal_review(self.conn, user["id"], int(chat[1])))
             return
 
         # ---- workspaces (own workspace + any you were added to) ----
@@ -783,7 +799,11 @@ class Server(ThreadingHTTPServer):
 
 def serve(db_path=None, host: str = config.HOST, port: int = config.PORT):
     conn = db.connect(db_path)
+    path = str(db_path if db_path is not None else config.DB_PATH)
+    # Postgres already gives each thread its own; an in-memory database has only one.
+    shared = path == ":memory:" or not isinstance(conn, db.sqlite3.Connection)
     handler = type("BoundHandler", (Handler,), {"conn": conn,
+                                                "sqlite_path": None if shared else path,
                                                 "web_root": config.WEB_DIR})
     httpd = Server((host, port), handler)
     print(f"* Outreach running at http://{host}:{port}  (loopback only; "

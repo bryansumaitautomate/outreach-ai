@@ -1877,7 +1877,7 @@ class AssistantApiTest(ServerTestBase):
 
     def test_nova_edits_steps_drafts_and_contacts(self):
         ids, warm, cid = self._audience()
-        self._nova("draft", {"type": "create_first_step", "campaign_id": cid, "subject": "Old",
+        self._nova("draft for everyone", {"type": "create_first_step", "campaign_id": cid, "subject": "Old",
                              "body": "Hi {{first_name}}"},
                    {"type": "generate_drafts", "campaign_id": cid})
         out = self._nova("change sam's email", {"type": "edit_draft", "campaign_id": cid,
@@ -1921,7 +1921,7 @@ class AssistantApiTest(ServerTestBase):
 
     def test_review_bulk_reject_restore_delete(self):
         ids, warm, cid = self._audience()
-        self._nova("draft", {"type": "create_first_step", "campaign_id": cid, "subject": "Hi",
+        self._nova("draft for everyone", {"type": "create_first_step", "campaign_id": cid, "subject": "Hi",
                              "body": "Hello {{first_name}}"},
                    {"type": "generate_drafts", "campaign_id": cid})
         bulk = lambda action, mids: self.post("/api/messages/bulk",
@@ -2080,29 +2080,6 @@ class AssistantApiTest(ServerTestBase):
         self.cookie = original
         self.assertEqual(self.request("DELETE", url)[0], 200)
         self.assertEqual(self.get(path)[1]["threads"], [])
-
-    def test_action_executes_when_nova_includes_it(self):
-        # Confirmation is conversational: Nova asks in chat, and once the user
-        # agrees it includes the action, which then runs server-side — including
-        # destructive ones. (Here respond is mocked, standing in for the
-        # post-agreement turn.)
-        from unittest.mock import patch
-        path = "/api/assistant/threads"
-        lid = self.post("/api/lists", {"name": "Scratch"})[1]["id"]
-        names = lambda: [l["name"] for l in self.get("/api/lists")[1]["lists"]]
-        self.assertIn("Scratch", names())
-        with patch("outreach.drafter.is_enabled", return_value=True), \
-                patch("outreach.assistant.respond", return_value={
-                    "reply": "Done \u2014 deleted it.",
-                    "actions": [{"type": "delete_list", "list_id": lid,
-                                 "list_name": "Scratch"}]}):
-            status, chat, _, _ = self.post(
-                path, {"workspace": "member@example.com", "text": "yes, delete it"})
-            self.assertEqual(status, 200, chat)
-            # The list is gone, and no button is left dangling in the UI.
-            self.assertNotIn("Scratch", names())
-            self.assertEqual(chat["messages"][1]["actions"], [])
-            self.assertIn("Deleted the list", chat["messages"][1]["content"])
 
     def test_create_list_then_add_contacts_same_turn(self):
         # Regression: Nova made the list but "added" no contacts because the
