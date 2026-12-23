@@ -948,6 +948,19 @@ body[data-ui="new"] .w-note .ic { flex: none; margin-top: 1px; }
 body[data-ui="new"] .w-note.ok { background: var(--w-ok-soft); border-color: var(--w-ok-border); color: var(--w-ok-ink); }
 body[data-ui="new"] .w-note.warn { background: var(--w-warn-soft); border-color: var(--w-warn-border); color: var(--w-warn-ink); }
 body[data-ui="new"] .w-note.bad { background: var(--w-bad-soft); border-color: var(--w-bad-border); color: var(--w-bad-ink); }
+/* A notice with an action button on the right (e.g. "Set sender"). */
+body[data-ui="new"] .w-note-cta { align-items: center; }
+body[data-ui="new"] .w-note-cta > div { flex: 1 1 auto; min-width: 0; }
+body[data-ui="new"] .w-note-cta > .btn { flex: none; margin-left: auto; white-space: nowrap; }
+body[data-ui="new"] .w-note code {
+  font-size: .92em; padding: 1px 5px; border-radius: 5px;
+  background: rgba(0, 0, 0, .06); word-break: break-all;
+}
+body[data-ui="new"][data-theme="dark"] .w-note code { background: rgba(255, 255, 255, .1); }
+@media (max-width: 560px) {
+  body[data-ui="new"] .w-note-cta { flex-wrap: wrap; }
+  body[data-ui="new"] .w-note-cta > .btn { margin-left: 34px; }
+}
 
 /* ---- checkbox cells ---- */
 body[data-ui="new"] .w-ck { width: auto; accent-color: var(--w-accent); }

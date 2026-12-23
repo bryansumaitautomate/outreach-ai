@@ -697,6 +697,37 @@ class AuthAndDomainTest(ServerTestBase):
         self.assertEqual(status, 401)   # server-side session is gone
         self.cookie = None
 
+    def test_senders_endpoint_lists_ready_from_addresses(self):
+        import sqlite3 as _sq
+        _, _, headers, _ = self.post("/api/auth/register", {
+            "email": "sender-owner@example.com", "password": "long-enough-pass-1"})
+        self.cookie = self._cookie_from(headers)
+        # No verified mailbox or domain yet → empty senders, empty domains.
+        status, body, _, _ = self.get("/api/senders")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"senders": [], "domains": []})
+        # Add a sending domain, then mark it verified with a default From.
+        self.post("/api/domains", {"domain": "acme.com", "role": "sending"})
+        db = _sq.connect(self.db_path)
+        try:
+            db.execute("UPDATE sending_domains SET verified_at='2026-01-01', "
+                       "from_email='hi@acme.com', from_name='Acme' "
+                       "WHERE domain='acme.com'")
+            db.commit()
+        finally:
+            db.close()
+        status, body, _, _ = self.get("/api/senders")
+        self.assertEqual(status, 200)
+        self.assertEqual([s["email"] for s in body["senders"]], ["hi@acme.com"])
+        self.assertEqual(body["senders"][0]["name"], "Acme")
+        dom = next(d for d in body["domains"] if d["domain"] == "acme.com")
+        self.assertTrue(dom["verified"])
+        # Another member doesn't see this owner's senders.
+        _, _, headers2, _ = self.post("/api/auth/register", {
+            "email": "other-owner@example.com", "password": "long-enough-pass-1"})
+        self.cookie = self._cookie_from(headers2)
+        self.assertEqual(self.get("/api/senders")[1], {"senders": [], "domains": []})
+
     def test_sending_domain_flow(self):
         status, _, headers, _ = self.post("/api/auth/register", {
             "email": "owner2@example.com", "password": "long-enough-pass-1"})

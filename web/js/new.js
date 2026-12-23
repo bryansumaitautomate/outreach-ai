@@ -1540,12 +1540,12 @@ function campaignStatusPill(s) {
 }
 
 NV.campaigns = async (el) => {
-  const [cR, mbR] = await Promise.all([
+  const [cR, sndR] = await Promise.all([
     api("/api/campaigns").catch(() => ({ campaigns: [] })),
-    api("/api/mailboxes").catch(() => ({ mailboxes: [] })),
+    api("/api/senders").catch(() => ({ senders: [], domains: [] })),
   ]);
   const camps = cR.campaigns || [];
-  const mbx = mbR.mailboxes || [];
+  const senders = sndR.senders || [];
 
   const head = `<div class="w-row"><div class="w-grow">${wHead("Campaigns", "Each campaign turns contacts into drafts you review before anything sends.")}</div>
     <button class="btn primary" id="cNew">New campaign</button></div>`;
@@ -1573,34 +1573,103 @@ NV.campaigns = async (el) => {
   el.innerHTML = wrap(head + body);
   wireRowLinks(el);
   pageTableRows(el.querySelector("tbody"), 25, $("#campPager"));
-  const open = () => openNewCampaign(mbx);
+  const open = () => openNewCampaign(senders);
   if ($("#cNew")) $("#cNew").addEventListener("click", open);
   if ($("#cNew2")) $("#cNew2").addEventListener("click", open);
 };
 
-function openNewCampaign(mbx) {
-  const verified = (mbx || []).find((m) => m.smtp_verified_at) || (mbx || [])[0];
-  const fromEmail = verified ? verified.from_email : ((ME && ME.email) || "");
-  const fromName = (verified && verified.from_name) || (ME && ME.display_name) || "";
+/* ---- shared From-address picker -------------------------------------------
+   A dropdown of the member's ready-to-send addresses (verified mailboxes +
+   connected/verified sending-domain defaults) from /api/senders, with a
+   "Custom address…" escape hatch. The current value stays selectable even if
+   it isn't one of the known senders. Each dialog has at most one of these, so
+   the fixed ids (sndSelect / sndEmail) are safe. */
+function senderFieldHtml(senders, selEmail, nameInputId) {
+  if (!(senders || []).length) {
+    return `<div class="w-field"><label class="w-label">From email</label>
+        <input type="email" id="sndEmail" value="${esc(selEmail || "")}" placeholder="you@yourdomain.com"></div>
+      <p class="w-hint">No verified sender yet — connect <a href="#/domain">a sending domain</a> or <a href="#/mailbox">a mailbox</a> so real sends work. Until then, approvals run as a simulation.</p>`;
+  }
+  const e = (selEmail || "").toLowerCase();
+  const known = senders.some((s) => (s.email || "").toLowerCase() === e);
+  const cur = (selEmail && !known)
+    ? `<option value="${esc(selEmail)}" selected>${esc(selEmail)} (current)</option>` : "";
+  const opts = senders.map((s) => {
+    const via = s.via === "mailbox" ? "verified mailbox" : "sending domain";
+    const sel = (s.email || "").toLowerCase() === e ? "selected" : "";
+    return `<option value="${esc(s.email)}" ${sel}>${s.name ? esc(s.name) + " · " : ""}${esc(s.email)} — ${via}</option>`;
+  }).join("");
+  return `<div class="w-field"><label class="w-label">From address</label>
+      <select id="sndSelect">${cur}${opts}<option value="__custom__">Custom address…</option></select>
+      <input type="email" id="sndEmail" value="${esc(selEmail || "")}" placeholder="you@yourdomain.com" style="margin-top:8px" hidden></div>
+    <p class="w-hint">Pick a verified address so sends go out for real. <a href="#/domain">Manage senders</a></p>`;
+}
+function wireSenderField(senders, nameInputId) {
+  const sel = $("#sndSelect"), em = $("#sndEmail");
+  if (!sel || !em) return;
+  const byEmail = {};
+  (senders || []).forEach((s) => { byEmail[(s.email || "").toLowerCase()] = s; });
+  const sync = () => {
+    const custom = sel.value === "__custom__";
+    em.hidden = !custom;
+    if (custom) { em.focus(); return; }
+    em.value = sel.value;
+    const s = byEmail[sel.value.toLowerCase()];   // auto-fill a blank From name
+    const nameEl = nameInputId && $("#" + nameInputId);
+    if (s && s.name && nameEl && !nameEl.value.trim()) nameEl.value = s.name;
+  };
+  sel.addEventListener("change", sync);
+  if (sel.value !== "__custom__") em.value = sel.value;
+}
+function senderEmailValue() {
+  const sel = $("#sndSelect"), em = $("#sndEmail");
+  if (sel && sel.value && sel.value !== "__custom__") return sel.value.trim();
+  return em ? em.value.trim() : "";
+}
+// Is a campaign's From address actually able to send (verified mailbox, or on a
+// verified/connected sending domain)? Drives the warning banner.
+function fromReady(senders, domains, fromEmail) {
+  const e = (fromEmail || "").trim().toLowerCase();
+  if (!e) return false;
+  if ((senders || []).some((s) => (s.email || "").toLowerCase() === e)) return true;
+  const dom = e.split("@")[1] || "";
+  return (domains || []).some((d) =>
+    (d.domain || "").toLowerCase() === dom && (d.verified || d.connected));
+}
+function senderBanner(c, senders, domains) {
+  if (!c.from_email) {
+    return `<div class="w-note bad w-note-cta" style="margin-bottom:18px">${wic("send")}
+      <div><strong>No From address set.</strong> Choose who this campaign sends as before you activate it.</div>
+      <button class="btn sm" id="cgSetFrom">Set sender</button></div>`;
+  }
+  if (!fromReady(senders, domains, c.from_email)) {
+    return `<div class="w-note warn w-note-cta" style="margin-bottom:18px">${wic("send")}
+      <div><strong>This From address can’t send yet.</strong> <code>${esc(c.from_email)}</code> isn’t a verified mailbox or on a connected sending domain, so approvals will <strong>simulate</strong> instead of sending.</div>
+      <button class="btn sm" id="cgSetFrom">Change</button></div>`;
+  }
+  return "";
+}
+
+function openNewCampaign(senders) {
+  const first = (senders || [])[0];
+  const fromEmail = first ? first.email : ((ME && ME.email) || "");
+  const fromName = (first && first.name) || (ME && ME.display_name) || "";
   openModal("New campaign", `
     <div class="w-field"><label class="w-label">Campaign name</label>
       <input type="text" id="nc_name" placeholder="e.g. Q1 outreach to agencies"></div>
-    <div class="w-grid2">
-      <div class="w-field"><label class="w-label">From name</label>
-        <input type="text" id="nc_fromname" value="${esc(fromName)}"></div>
-      <div class="w-field"><label class="w-label">From email</label>
-        <input type="email" id="nc_fromemail" value="${esc(fromEmail)}"></div>
-    </div>
-    <p class="w-hint">${verified ? "Sends from your verified mailbox." : "Connect a verified mailbox in My Mailbox to send for real; until then approvals run as a simulation."}</p>
+    <div class="w-field"><label class="w-label">From name</label>
+      <input type="text" id="nc_fromname" value="${esc(fromName)}"></div>
+    ${senderFieldHtml(senders, fromEmail, "nc_fromname")}
     <div class="modal-actions"><button class="btn" id="nc_cancel">Cancel</button>
       <button class="btn primary" id="nc_create">Create campaign</button></div>`);
+  wireSenderField(senders, "nc_fromname");
   $("#nc_cancel").addEventListener("click", closeModal);
   $("#nc_create").addEventListener("click", async () => {
     const name = $("#nc_name").value.trim();
     if (!name) return toast("Name your campaign", "bad");
     try {
       const r = await api("/api/campaigns", { body: {
-        name, from_name: $("#nc_fromname").value.trim(), from_email: $("#nc_fromemail").value.trim() } });
+        name, from_name: $("#nc_fromname").value.trim(), from_email: senderEmailValue() } });
       closeModal();
       location.hash = `#/campaign/${r.id}`;
     } catch (e) { toast(e.message, "bad"); }
@@ -1610,12 +1679,14 @@ function openNewCampaign(mbx) {
 NV.campaign = async (el, id) => {
   id = parseInt(id, 10);
   if (!id) { location.hash = "#/campaigns"; return; }
-  const [c, msgsR, listsR] = await Promise.all([
+  const [c, msgsR, listsR, sndR] = await Promise.all([
     api(`/api/campaigns/${id}`).catch(() => null),
     api(`/api/messages?campaign_id=${id}`).catch(() => ({ messages: [] })),
     api("/api/lists").catch(() => ({ lists: [] })),
+    api("/api/senders").catch(() => ({ senders: [], domains: [] })),
   ]);
   const lists = listsR.lists || [];
+  const senders = sndR.senders || [], domains = sndR.domains || [];
   if (!c) { el.innerHTML = wrap(`<div class="w-note bad">${wic("send")}<div>Campaign not found.</div></div>`); return; }
   const msgs = msgsR.messages || [];
   const by = (s) => msgs.filter((m) => m.status === s).length;
@@ -1708,6 +1779,7 @@ NV.campaign = async (el, id) => {
       <button class="btn sm" id="cgEdit">Edit</button>
       <button class="btn sm danger" id="cgDelete">Delete</button></div>
     ${modeNote()}
+    ${senderBanner(c, senders, domains)}
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
     ${activation}
@@ -1814,34 +1886,34 @@ NV.campaign = async (el, id) => {
     } catch (e) { b.disabled = false; toast(e.message, "bad"); }
   });
 
-  // Edit the campaign's name and sender (From).
-  $("#cgEdit").addEventListener("click", () => {
+  // Edit the campaign's name and sender (From). The "Set sender"/"Change"
+  // button in the warning banner opens the same dialog, focused on the sender.
+  const openEdit = () => {
     openModal("Edit campaign", `
       <div class="w-field"><label class="w-label">Campaign name</label>
         <input type="text" id="ec_name" value="${esc(c.name)}"></div>
-      <div class="w-grid2">
-        <div class="w-field"><label class="w-label">From name</label>
-          <input type="text" id="ec_fromname" value="${esc(c.from_name || "")}"></div>
-        <div class="w-field"><label class="w-label">From email</label>
-          <input type="email" id="ec_fromemail" value="${esc(c.from_email || "")}"></div>
-      </div>
-      <p class="w-hint">Sends route through a connected provider or verified mailbox when the From is on that domain.</p>
+      <div class="w-field"><label class="w-label">From name</label>
+        <input type="text" id="ec_fromname" value="${esc(c.from_name || "")}"></div>
+      ${senderFieldHtml(senders, c.from_email, "ec_fromname")}
       <div class="modal-actions"><button class="btn" id="ec_cancel">Cancel</button>
         <button class="btn primary" id="ec_save">Save changes</button></div>`);
+    wireSenderField(senders, "ec_fromname");
     $("#ec_cancel").addEventListener("click", closeModal);
     $("#ec_save").addEventListener("click", async () => {
       const name = $("#ec_name").value.trim();
       if (!name) return toast("Name your campaign", "bad");
       try {
         const r = await api(`/api/campaigns/${id}`, { method: "PUT", body: {
-          name, from_name: $("#ec_fromname").value.trim(), from_email: $("#ec_fromemail").value.trim() } });
+          name, from_name: $("#ec_fromname").value.trim(), from_email: senderEmailValue() } });
         closeModal();
         if (r.sender_warning) toast(r.sender_warning, "warn");
         else toast("Campaign updated", "ok");
         navigate();
       } catch (e) { toast(e.message, "bad"); }
     });
-  });
+  };
+  $("#cgEdit").addEventListener("click", openEdit);
+  if ($("#cgSetFrom")) $("#cgSetFrom").addEventListener("click", openEdit);
 
   // Delete the campaign and all its drafts/messages (cascades on the server).
   $("#cgDelete").addEventListener("click", async () => {

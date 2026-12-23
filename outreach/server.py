@@ -86,6 +86,7 @@ ROUTES = [
     ("POST",   r"^/api/prospect/ai-plan$", api.prospect_ai_plan),
     ("POST",   r"^/api/prospect/ai-pick$", api.prospect_ai_pick),
     # My Mailbox: per-member sending identities (owner-scoped in the handlers).
+    ("GET",    r"^/api/senders$", api.senders_list),
     ("GET",    r"^/api/mailboxes$", api.mailboxes_list),
     ("POST",   r"^/api/mailboxes$", api.mailbox_create),
     ("GET",    r"^/api/mailboxes/(?P<mailbox_id>\d+)$", api.mailbox_get),

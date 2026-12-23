@@ -1677,6 +1677,16 @@ def _owner(conn) -> str:
     return who
 
 
+def senders_list(conn, params, body):
+    """Ready-to-use From addresses for this member: verified mailboxes + the
+    default address on each connected/verified sending domain, plus the domains
+    themselves (so the UI can warn when a campaign's From isn't on one). Shared
+    with Nova via assistant._sending_identities."""
+    from . import assistant
+    senders, domains = assistant._sending_identities(conn)
+    return 200, {"senders": senders, "domains": domains}
+
+
 def mailboxes_list(conn, params, body):
     from . import mailboxes
     return 200, {"mailboxes": mailboxes.list_for(conn, _owner(conn))}
