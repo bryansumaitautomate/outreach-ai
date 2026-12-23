@@ -268,18 +268,27 @@ function navigate() {
       if (myNav !== NAV_SEQ) { navigate(); return; }
       main.innerHTML = `<div class="notice warn"><div><strong>Could not load view.</strong><br>${esc(e.message)}</div></div>`;
     });
-  if (window.innerWidth <= 760) {
-    $("#sidenav").classList.remove("open");
-    $("#navToggle").setAttribute("aria-expanded", "false");
-  }
+  if (window.innerWidth <= 760) setNavDrawer(false);
   window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", navigate);
 
-$("#navToggle").addEventListener("click", () => {
-  const nav = $("#sidenav");
-  const open = nav.classList.toggle("open");
+// The sidebar is a slide-in drawer on phones. Keep a body class in sync so the
+// dimming scrim shows and the floating Nova launcher hides while it's open.
+function setNavDrawer(open) {
+  $("#sidenav").classList.toggle("open", open);
+  document.body.classList.toggle("nav-drawer-open", open);
   $("#navToggle").setAttribute("aria-expanded", String(open));
+}
+$("#navToggle").addEventListener("click", (e) => {
+  e.stopPropagation();
+  setNavDrawer(!$("#sidenav").classList.contains("open"));
+});
+// A tap on the dimmed page (anywhere outside the drawer) closes it.
+document.addEventListener("click", (e) => {
+  if (!document.body.classList.contains("nav-drawer-open")) return;
+  if ($("#sidenav").contains(e.target) || $("#navToggle").contains(e.target)) return;
+  setNavDrawer(false);
 });
 
 /* ---------------- dashboard ---------------- */

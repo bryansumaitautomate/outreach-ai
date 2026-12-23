@@ -420,9 +420,12 @@ body[data-ui="new"] .w-wrap { max-width: 1000px; margin: 0 auto; padding: 26px 2
 body[data-ui="new"] .w-head { margin: 0 0 20px; }
 body[data-ui="new"] .w-head h1 { font-size: 22px; font-weight: 680; margin: 0 0 4px; letter-spacing: -.01em; }
 body[data-ui="new"] .w-head p { margin: 0; color: var(--w-ink-2); font-size: 14px; }
-body[data-ui="new"] .w-row { display: flex; align-items: center; gap: 12px; }
+body[data-ui="new"] .w-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 body[data-ui="new"] .w-row.wrap { flex-wrap: wrap; }
 body[data-ui="new"] .w-grow { flex: 1; min-width: 0; }
+/* A title/subtitle block keeps a readable width; the buttons beside it drop to
+   the next line instead of squeezing it to one word per line. */
+body[data-ui="new"] .w-row > .w-grow { flex: 1 1 240px; }
 body[data-ui="new"] .w-sec { margin-top: 26px; }
 body[data-ui="new"] .w-sec > h2 {
   font-size: 13px; font-weight: 700; color: var(--w-ink-2);
@@ -968,6 +971,26 @@ body[data-ui="new"] .modal-head h3 { color: var(--w-ink); }
   body[data-ui="new"] .w-stat { flex: 1 0 45%; }
   body[data-ui="new"] .w-next { flex-direction: column; align-items: flex-start; gap: 14px; }
   body[data-ui="new"] .w-steps { flex-wrap: wrap; }
+
+  /* The sidebar is a slide-in drawer here. Sit it under the 56px top bar,
+     give it a comfortable width, and let a long nav scroll. */
+  body[data-ui="new"] .sidenav {
+    top: 56px; width: min(284px, 82vw); padding: 14px 10px;
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+  }
+  /* Dim the page behind the open drawer and let a tap on it close the drawer
+     (wired in app.js). Without this the content showed through and looked
+     like two screens fighting. */
+  body[data-ui="new"].nav-drawer-open::after {
+    content: ""; position: fixed; inset: 56px 0 0; z-index: 35;
+    background: rgba(12, 16, 24, .46); animation: novaScrim .18s ease both;
+  }
+  /* The floating Nova launcher would otherwise sit on top of the drawer. */
+  body[data-ui="new"].nav-drawer-open .nova-widget { display: none; }
+}
+@keyframes novaScrim { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  body[data-ui="new"].nav-drawer-open::after { animation: none; }
 }
 
 /* =====================================================================
@@ -1077,8 +1100,10 @@ body[data-ui="new"] .w-seqstep:first-child { padding-top: 2px; border-top: 0; }
   body[data-ui="new"] .w-head h1 { font-size: 19px; }
   body[data-ui="new"] .w-head { margin-bottom: 16px; }
 
-  /* Action/header rows: wrap buttons under the title instead of overflowing. */
+  /* Action/header rows: the title takes the first line on its own, then the
+     buttons share the line below instead of being squeezed beside it. */
   body[data-ui="new"] .w-row { flex-wrap: wrap; }
+  body[data-ui="new"] .w-row > .w-grow { flex-basis: 100%; }
   body[data-ui="new"] .w-row > .btn { flex: 1 1 auto; }
   body[data-ui="new"] .w-provgrid { grid-template-columns: 1fr; }
 
