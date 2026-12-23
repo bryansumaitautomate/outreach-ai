@@ -481,8 +481,8 @@ def campaign_update(conn, params, body, campaign_id: int):
     if "approval_required" in body:
         data["approval_required"] = 1 if body["approval_required"] else 0
     if "status" in body:
-        if body["status"] not in ("draft", "active", "paused"):
-            raise ApiError(400, "status must be draft|active|paused")
+        if body["status"] not in ("draft", "active", "paused", "completed"):
+            raise ApiError(400, "status must be draft|active|paused|completed")
         data["status"] = body["status"]
     models.update_campaign(conn, campaign_id, data)
     if isinstance(body.get("steps"), list):

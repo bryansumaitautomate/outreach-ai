@@ -1734,6 +1734,7 @@ function openPasswordModal(mb) {
 function campaignStatusPill(s) {
   if (s === "active") return '<span class="w-status sent">Active</span>';
   if (s === "paused") return '<span class="w-status paused">Paused</span>';
+  if (s === "completed") return '<span class="w-status replied">Completed</span>';
   return '<span class="w-status neutral">Draft</span>';
 }
 
@@ -2132,16 +2133,26 @@ NV.campaign = async (el, id) => {
       </ul></div></div>`;
 
   const isActive = c.status === "active";
+  const isDone = c.status === "completed";
+  const actTitle = isActive ? "Active — sending is on"
+    : isDone ? "Completed — everything has been sent"
+    : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off");
+  const actSub = isActive
+    ? `The worker sends approved emails on schedule.${approved ? ` <strong>${approved}</strong> approved and waiting to go out.` : ""}`
+    : isDone
+      ? "This campaign sent every approved email with nothing left in flight, so the worker stopped it automatically. Add contacts or drafts and reactivate to send more."
+      : "Activate to schedule approved emails. Unapproved drafts stay in Review.";
+  // 'completed' is a real stopping point, not a failure: offer Reactivate (back
+  // to active) in case the user adds more contacts/steps later.
+  const toggleLabel = isActive ? "Pause" : (isDone ? "Reactivate" : "Activate campaign");
   const activation = `
     <div class="w-panel"><div class="w-panel-body w-actbar w-act-${esc(c.status || "draft")}">
-      <span class="w-act-ic">${wic(isActive ? "check" : "send")}</span>
+      <span class="w-act-ic">${wic(isActive || isDone ? "check" : "send")}</span>
       <div class="w-grow">
-        <div class="w-li-main">${isActive ? "Active — sending is on" : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off")}</div>
-        <div class="w-li-sub">${isActive
-          ? `The worker sends approved emails on schedule.${approved ? ` <strong>${approved}</strong> approved and waiting to go out.` : ""}`
-          : "Activate to schedule approved emails. Unapproved drafts stay in Review."}</div>
+        <div class="w-li-main">${actTitle}</div>
+        <div class="w-li-sub">${actSub}</div>
       </div>
-      <button class="btn ${isActive ? "" : "primary"}" id="cgActToggle">${isActive ? "Pause" : "Activate campaign"}</button>
+      <button class="btn ${isActive ? "" : "primary"}" id="cgActToggle">${toggleLabel}</button>
     </div></div>`;
 
   el.innerHTML = wrap(`

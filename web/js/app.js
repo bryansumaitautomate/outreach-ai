@@ -207,6 +207,7 @@ const CAMPAIGN_CHIP = {
   draft:'<span class="chip dim">draft</span>',
   active:'<span class="chip ok">active</span>',
   paused:'<span class="chip warn">paused</span>',
+  completed:'<span class="chip ok">completed</span>',
 };
 
 /* ---------------- routing ---------------- */

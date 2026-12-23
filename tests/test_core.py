@@ -2917,6 +2917,63 @@ class WorkerTest(unittest.TestCase):
         worker.run_once(self.conn, live=False, poll=False)
         self.assertEqual(models.sent_today_by_owner(self.conn).get(""), 2)
 
+    def test_worker_completes_single_step_campaign_when_all_sent(self):
+        from outreach import worker
+        camp = self._active_bulk(2)
+        r = worker.run_once(self.conn, live=False, poll=False)
+        self.assertEqual(r["sent"], 2)
+        self.assertEqual(models.get_campaign(self.conn, camp)["status"], "completed")
+        self.assertEqual([c["campaign_id"] for c in r["completed"]], [camp])
+
+    def test_completed_campaign_not_processed_again(self):
+        from outreach import worker
+        camp = self._active_bulk(1)
+        worker.run_once(self.conn, live=False, poll=False)
+        self.assertEqual(models.get_campaign(self.conn, camp)["status"], "completed")
+        # Next pass sees no active campaigns and does nothing.
+        r2 = worker.run_once(self.conn, live=False, poll=False)
+        self.assertEqual(r2["campaigns"], 0)
+        self.assertEqual(r2["completed"], [])
+
+    def test_not_completed_while_a_draft_awaits_approval(self):
+        # Two contacts, only one approved+sent; the other stays pending_approval,
+        # so the campaign is NOT complete (work is still waiting on the user).
+        cid = models.upsert_company(self.conn, {"name": "Half", "domain": "half.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": "half", "status": "active", "daily_limit": 1000,
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"}])
+        for i in range(2):
+            models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                              "email": f"p{i}@half.example"})
+        models.generate_messages(self.conn, camp)
+        first = models.list_messages(self.conn, campaign_id=camp)[0]
+        models.approve_message(self.conn, first["id"], first["revision"], first["email"])
+        from outreach import worker
+        worker.run_once(self.conn, live=False, poll=False)
+        self.assertFalse(models.campaign_sending_complete(self.conn, camp))
+        self.assertEqual(models.get_campaign(self.conn, camp)["status"], "active")
+
+    def test_not_completed_while_followup_still_owed(self):
+        # 2-step campaign, step 1 sent, step 2 not yet drafted (future drip):
+        # the contact is still owed a follow-up, so it must not complete.
+        cid = models.upsert_company(self.conn, {"name": "Seq2", "domain": "seq2.example"})
+        ct = models.upsert_contact(self.conn, {"company_id": cid, "first_name": "P",
+                                               "email": "p@seq2.example"})
+        camp = models.create_campaign(self.conn, {
+            "name": "seq2", "status": "active", "daily_limit": 1000,
+            "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, camp, [
+            {"subject": "Hi", "body": "First.", "wait_days": 0},
+            {"subject": "Bump", "body": "Second.", "wait_days": 3}])
+        models.generate_messages(self.conn, camp, step_number=1)
+        m = models.list_messages(self.conn, campaign_id=camp)[0]
+        models.approve_message(self.conn, m["id"], m["revision"], m["email"])
+        from outreach import worker
+        worker.run_once(self.conn, live=False, poll=False)
+        self.assertFalse(models.campaign_sending_complete(self.conn, camp))
+        self.assertEqual(models.get_campaign(self.conn, camp)["status"], "active")
+
     def _two_step_sent(self, wait_days):
         """Active 2-step campaign; one contact's step-1 message already 'sent'
         `wait_days`+1 days ago. Returns (campaign_id, contact_id, step1_mid)."""

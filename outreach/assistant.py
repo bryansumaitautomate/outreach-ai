@@ -161,7 +161,7 @@ _SYSTEM = (
     "one matching the domain they named) and set it — do NOT ask them to type an "
     "address. Only when \"senders\" is empty, don't guess — tell them to connect a "
     "domain under Sending domains (navigate to #/domain) instead.\n"
-    '  {"type":"set_campaign_status","campaign_id":<int>,"campaign_name":"<name>","status":"active|paused"}\n'
+    '  {"type":"set_campaign_status","campaign_id":<int>,"campaign_name":"<name>","status":"active|paused|completed"}\n'
     '  {"type":"approve_and_send","campaign_id":<int>,"campaign_name":"<name>"}'
     " — approves the pending drafts and sends them live.\n"
     "  Other:\n"
@@ -594,7 +594,7 @@ def _valid_action(a, snapshot: dict):
             return base
         # set_campaign_status
         status = str(a.get("status") or "").strip().lower()
-        if status not in ("active", "paused"):
+        if status not in ("active", "paused", "completed"):
             return None
         base["status"] = status
         return base

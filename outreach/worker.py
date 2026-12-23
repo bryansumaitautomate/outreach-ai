@@ -117,6 +117,7 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
     sent = 0
     held: dict[str, int] = {}
     per = []
+    completed: list[dict] = []
     any_live = False
     # Bulk-sending pacing, enforced per SENDER ACCOUNT (campaign owner), since
     # each member sends from their own default mailbox:
@@ -168,10 +169,24 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
             day_left[owner] -= r["sent"]
         for k, v in r["held"].items():
             held[k] = held.get(k, 0) + v
-        per.append({"campaign_id": c["id"], "name": c.get("name"),
-                    "sent": r["sent"], "via": label})
+        entry = {"campaign_id": c["id"], "name": c.get("name"),
+                 "sent": r["sent"], "via": label}
+        # An active campaign that has sent everything and has nothing left in
+        # flight (and no follow-ups still owed) is finished: mark it 'completed'
+        # so the worker stops re-scanning it every pass. Guarded so a transient
+        # error here never sinks the send pass.
+        try:
+            if models.campaign_sending_complete(conn, c["id"]):
+                models.update_campaign(conn, c["id"], {"status": "completed"})
+                dbmod.safe_commit(conn)
+                entry["completed"] = True
+                completed.append({"campaign_id": c["id"], "name": c.get("name")})
+        except Exception as e:  # pragma: no cover - defensive
+            print(f"[worker] complete-check error c{c['id']}: {e}", flush=True)
+        per.append(entry)
     result = {"live": any_live, "campaigns": len(campaigns), "sent": sent,
-              "held": held, "per_campaign": per, "followups_drafted": followups}
+              "held": held, "per_campaign": per, "followups_drafted": followups,
+              "completed": completed}
     if poll:
         result["inbox"] = _poll_replies(conn)
     return result

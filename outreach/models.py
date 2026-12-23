@@ -729,6 +729,52 @@ def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
     return {"created": created, "advanced_steps": advanced}
 
 
+def campaign_sending_complete(conn, campaign_id: int) -> bool:
+    """True when a campaign has sent everything it ever will and nothing is
+    still in flight — i.e. it is safe to mark 'completed' and stop the worker
+    from re-scanning it every pass.
+
+    A campaign is complete when it has at least one message and:
+      * no message is pending_approval / approved / scheduled (nothing waiting
+        to be reviewed, sent, or dripped), AND
+      * no contact is still owed a later sequence step: for every step before
+        the last, every contact who received it ('sent') has either replied,
+        bounced, or already advanced to the next step. This is what keeps a
+        multi-step campaign from completing after step 1 while follow-ups are
+        still due to drip (their drafts just are not generated yet).
+
+    Conservative on purpose: when in doubt it returns False, so a campaign is
+    never completed while work could still happen. Adding contacts or drafts
+    later and re-activating resumes it normally.
+    """
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        return False
+    total = conn.execute("SELECT COUNT(*) FROM messages WHERE campaign_id=?",
+                         (campaign_id,)).fetchone()[0]
+    if not total:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM messages WHERE campaign_id=? AND status IN "
+        "('pending_approval','approved','scheduled') LIMIT 1",
+        (campaign_id,)).fetchone():
+        return False
+    steps = sorted(campaign["steps"], key=lambda s: s["step_number"])
+    for idx in range(len(steps) - 1):
+        cur, nxt = steps[idx]["step_number"], steps[idx + 1]["step_number"]
+        owed = conn.execute(
+            "SELECT 1 FROM messages m WHERE m.campaign_id=? AND m.step_number=? "
+            "AND m.status='sent' "
+            "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.campaign_id=m.campaign_id "
+            "    AND r.contact_id=m.contact_id AND r.status IN ('replied','bounced')) "
+            "AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.campaign_id=m.campaign_id "
+            "    AND n.contact_id=m.contact_id AND n.step_number=?) LIMIT 1",
+            (campaign_id, cur, nxt)).fetchone()
+        if owed:
+            return False
+    return True
+
+
 def preview_message(conn, campaign_id: int, contact_id: int | None = None,
                     step_number: int = 1) -> dict:
     """Render the step-N offer a contact would receive, WITHOUT persisting a
