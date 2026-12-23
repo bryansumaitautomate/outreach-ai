@@ -497,6 +497,7 @@ def draft_for_message(conn, message_id: int, client=None) -> dict:
     if contact.get("company_id"):
         company = models.get_company(conn, contact["company_id"]) or {}
     campaign = models.get_campaign(conn, m["campaign_id"]) or {}
+    campaign = dict(campaign, from_name=models.sender_name_for(conn, campaign))
     api_key = model = provider = None
     if client is None:
         api_key, model, provider = _key_and_model(conn, models.current_actor())

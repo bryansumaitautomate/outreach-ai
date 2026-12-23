@@ -1724,6 +1724,158 @@ class AssistantApiTest(ServerTestBase):
         msgs = self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
         self.assertEqual([m["status"] for m in msgs], ["pending_approval"])
 
+    def _nova(self, text, *actions, reply="ok", **extra):
+        from unittest.mock import patch
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json",
+                      return_value={"reply": reply, "actions": list(actions)}) as model:
+            status, chat, _, _ = self.post("/api/assistant/threads", dict(
+                {"workspace": "member@example.com", "text": text}, **extra))
+        self.assertEqual(status, 200, chat)
+        self.nova_prompt = model.call_args.args[2]
+        return chat["messages"][-1]["content"]
+
+    def _audience(self):
+        """Three contacts, an old two-person list, and a provider-connected
+        domain whose name is what recipients see."""
+        import sqlite3 as _sq
+        ids = [self.post("/api/contacts", {"first_name": n, "email": n + "@x.io"})[1]["id"]
+               for n in ("qew", "sam", "lee")]
+        warm = self.post("/api/lists", {"name": "warm leads", "contact_ids": ids[1:]})[1]["id"]
+        self.post(f"/api/lists/{warm}/contacts", {"contact_ids": ids[1:]})
+        cid = self.post("/api/campaigns", {"name": "ai b2b saas"})[1]["id"]
+        db = _sq.connect(self.db_path)
+        db.execute("INSERT INTO sending_domains (owner_email,domain,role,verified_at,provider,"
+                   "provider_status,from_email,from_name) VALUES (?,?,?,?,?,?,?,?)",
+                   ("member@example.com", "aiyige.online", "sending", "2026-01-01", "resend",
+                    "verified", "customer@aiyige.online", "Maple Syrup"))
+        db.commit()
+        db.close()
+        return ids, warm, cid
+
+    def _drafts(self, cid):
+        return self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
+
+    BUILD = ("for the campaign create another list called ai b2b saas as well add all contacts "
+             "in there use that and add to the campaign and then actrivate")
+
+    def test_nova_new_list_is_the_audience_and_activates(self):
+        ids, warm, cid = self._audience()
+        for wrong in ({"list_id": warm}, {}, {"list_id": 99999}):
+            with self.subTest(wrong=wrong):
+                camp = self.post("/api/campaigns", {"name": f"Camp{len(str(wrong))}"})[1]["id"]
+                out = self._nova(
+                    self.BUILD,
+                    {"type": "set_campaign_status", "campaign_id": camp, "status": "active"},
+                    {"type": "create_list", "name": f"new {camp}"},
+                    {"type": "add_to_list", "list_name": f"new {camp}", "all": True},
+                    {"type": "create_first_step", "campaign_id": camp,
+                     "subject": "Quick question", "body": "Hi {{first_name}}\n\nBest,\n{{sender_name}}"},
+                    dict({"type": "generate_drafts", "campaign_id": camp}, **wrong),
+                    client_timezone="Asia/Manila")
+                self.assertIn(f"Drafted 3 emails", out)
+                self.assertIn(f"using the list “new {camp}”", out)
+                self.assertIn("3 drafts still need your approval", out)
+                msgs = self._drafts(camp)
+                self.assertEqual({m["contact_id"] for m in msgs}, set(ids))
+                self.assertEqual({m["status"] for m in msgs}, {"pending_approval"})
+                self.assertTrue(all(m["body"].endswith("Best,\nMaple Syrup") for m in msgs))
+                c = self.get(f"/api/campaigns/{camp}")[1]
+                self.assertEqual((c["status"], c["timezone"]), ("active", "Asia/Manila"))
+
+    def test_nova_correction_adds_missing_person_and_repairs_signature(self):
+        import sqlite3 as _sq
+        ids, warm, cid = self._audience()
+        full = self.post("/api/lists", {"name": "ai b2b saas"})[1]["id"]
+        self.post(f"/api/lists/{full}/contacts", {"contact_ids": ids})
+        self._nova("draft", {"type": "create_first_step", "campaign_id": cid, "subject": "Hey",
+                             "body": "Hi {{first_name}}\n\nBest,\n{{sender_name}}"},
+                   {"type": "generate_drafts", "campaign_id": cid, "list_id": warm})
+        db = _sq.connect(self.db_path)      # the state production is in now
+        db.execute("UPDATE messages SET body=replace(body,'Maple Syrup','')")
+        db.commit()
+        db.close()
+        # The model repeats its mistake; the list the user names wins.
+        out = self._nova("no use the ai b2b saas contact list",
+                         {"type": "generate_drafts", "campaign_id": cid, "list_id": warm})
+        self.assertIn("Drafted 1 email", out)
+        self.assertIn("2 already had", out)
+        self.assertIn("Refreshed 2", out)
+        msgs = self._drafts(cid)
+        self.assertEqual({m["contact_id"] for m in msgs}, set(ids))
+        self.assertTrue(all(m["body"].endswith("Best,\nMaple Syrup") for m in msgs))
+
+    def test_nova_reports_skips_and_never_widens_a_missing_list(self):
+        ids, warm, cid = self._audience()
+        self.post("/api/suppressions", {"email": "qew@x.io"})
+        out = self._nova("draft it", {"type": "generate_drafts", "campaign_id": cid,
+                                      "list_name": "ghost"})
+        self.assertIn("couldn't find the list", out)
+        self.assertEqual(self._drafts(cid), [])
+        out = self._nova("create drafts for everyone", {"type": "create_first_step",
+                         "campaign_id": cid, "subject": "a", "body": "b"},
+                         {"type": "generate_drafts", "campaign_id": cid})
+        self.assertIn("from all contacts", out)
+        self.assertIn("Skipped 1 on your do-not-email list: qew@x.io", out)
+
+    def test_nova_activation_only_on_request_and_questions_survive(self):
+        ids, warm, cid = self._audience()
+        on = {"type": "set_campaign_status", "campaign_id": cid, "status": "active"}
+        new = {"type": "create_list", "name": "A"}
+        status = lambda: self.get(f"/api/campaigns/{cid}")[1]["status"]
+        for text in ("create a list A", "create a list A, don't activate",
+                     "create a list A so I can activate later"):
+            self._nova(text, new, on)
+            self.assertEqual(status(), "draft", text)
+        self.assertIn("haven't activated", self._nova("create a list A then activate", new))
+        out = self._nova("make a list A", new, reply="Done. Delete the old one too?")
+        self.assertIn("Delete the old one too?", out)
+        self.assertNotIn("Done.", out)
+
+    def test_nova_edits_steps_drafts_and_contacts(self):
+        ids, warm, cid = self._audience()
+        self._nova("draft", {"type": "create_first_step", "campaign_id": cid, "subject": "Old",
+                             "body": "Hi {{first_name}}"},
+                   {"type": "generate_drafts", "campaign_id": cid})
+        out = self._nova("change sam's email", {"type": "edit_draft", "campaign_id": cid,
+                         "contact_id": ids[1], "body": "Just for Sam"})
+        self.assertIn("needs your approval", out)
+        self.assertIn('"open_campaign_detail"', self.nova_prompt)
+        self.assertIn("Hi lee", self.nova_prompt)
+        lee = next(m for m in self._drafts(cid) if m["contact_id"] == ids[2])
+        self.assertEqual(self.post(f"/api/messages/{lee['id']}/approve", {
+            "expected_revision": lee["revision"], "expected_recipient": "lee@x.io"})[0], 200)
+        out = self._nova("reword step 1", {"type": "edit_step", "campaign_id": cid,
+                         "step_number": 1, "subject": "New"})
+        self.assertIn("1 pending draft now", out)
+        got = {m["contact_id"]: (m["subject"], m["body"], m["status"]) for m in self._drafts(cid)}
+        self.assertEqual(got[ids[0]], ("New", "Hi qew", "pending_approval"))
+        self.assertEqual(got[ids[1]], ("Old", "Just for Sam", "pending_approval"))
+        self.assertEqual(got[ids[2]], ("Old", "Hi lee", "approved"))
+        self._nova("edit qew", {"type": "edit_contact", "contact_id": ids[0],
+                                "last_name": "Ed", "company_name": "Acme"})
+        c = self.get(f"/api/contacts/{ids[0]}")[1]
+        self.assertEqual((c["first_name"], c["last_name"], c["email"]), ("qew", "Ed", "qew@x.io"))
+        self.assertTrue(c["company_id"])
+        self.assertIn("already uses", self._nova("edit qew", {
+            "type": "edit_contact", "contact_id": ids[0], "email": "SAM@x.io"}))
+        self.assertIn("couldn't", self._nova("edit", {"type": "edit_step", "campaign_id": 999,
+                                                       "subject": "x"}))
+
+    def test_nova_sender_change_keeps_name_and_uses_device_zone(self):
+        self._audience()
+        self._nova("create campaign Z", {"type": "create_campaign", "name": "Z"},
+                   client_timezone="Asia/Manila")
+        z = next(c for c in self.get("/api/campaigns")[1]["campaigns"] if c["name"] == "Z")
+        self.assertEqual(z["timezone"], "Asia/Manila")
+        self.request("PUT", f"/api/campaigns/{z['id']}", {"from_name": "Bryan"})
+        self._nova("set the sender", {"type": "set_campaign_from", "campaign_id": z["id"],
+                                      "from_email": "hi@aiyige.online"}, open_campaign_id=z["id"])
+        self.assertEqual(self.get(f"/api/campaigns/{z['id']}")[1]["from_name"], "Bryan")
+        self._nova("create campaign Y", {"type": "create_campaign", "name": "Y"},
+                   client_timezone="Not/AZone")
+        self.assertIn("Y", [c["name"] for c in self.get("/api/campaigns")[1]["campaigns"]])
+
     def test_nova_first_step_and_drafts_through_chat(self):
         from unittest.mock import patch
         cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]

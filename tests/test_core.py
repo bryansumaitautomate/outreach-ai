@@ -2935,6 +2935,20 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(r2["campaigns"], 0)
         self.assertEqual(r2["completed"], [])
 
+    def test_completed_campaign_reopens_for_new_drafts(self):
+        from outreach import worker
+        camp = self._active_bulk(1)
+        worker.run_once(self.conn, live=False, poll=False)
+        self.assertEqual(models.generate_messages(self.conn, camp, contact_ids=[])["created"], 0)
+        self.assertEqual(models.get_campaign(self.conn, camp)["status"], "completed")
+        models.upsert_contact(self.conn, {"first_name": "N", "email": "n@bulk.example"})
+        models.generate_messages(self.conn, camp)
+        self.assertEqual(models.get_campaign(self.conn, camp)["status"], "active")
+        m = next(m for m in models.list_messages(self.conn, campaign_id=camp)
+                 if m["status"] == "pending_approval")
+        models.approve_message(self.conn, m["id"], m["revision"], m["email"])
+        self.assertEqual(worker.run_once(self.conn, live=False, poll=False)["sent"], 1)
+
     def test_not_completed_while_a_draft_awaits_approval(self):
         # Two contacts, only one approved+sent; the other stays pending_approval,
         # so the campaign is NOT complete (work is still waiting on the user).

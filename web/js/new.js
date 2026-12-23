@@ -3784,7 +3784,7 @@ function wireDnsHostGuide(prefix, domain) {
       try {
         const campaign = /^#\/campaign\/(\d+)$/.exec(location.hash);
         const chat = await api(thread ? "/api/assistant/threads/" + thread : "/api/assistant/threads",
-          { body: { workspace: ME.workspace, length: messages.length - 1, text, open_campaign_id: campaign ? Number(campaign[1]) : undefined }, timeout: 90000 });
+          { body: { workspace: ME.workspace, length: messages.length - 1, text, client_timezone: browserZone(), open_campaign_id: campaign ? Number(campaign[1]) : undefined }, timeout: 90000 });
         thread = chat.id;
         messages = chat.messages || [];
         if (messages.at(-1)?.campaign_changed && /^#\/campaign(s|\/\d+)$/.test(location.hash)

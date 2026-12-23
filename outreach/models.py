@@ -553,6 +553,93 @@ def set_steps(conn, campaign_id: int, steps: list[dict]) -> None:
 # Message generation & review queue
 # --------------------------------------------------------------------------
 
+def sender_name_for(conn, campaign: dict) -> str:
+    """The name recipients see on this campaign's email. Uses the campaign's
+    own From name, else the name the send path falls back to (connected domain,
+    then default mailbox), so the signature always matches the From header."""
+    name = (campaign.get("from_name") or "").strip()
+    if name:
+        return name
+    owner = campaign.get("owner_email") or current_actor()
+    if not owner:
+        return ""
+    row = conn.execute(
+        "SELECT from_name FROM sending_domains WHERE (owner_email=? OR owner_email IS NULL) "
+        "AND provider IS NOT NULL AND provider_status='verified' "
+        "AND from_email IS NOT NULL AND from_email!='' ORDER BY id LIMIT 1",
+        (owner,)).fetchone()
+    if row is not None and (row["from_name"] or "").strip():
+        return row["from_name"].strip()
+    from . import mailboxes
+    mailbox = mailboxes.default_sender(conn, owner)
+    return ((mailbox or {}).get("from_name") or "").strip()
+
+
+def _render_step(contact, company, step: dict, sender: str) -> tuple[str, str, dict]:
+    from . import drafter
+    rendered = personalize.render_message(
+        step["subject"], step["body"],
+        personalize.build_context(contact, company, sender))
+    return rendered["subject"], drafter._ensure_signature(rendered["body"], sender), rendered
+
+
+def refresh_template_drafts(conn, campaign_id: int, step_number: int,
+                            old_step: dict | None = None) -> int:
+    """Bring untouched pending drafts up to date with the current template and
+    sender name. A draft is only replaced when its text is exactly what
+    ``old_step`` (default: the current step) rendered, so hand-edited,
+    AI-written and approved drafts are never overwritten."""
+    campaign = get_campaign(conn, campaign_id)
+    step = next((s for s in (campaign or {}).get("steps", [])
+                 if s["step_number"] == step_number), None)
+    if not step:
+        return 0
+    old_step = old_step or step
+    sender = sender_name_for(conn, campaign)
+    changed = 0
+    rows = conn.execute(
+        "SELECT id,contact_id,subject,body,revision FROM messages "
+        "WHERE campaign_id=? AND step_number=? AND status='pending_approval'",
+        (campaign_id, step_number)).fetchall()
+    for m in rows:
+        ct = get_contact(conn, m["contact_id"])
+        if not ct:
+            continue
+        company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
+        originals = set()
+        for name in {sender, (campaign.get("from_name") or "").strip(), ""}:
+            subject, signed, raw = _render_step(ct, company, old_step, name)
+            originals |= {(subject, signed), (subject, raw["body"])}
+        if (m["subject"], m["body"]) not in originals:
+            continue
+        subject, body, _ = _render_step(ct, company, step, sender)
+        if (subject, body) == (m["subject"], m["body"]):
+            continue
+        try:
+            update_message_content(conn, m["id"], subject, body, m["revision"])
+            changed += 1
+        except StaleReviewError:
+            continue        # edited or approved meanwhile: leave it alone
+    return changed
+
+
+def reopen_if_unfinished(conn, campaign_id: int) -> bool:
+    """A completed campaign that gains new drafts or follow-ups goes back to
+    active; the worker skips completed ones, so the new work would never send.
+    Left closed if approved mail is waiting, since that means someone closed it
+    by hand and reopening would release that mail."""
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign or campaign["status"] != "completed":
+        return False
+    if conn.execute("SELECT 1 FROM messages WHERE campaign_id=? AND status IN "
+                    "('approved','scheduled') LIMIT 1", (campaign_id,)).fetchone():
+        return False
+    if campaign_sending_complete(conn, campaign_id):
+        return False
+    update_campaign(conn, campaign_id, {"status": "active"})
+    return True
+
+
 def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = None,
                       step_number: int = 1, use_ai: bool = False,
                       ai_client=None) -> dict:
@@ -575,7 +662,7 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     if not step:
         raise ValueError(f"campaign has no step {step_number}")
 
-    if contact_ids:
+    if contact_ids is not None:     # an empty audience means nobody, not everybody
         wanted = set(contact_ids)
         contacts = [c for c in list_contacts(conn, limit=100000)
                     if c["id"] in wanted]
@@ -596,6 +683,7 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
                 ai_client = drafter._tracked_client(conn, ai_key, ai_model, ai_provider)
 
     sup_emails, sup_domains = suppression_sets(conn)
+    sender = sender_name_for(conn, campaign)
     created, skipped, ai_written, ai_failed = 0, [], 0, 0
     for ct in contacts:
         email = (ct.get("email") or "").strip().lower()
@@ -614,16 +702,14 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             skipped.append({"contact_id": ct["id"], "reason": "already_exists"})
             continue
         company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
-        ctx = personalize.build_context(ct, company, campaign.get("from_name") or "")
-        rendered = personalize.render_message(step["subject"], step["body"], ctx)
-        subject, body = rendered["subject"], rendered["body"]
+        subject, body, rendered = _render_step(ct, company, step, sender)
         note = {"missing": rendered["missing_tokens"],
                 "unknown": rendered["unknown_tokens"]}
         if ai_on:
             # AI-write this draft; on any failure fall back to the template so a
             # single contact never loses the whole batch. Still pending_approval.
             try:
-                ai = drafter.draft_fields(ct, company or {}, campaign,
+                ai = drafter.draft_fields(ct, company or {}, dict(campaign, from_name=sender),
                                           step_number, api_key=ai_key,
                                           model=ai_model, provider=ai_provider,
                                           client=ai_client)
@@ -646,6 +732,8 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
               entity=f"campaign:{campaign_id}",
               meta={"created": created, "ai_written": ai_written,
                     "ai_failed": ai_failed})
+    if created:
+        reopen_if_unfinished(conn, campaign_id)
     return {"created": created, "skipped": skipped,
             "ai_written": ai_written, "ai_failed": ai_failed}
 
@@ -801,8 +889,8 @@ def preview_message(conn, campaign_id: int, contact_id: int | None = None,
     if ct is None:
         raise ValueError("contact not found")
     company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
-    ctx = personalize.build_context(ct, company, campaign.get("from_name") or "")
-    rendered = personalize.render_message(step["subject"], step["body"], ctx)
+    sender = sender_name_for(conn, campaign)
+    subject, body_text, rendered = _render_step(ct, company, step, sender)
     to_name = f"{ct.get('first_name', '') or ''} {ct.get('last_name', '') or ''}".strip()
     return {
         "campaign_id": campaign_id,
@@ -811,10 +899,10 @@ def preview_message(conn, campaign_id: int, contact_id: int | None = None,
         "wait_days": step.get("wait_days", 0),
         "to_name": to_name,
         "to_email": ct.get("email"),
-        "from_name": campaign.get("from_name"),
+        "from_name": sender or None,
         "from_email": campaign.get("from_email"),
-        "subject": rendered["subject"],
-        "body": rendered["body"],
+        "subject": subject,
+        "body": body_text,
         "missing_tokens": rendered["missing_tokens"],
         "unknown_tokens": rendered["unknown_tokens"],
         "needs_review": rendered["needs_review"],
