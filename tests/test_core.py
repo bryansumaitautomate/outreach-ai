@@ -2076,6 +2076,50 @@ class CampaignSendViaMailboxTest(unittest.TestCase):
         self.assertEqual(cm.exception.status, 400)
         self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
 
+    def _verified_provider_domain(self):
+        """Owner has a Resend-connected, provider-verified sending domain and a
+        stored API key — but NO SMTP mailbox. Mirrors the real BYO-provider
+        setup that was previously unusable from the UI send buttons."""
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("secret encryption unavailable (cryptography missing)")
+        ref = "domain:acme.test:resend"
+        secrets.put(self.conn, ref, '{"api_key": "re_test_key"}')
+        self.conn.execute(
+            "INSERT INTO sending_domains (owner_email, domain, role, provider, "
+            "provider_status, provider_secret_ref, from_email, from_name, "
+            "verified_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (self.OWNER, "acme.test", "sending", "resend", "verified", ref,
+             "owner@acme.test", "Owner", "2026-01-01"))
+        self.conn.commit()
+
+    def test_ui_send_uses_provider_domain_without_mailbox(self):
+        # Regression: the UI send path (_resolve_live_send_fn) must send via a
+        # connected email provider just like the worker — not refuse because no
+        # SMTP mailbox exists.
+        from outreach import providers
+        camp, mid = self._approved_campaign()
+        self._verified_provider_domain()
+        calls = {}
+        orig = providers.send
+
+        def fake_send(provider, creds, from_email, from_name, to, subject,
+                      body, message_id=None):
+            calls.update(provider=provider, to=to, from_email=from_email,
+                         api_key=creds.get("api_key"))
+
+        providers.send = fake_send
+        try:
+            status, result = self.api.campaign_send(self.conn, {}, {}, camp)
+        finally:
+            providers.send = orig
+        self.assertEqual(status, 200)
+        self.assertEqual(result["sent"], 1)
+        self.assertEqual(calls.get("provider"), "resend")
+        self.assertEqual(calls.get("to"), "one@a.example")
+        self.assertEqual(calls.get("api_key"), "re_test_key")
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "sent")
+
 
 class ReadinessTest(unittest.TestCase):
     """Live-readiness check: three states per capability, no network — the

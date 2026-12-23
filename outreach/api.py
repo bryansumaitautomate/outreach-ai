@@ -518,12 +518,23 @@ def campaign_generate(conn, params, body, campaign_id: int):
 
 
 def _resolve_live_send_fn(conn):
-    """Return (send_fn, via) for a real SMTP send from the acting member's
-    verified mailbox, falling back to the env mailbox only when configured and
-    OUTREACH_SEND_LIVE is on; otherwise raise ApiError(400). Shared by the
-    single-campaign send and the batch approve-and-send."""
-    from . import mailer, mailboxes
+    """Return (send_fn, via) for a real send from the acting member, matching
+    the autonomous worker's preference order so the UI and the worker never
+    disagree about whether a send is live:
+      1. a sending domain connected to a verified email provider
+         (Resend/Postmark) — sends via the provider API;
+      2. the member's verified SMTP mailbox;
+      3. the env mailbox, only when OUTREACH_SEND_LIVE is on.
+    Otherwise raise ApiError(400). Shared by the single-campaign send and the
+    batch approve-and-send."""
+    from . import mailer, mailboxes, worker
     owner = models.current_actor()
+    # Prefer a provider-connected domain, exactly like the worker — otherwise a
+    # member who connected Resend/Postmark (but no SMTP mailbox) could not send
+    # for real from the UI even though the worker could.
+    prov = worker._provider_sender_for(conn, owner) if owner else None
+    if prov is not None:
+        return prov  # (send_fn, "<provider> <from_email>")
     sender = mailboxes.default_sender(conn, owner) if owner else None
     if sender is not None:
         st = mailboxes.smtp_settings(conn, owner, sender["id"])
@@ -534,7 +545,8 @@ def _resolve_live_send_fn(conn):
                         from_name=from_name, message_id=message_id, settings=st)
         return send_fn, sender["from_email"]
     if not mailer.is_live():
-        raise ApiError(400, "Connect and verify your mailbox under "
+        raise ApiError(400, "Connect a sending domain to an email provider "
+                            "(Resend/Postmark) or verify a mailbox under "
                             "\u201cMy Mailbox\u201d before sending live.")
     return mailer.send, "the configured mailbox"
 
@@ -673,9 +685,8 @@ def campaign_approve_send(conn, params, body, campaign_id: int):
     result["approved"] = approved
     result["held_review"] = held_review
     if live:
-        result["note"] = (f"LIVE — {result['sent']} message(s) sent over SMTP "
-                          f"from {via}. {len(held_review)} held (changed since "
-                          f"review).")
+        result["note"] = (f"LIVE — {result['sent']} message(s) sent via {via}. "
+                          f"{len(held_review)} held (changed since review).")
         models.log_event(conn, "send_live",
                          f"batch campaign {campaign_id}: {result['sent']} live "
                          f"send(s) via {via}", entity=f"campaign:{campaign_id}",
@@ -725,7 +736,7 @@ def campaign_send(conn, params, body, campaign_id: int):
     except mailer.MailerError as e:
         raise ApiError(502, str(e))
     result["note"] = (f"LIVE — {result['sent']} message(s) were actually sent "
-                      f"over SMTP from {via}.")
+                      f"via {via}.")
     models.log_event(conn, "send_live",
                      f"campaign {campaign_id}: {result['sent']} live send(s) via {via}",
                      entity=f"campaign:{campaign_id}", meta={"simulated": False})
