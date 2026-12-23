@@ -52,8 +52,10 @@ def _domain_auth(conn) -> dict:
     """SPF / DKIM / DMARC. We list the sending domains on record but do not
     perform DNS lookups here, so a configured domain is 'unchecked' rather
     than claimed 'ready'."""
-    rows = conn.execute(
-        "SELECT domain FROM sending_domains ORDER BY role, domain").fetchall()
+    from . import models
+    s, a = models._scope()
+    rows = conn.execute("SELECT domain FROM sending_domains WHERE 1=1" + s +
+                        " ORDER BY role, domain", a).fetchall()
     names = [r["domain"] for r in rows]
     if not names:
         return {"status": NEEDS_SETUP,

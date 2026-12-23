@@ -1393,7 +1393,7 @@ body[data-ui="new"] #toasts { z-index: 1300; }
   body[data-ui="new"] .topbar:has(#novaMobile:not([hidden])) .brand,
   body[data-ui="new"] .nova-widget .nova-fab { display: none; }
   body[data-ui="new"] .topbar #modeChipText { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
-  body[data-ui="new"] .topbar .sim-chip::after { content: "Simulation"; }
+  body[data-ui="new"] .topbar .sim-chip::after { content: "No sender"; }
   body[data-ui="new"] .topbar .sim-chip.live::after { content: "Live"; }
   body[data-ui="new"] .nova-widget-panel { height: min(740px, calc(100dvh - 56px)); }
 }
@@ -1408,3 +1408,6 @@ body[data-ui="new"] #toasts { z-index: 1300; }
 }
 /* Compact outcome chips inside the campaigns table (no bottom margin, tighter) */
 body[data-ui="new"] .w-table .w-chips { margin: 0; gap: 6px; }
+
+/* Components set their own display, which would otherwise beat [hidden]. */
+body[data-ui="new"] [hidden] { display: none !important; }

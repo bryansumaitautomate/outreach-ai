@@ -14,13 +14,16 @@ positional AND keyed row access, ``cur.lastrowid``, and raw
 module provides a connection object with the same surface, translating each
 statement to Postgres on the way through, so the callers stay unchanged.
 
-Testing note: this path could not be exercised in the authoring environment
-(no Postgres driver installable there). It is written to be verified against
-Supabase on deploy. The SQLite backend remains the canonical, tested one.
+Testing note: the default test run uses SQLite. tests/pg_suite.py runs the same
+suite against a real Postgres server; run it after changing SQL or this module.
 """
 from __future__ import annotations
 
+import itertools
 import re
+import sqlite3
+import threading
+import time
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import config
@@ -69,7 +72,6 @@ def _row_factory(cursor: Any):
 # --------------------------------------------------------------------------
 # SQLite -> Postgres statement translation.
 # --------------------------------------------------------------------------
-_INSERT_RE = re.compile(r"^\s*INSERT\s+INTO", re.IGNORECASE)
 _RETURNING_RE = re.compile(r"\breturning\b", re.IGNORECASE)
 
 # SQLite datetime() -> Postgres. Two forms appear in our SQL:
@@ -149,79 +151,177 @@ class _Cursor:
         return iter(self._cur.fetchall())
 
 
-class PgConnection:
-    """A psycopg3 connection dressed up as the sqlite3.Connection the app
-    expects. Normal statements run in autocommit; the atomic() gate's raw
-    BEGIN/COMMIT/ROLLBACK are intercepted to drive a real transaction."""
+# Tables whose primary key is not an `id` column: `RETURNING id` would fail.
+_NO_ID_TABLES = {"secrets", "ai_keys", "enrich_keys", "workspace_members",
+                 "contact_list_members", "app_schema"}
+_INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+(\w+)", re.IGNORECASE)
+
+_PING_AFTER = 20.0      # seconds idle before a connection is checked again
+_MAX_IDLE = 2           # spare connections one instance keeps between requests
+
+
+class _Link:
+    """One physical connection plus its transaction state."""
+
+    __slots__ = ("pg", "in_tx", "used", "serial")
+    _serials = itertools.count(1)
 
     def __init__(self, pg: Any) -> None:
-        self._pg = pg
-        self._in_tx = False
+        self.pg, self.in_tx, self.used = pg, False, time.time()
+        self.serial = next(self._serials)     # unlike id(), never reused
+
+
+class PgConnection:
+    """psycopg3 dressed up as the sqlite3.Connection the app expects. Normal
+    statements run in autocommit; the atomic() gate's raw BEGIN/COMMIT/ROLLBACK
+    are intercepted to drive a real transaction.
+
+    One of these lives as long as its server instance, so it has to survive
+    what a long-lived process meets:
+    * The database or its pooler drops idle connections. A link idle for a
+      while is checked before use and replaced if it is dead; without that,
+      every later request on the instance would fail.
+    * One instance can serve several requests at once. Each thread uses its own
+      link, so one request's transaction never absorbs (or rolls back) another
+      request's writes. Server threads hand theirs back with release()."""
+
+    def __init__(self, connect_fn: Any) -> None:
+        self._connect = connect_fn
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._idle: list[_Link] = []
+
+    # -- links ---------------------------------------------------------------
+    def _link(self) -> _Link:
+        link = getattr(self._local, "link", None)
+        if link is None:
+            with self._lock:
+                link = self._idle.pop() if self._idle else None
+            if link is None:
+                link = _Link(self._connect())
+            self._local.link = link
+        if not link.in_tx and (link.pg.closed
+                               or time.time() - link.used > _PING_AFTER):
+            if not self._alive(link):
+                self._discard(link)
+                link = self._local.link = _Link(self._connect())
+        link.used = time.time()
+        return link
+
+    @staticmethod
+    def _alive(link: _Link) -> bool:
+        if link.pg.closed:
+            return False
+        try:
+            link.pg.execute("SELECT 1")
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _discard(link: _Link) -> None:
+        try:
+            link.pg.close()
+        except Exception:
+            pass
+
+    def release(self) -> None:
+        """Hand this thread's link back at the end of a request."""
+        link = getattr(self._local, "link", None)
+        if link is None:
+            return
+        self._local.link = None
+        if link.in_tx or link.pg.closed:      # never reuse an unknown state
+            self._discard(link)
+            return
+        with self._lock:
+            if len(self._idle) < _MAX_IDLE:
+                self._idle.append(link)
+                return
+        self._discard(link)
+
+    def tx_key(self) -> int:
+        """Identity of this thread's transaction scope (see db.atomic)."""
+        return self._link().serial
 
     # -- transaction control intercepts (used by db.atomic / safe_commit) --
-    def _begin(self) -> None:
-        self._pg.autocommit = False
-        self._in_tx = True
-
-    def _commit_tx(self) -> None:
-        self._pg.commit()
-        self._pg.autocommit = True
-        self._in_tx = False
-
-    def _rollback_tx(self) -> None:
-        self._pg.rollback()
-        self._pg.autocommit = True
-        self._in_tx = False
+    def _end(self, link: _Link, how: str) -> None:
+        try:
+            getattr(link.pg, how)()
+            link.pg.autocommit = True
+            link.in_tx = False
+        except Exception:
+            if link.pg.closed:                # gone: the server rolled it back
+                link.in_tx = False
+            raise
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> _Cursor:
+        import psycopg
         stripped = sql.strip().upper()
+        link = self._link()
         # Transaction-control statements issued by the atomic() gate.
         if stripped.startswith("BEGIN"):
-            self._begin()
+            link.pg.autocommit = False
+            link.in_tx = True
             return _Cursor(_NullCur(), None)
-        if stripped == "COMMIT":
-            self._commit_tx()
-            return _Cursor(_NullCur(), None)
-        if stripped == "ROLLBACK":
-            self._rollback_tx()
+        if stripped in ("COMMIT", "ROLLBACK"):
+            self._end(link, stripped.lower())
             return _Cursor(_NullCur(), None)
 
         statement = translate(sql)
-        want_id = bool(_INSERT_RE.match(statement)) and not _RETURNING_RE.search(statement)
+        table = _INSERT_RE.match(statement)
+        want_id = (table is not None and table.group(1).lower() not in _NO_ID_TABLES
+                   and not _RETURNING_RE.search(statement))
         if want_id:
             statement = statement.rstrip().rstrip(";") + " RETURNING id"
+        args = tuple(params) if params else None
 
-        cur = self._pg.cursor(row_factory=_row_factory)
-        cur.execute(statement, tuple(params) if params else None)
+        def run(target: _Link) -> Any:
+            cur = target.pg.cursor(row_factory=_row_factory)
+            cur.execute(statement, args)
+            return cur
+
+        try:
+            cur = run(link)
+        except psycopg.IntegrityError as e:
+            # Callers catch the sqlite3 name, whichever backend is in use.
+            raise sqlite3.IntegrityError(str(e)) from e
+        except psycopg.OperationalError:
+            # The link died under us. Reads are safe to repeat on a new one; a
+            # write may already have landed, so it is reported, not repeated.
+            if link.in_tx or not link.pg.closed or not stripped.startswith("SELECT"):
+                raise
+            link = self._local.link = _Link(self._connect())
+            cur = run(link)
         lastrowid = None
         if want_id and cur.description is not None:
-            try:
-                row = cur.fetchone()
-                lastrowid = row[0] if row is not None else None
-            except Exception:
-                lastrowid = None
+            row = cur.fetchone()
+            lastrowid = row[0] if row is not None else None
         return _Cursor(cur, lastrowid)
 
     def executescript(self, script: str) -> None:
-        # Schema/DDL: no params, multiple statements. Run with autocommit.
-        was = self._pg.autocommit
-        self._pg.autocommit = True
-        with self._pg.cursor() as cur:
+        # Schema/DDL: no params, multiple statements.
+        with self._link().pg.cursor() as cur:
             cur.execute(translate(script))
-        self._pg.autocommit = was
 
     def commit(self) -> None:
-        # safe_commit() path. Inside an atomic() tx this is deferred by the
-        # gate and never reaches here; outside one, autocommit already
-        # persisted the write, so commit() is a harmless no-op.
-        if self._in_tx:
-            self._pg.commit()
+        # Outside atomic(), autocommit already persisted the write; inside it,
+        # the gate owns the commit. Nothing to do either way.
+        return None
+
+    def rollback(self) -> None:
+        """sqlite3 callers use this to close the implicit transaction a
+        no-match UPDATE leaves open. Autocommit has none; inside atomic() the
+        gate owns the outcome."""
+        return None
 
     def close(self) -> None:
-        try:
-            self._pg.close()
-        except Exception:
-            pass
+        link = getattr(self._local, "link", None)
+        self._local.link = None
+        with self._lock:
+            links, self._idle = self._idle + ([link] if link else []), []
+        for each in links:
+            self._discard(each)
 
 
 class _NullCur:
@@ -245,22 +345,58 @@ def error_types() -> tuple[type[BaseException], ...]:
         return ()
 
 
-def connect() -> PgConnection:
-    """Open a Supabase/Postgres connection and ensure the schema exists."""
+def _open() -> Any:
     import psycopg  # imported lazily; only when the PG backend is selected
 
-    pg = psycopg.connect(config.PG_DSN, autocommit=True)
+    # Bounded waits: a connection that silently died (a frozen instance, a
+    # restarted pooler) must fail quickly, not hang the request.
+    pg = psycopg.connect(config.PG_DSN, autocommit=True, connect_timeout=10,
+                         keepalives_idle=30, tcp_user_timeout=15000)
     # Supabase's transaction pooler (port 6543) does not support server-side
     # prepared statements; disabling them keeps that mode working.
-    try:
-        pg.prepare_threshold = None
-    except Exception:
-        pass
-    conn = PgConnection(pg)
+    pg.prepare_threshold = None
+    return pg
+
+
+def _ensure_schema(conn: PgConnection) -> None:
+    """Apply schema_pg.sql once per schema version, not on every connect.
+
+    Even no-op DDL (CREATE INDEX IF NOT EXISTS, ADD COLUMN IF NOT EXISTS) takes
+    table locks, so running it on every cold start made new instances queue
+    behind any open transaction. The applied version is recorded, and one
+    instance at a time applies a new one."""
+    import hashlib
     schema = config.SCHEMA_PG_PATH.read_text(encoding="utf-8")
-    conn.executescript(schema)
-    # No PRAGMA user_version migrations: schema_pg.sql already carries the
-    # current column set (incl. events.actor), so a fresh DB is up to date.
+    version = hashlib.sha256(schema.encode("utf-8")).hexdigest()
+    exists = conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema=current_schema() AND table_name='app_schema'").fetchone()
+    if exists and conn.execute("SELECT 1 FROM app_schema WHERE version=?",
+                               (version,)).fetchone():
+        return
+    conn.execute("BEGIN")
+    try:
+        conn.execute("SELECT pg_advisory_xact_lock(727274)")
+        conn.executescript("CREATE TABLE IF NOT EXISTS app_schema ("
+                           "version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+        if not conn.execute("SELECT 1 FROM app_schema WHERE version=?",
+                            (version,)).fetchone():
+            conn.executescript(schema)
+            conn.execute("INSERT INTO app_schema (version, applied_at) "
+                         "VALUES (?, datetime('now'))", (version,))
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+
+
+def connect() -> PgConnection:
+    """Open a Supabase/Postgres connection and ensure the schema exists."""
+    conn = PgConnection(_open)
+    _ensure_schema(conn)
     from . import db as dbmod
     dbmod.backfill_owners(conn)   # assign legacy prospect data to one owner
     return conn

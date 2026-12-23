@@ -501,8 +501,8 @@ function wHead(title, sub) {
 // Prominent, honest mode marker shown on action screens.
 function modeNote() {
   return LIVE
-    ? `<div class="w-note ok" style="margin-bottom:18px">${wic("check")}<div><strong>Live sending is on.</strong> Approved, eligible emails are actually sent from your verified mailbox. Suppression, quiet hours and daily limits still apply.</div></div>`
-    : `<div class="w-note warn" style="margin-bottom:18px">${wic("send")}<div><strong>Simulation mode.</strong> Approving runs a safe dispatch pass — <strong>no email leaves this machine</strong>. Connect and verify a mailbox to send for real.</div></div>`;
+    ? `<div class="w-note ok" style="margin-bottom:18px">${wic("check")}<div><strong>Live sending is on.</strong> Approved, eligible emails are really sent from your connected sender. Suppression, quiet hours and daily limits still apply.</div></div>`
+    : `<div class="w-note warn" style="margin-bottom:18px">${wic("send")}<div><strong>Nothing can send yet.</strong> Approved emails wait safely until you connect <a href="#/domain">a sending domain</a> or <a href="#/mailbox">a mailbox</a>.</div></div>`;
 }
 
 function statusInfo(status, live) {
@@ -558,15 +558,16 @@ NV.home = async (el) => {
   const sent = funnel.sent || 0, replied = funnel.replied || 0, bounced = funnel.bounced || 0;
 
   const hasMbx = mbx.length > 0;
-  const verified = mbx.some((x) => x.smtp_verified_at);
+  // Either way of sending counts: a verified mailbox or a connected domain.
+  const verified = LIVE || mbx.some((x) => x.smtp_verified_at);
   const anyCampaign = camps.length > 0;
   const campNoDrafts = camps.find((c) => (c.message_count || 0) === 0);
 
   // Single most-relevant next action.
   let next;
-  if (!hasMbx) {
-    next = { ic: "mail", title: "Connect your mailbox", href: "#/mailbox", cta: "Connect mailbox",
-      desc: "Outreach sends from your own email account. Connect it once to get started." };
+  if (!verified && !hasMbx) {
+    next = { ic: "mail", title: "Connect a sender", href: "#/mailbox", cta: "Connect mailbox",
+      desc: "Outreach sends from your own mailbox or your own domain. Connect a mailbox here, or a domain under Sending domains." };
   } else if (!verified) {
     next = { ic: "mail", title: "Verify your mailbox", href: "#/mailbox", cta: "Verify now",
       desc: "Your mailbox is added but not verified. Verify it so you can send and check replies." };
@@ -592,7 +593,7 @@ NV.home = async (el) => {
 
   // Getting-started progress (real state).
   const steps = [
-    { done: verified, label: "Connect & verify your mailbox", href: "#/mailbox" },
+    { done: verified, label: "Connect a mailbox or sending domain", href: "#/mailbox" },
     { done: contacts > 0, label: "Add contacts to reach", href: "#/contacts" },
     { done: anyCampaign, label: "Create a campaign", href: "#/campaigns" },
     { done: sent > 0 || replied > 0, label: "Review, approve & activate", href: "#/review" },
@@ -1805,7 +1806,7 @@ function senderFieldHtml(senders, selEmail, nameInputId) {
   if (!(senders || []).length) {
     return `<div class="w-field"><label class="w-label">From email</label>
         <input type="email" id="sndEmail" value="${esc(selEmail || "")}" placeholder="you@yourdomain.com"></div>
-      <p class="w-hint">No verified sender yet — connect <a href="#/domain">a sending domain</a> or <a href="#/mailbox">a mailbox</a> so real sends work. Until then, approvals run as a simulation.</p>`;
+      <p class="w-hint">No verified sender yet — connect <a href="#/domain">a sending domain</a> or <a href="#/mailbox">a mailbox</a> to send. Until then, approved emails wait.</p>`;
   }
   const e = (selEmail || "").toLowerCase();
   const known = senders.some((s) => (s.email || "").toLowerCase() === e);
@@ -1891,11 +1892,11 @@ function senderBanner(c, senders, domains) {
     if (fromNeedsProvider(domains, c.from_email)) {
       const dom = (c.from_email.split("@")[1] || "");
       return `<div class="w-note warn w-note-cta" style="margin-bottom:18px">${wic("send")}
-        <div><strong>Not actually sending yet.</strong> <code>${esc(c.from_email)}</code> — <strong>${esc(dom)}</strong> is DNS-verified but has no email provider connected, so the worker only <em>simulates</em> these sends (no email reaches inboxes). Connect a provider (Resend/Postmark) to send for real.</div>
+        <div><strong>Not actually sending yet.</strong> <code>${esc(c.from_email)}</code> — <strong>${esc(dom)}</strong> is DNS-verified but has no email provider connected, so nothing can send from it. Connect a provider (Resend/Postmark) to start sending.</div>
         <a class="btn sm" href="#/domain">Connect provider</a></div>`;
     }
     return `<div class="w-note warn w-note-cta" style="margin-bottom:18px">${wic("send")}
-      <div><strong>This From address can’t send yet.</strong> <code>${esc(c.from_email)}</code> You can create drafts. Sending will be simulated until you choose a verified address.</div>
+      <div><strong>This From address can’t send yet.</strong> <code>${esc(c.from_email)}</code> You can create drafts. Choose a verified address before sending.</div>
       <button class="btn sm" id="cgSetFrom">Change</button></div>`;
   }
   // Ready to send — show the sending identity plainly so it's visible at a
@@ -2127,7 +2128,7 @@ NV.campaign = async (el, id) => {
       <div class="w-panel"><ul class="w-list">
         ${pending ? resultRow("review", `${pending} need review`, "Approve them in the review queue.", '<a class="btn sm primary" href="#/review">Review</a>') : ""}
         ${scheduled ? resultRow("scheduled", `${scheduled} scheduled`, "Waiting for the send window (e.g. after quiet hours).", "") : ""}
-        ${sent ? resultRow("sent", `${sent} ${LIVE ? "sent" : "sent (simulated)"}`, LIVE ? "Delivered over SMTP from your mailbox." : "Simulated — no email left this machine.", "") : ""}
+        ${sent ? resultRow("sent", `${sent} ${LIVE ? "sent" : "sent (simulated)"}`, LIVE ? "Handed to your email provider." : "Simulated — no email left this machine.", "") : ""}
         ${replied ? resultRow("replied", `${replied} replied`, "Matched from your inbox.", "") : ""}
         ${bounced ? resultRow("bounced", `${bounced} bounced`, "Address suppressed automatically.", "") : ""}
       </ul></div></div>`;
@@ -2406,19 +2407,28 @@ function resultRow(cls, main, sub, action) {
    Review queue — one queue across campaigns; inspect the exact email;
    approve with revision+recipient binding; hold & report changed ones.
    ===================================================================== */
+// Run fn over items a few at a time, in order. Hundreds of simultaneous requests
+// would exhaust the server's database connections.
+async function inBatches(items, size, fn) {
+  const out = [];
+  for (let i = 0; i < items.length; i += size)
+    out.push(...await Promise.all(items.slice(i, i + size).map(fn)));
+  return out;
+}
 NV.review = async (el) => {
-  const [mR, skR, cR, mbR] = await Promise.all([
+  const [mR, skR, cR, sndR] = await Promise.all([
     api("/api/messages?status=pending_approval").catch(() => ({ messages: [] })),
     api("/api/messages?status=skipped").catch(() => ({ messages: [] })),
     api("/api/campaigns").catch(() => ({ campaigns: [] })),
-    api("/api/mailboxes").catch(() => ({ mailboxes: [] })),
+    api("/api/senders").catch(() => ({ senders: [], domains: [] })),
   ]);
   const msgs = mR.messages || [];
   const skipped = skR.messages || [];
   const campMap = {};
   (cR.campaigns || []).forEach((c) => { campMap[c.id] = c; });
-  const verified = (mbR.mailboxes || []).find((m) => m.smtp_verified_at);
-  const canLive = !!verified;
+  // Campaigns waiting here whose From address has no way to send.
+  const stuck = [...new Set(msgs.map((m) => m.campaign_id))].map((id) => campMap[id])
+    .filter((c) => c && !fromReady(sndR.senders, sndR.domains, c.from_email));
 
   const emptyHtml = `<div class="w-panel">${emptyState("review", "Nothing to review",
     "When you create drafts in a campaign, they appear here. You’ll see the exact From, To, subject and body before approving.",
@@ -2470,9 +2480,9 @@ NV.review = async (el) => {
       <div class="w-panel-body flush">${rows}</div></div>`;
   }).join("");
 
-  const senderLine = canLive
-    ? `<div class="w-li-sub">Approved emails are sent automatically from <strong>${esc(verified.from_name ? verified.from_name + " · " : "")}${esc(verified.from_email)}</strong> once their campaign is <strong>Active</strong> and the sending worker runs.</div>`
-    : `<div class="w-li-sub">No verified mailbox yet — <a href="#/mailbox">connect one</a> so approved emails can be sent. Until then, sending runs as a simulation.</div>`;
+  const senderLine = !stuck.length
+    ? `<div class="w-li-sub">Approved emails are sent automatically from the address shown on each campaign, once that campaign is <strong>Active</strong>.</div>`
+    : `<div class="w-li-sub">${stuck.map((c) => `<a href="#/campaign/${c.id}">${esc(c.name)}</a>`).join(", ")} ${stuck.length > 1 ? "have" : "has"} no working sender yet. You can approve now; those emails wait until you set one.</div>`;
 
   // Rejected drafts stay visible so a reject can be undone. Drafts the app
   // skipped itself (the person replied, bounced or opted out) are listed too;
@@ -2514,7 +2524,11 @@ NV.review = async (el) => {
   const PAST = { reject: "rejected", restore: "restored", delete: "deleted" };
   const actOn = async (action, ids) => {
     try {
-      const r = await api("/api/messages/bulk", { body: { action, ids }, timeout: 60000 });
+      const r = { done: [], failed: [] };     // in parts, so a long queue can't time out
+      for (let i = 0; i < ids.length; i += 50) {
+        const part = await api("/api/messages/bulk", { body: { action, ids: ids.slice(i, i + 50) }, timeout: 60000 });
+        r.done.push(...(part.done || [])); r.failed.push(...(part.failed || []));
+      }
       const n = (r.done || []).length, why = {};
       (r.failed || []).forEach((f) => { why[f.reason] = (why[f.reason] || 0) + 1; });
       const problems = Object.keys(why).map((k) => `${why[k]} not ${PAST[action]}: ${k}`).join(" · ");
@@ -2571,22 +2585,21 @@ NV.review = async (el) => {
     if (!chosen.length) return toast("Select at least one draft", "bad");
     const btn = $("#rvApprove"); btn.disabled = true; const lbl = btn.textContent; btn.textContent = "Approving…";
     const nameById = {}; msgs.forEach((m) => { nameById[m.id] = `${m.first_name || ""} ${m.last_name || ""}`.trim() || m.email; });
-    const results = await Promise.allSettled(chosen.map((d) => {
+    const settled = await inBatches(chosen, 5, (d) => {
       const id = parseInt(d.dataset.mid, 10);
       return api(`/api/messages/${id}/approve`, { body: {
         expected_revision: parseInt(d.dataset.rev, 10),
         expected_recipient: d.dataset.rcpt,
       }}).then(() => ({ id, ok: true }), (e) => ({ id, ok: false, err: e.message }));
-    }));
-    const settled = results.map((r) => r.value || { ok: false });
+    });
     const approved = settled.filter((s) => s.ok).length;
     const failed = settled.filter((s) => !s.ok);
 
     const box = $("#rvResult"); box.hidden = false;
     const lines = [];
     if (approved) lines.push(`<strong>${approved}</strong> approved. They’ll send automatically once their campaign is <a href="#/campaigns">Active</a> and the sending worker runs.`);
-    if (failed.length) lines.push(`<strong>${failed.length}</strong> couldn’t be approved (the draft changed since you opened this — reopen to re-approve): ` +
-      failed.map((s) => esc(nameById[s.id] || ("#" + s.id))).join(", ") + ".");
+    if (failed.length) lines.push(`<strong>${failed.length}</strong> couldn’t be approved: ` +
+      failed.map((s) => `${esc(nameById[s.id] || ("#" + s.id))} (${esc(s.err || "try again")})`).join(", ") + ".");
     box.className = "w-note " + (approved ? "ok" : "warn");
     box.innerHTML = `${wic("check")}<div>${lines.join(" ") || "Nothing approved."}</div>`;
     toast(approved ? `${approved} approved` : "Nothing approved", approved ? "ok" : "warn");
@@ -3176,13 +3189,13 @@ NV.data = async (el) => {
       "Casey,Rivera,VP Sales,casey.rivera@brightline.example,Brightline Co,brightline.example";
   });
   $("#runContacts").addEventListener("click", async () => {
-    try { const r = await api("/api/import/contacts", { body: { csv: $("#imp_contacts").value } });
+    try { const r = await api("/api/import/contacts", { body: { csv: $("#imp_contacts").value }, timeout: 120000 });
       $("#resContacts").innerHTML = importResultNew(r);
       toast(`${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok"); }
     catch (e) { toast(e.message, "bad"); }
   });
   $("#runCompanies").addEventListener("click", async () => {
-    try { const r = await api("/api/import/companies", { body: { csv: $("#imp_companies").value } });
+    try { const r = await api("/api/import/companies", { body: { csv: $("#imp_companies").value }, timeout: 120000 });
       $("#resCompanies").innerHTML = importResultNew(r);
       toast(`${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok"); }
     catch (e) { toast(e.message, "bad"); }
@@ -3506,6 +3519,7 @@ function domainProviderModal(dom, catalog, secretsOk) {
         cur.provider_status = r.status;
         cur.provider_records = r.records || cur.provider_records;
         cur.verified_at = r.verified_at;
+        refreshLive();
         toast(r.status === "verified" ? "Verified ✓" : `Status: ${r.status}`,
               r.status === "verified" ? "ok" : "");
         renderConnected();
@@ -3514,7 +3528,7 @@ function domainProviderModal(dom, catalog, secretsOk) {
     $("#prov_disc").addEventListener("click", async () => {
       if (!(await confirmDialog(`Disconnect ${esc(dom.domain)} from ${esc(p.label)}? The saved API key is deleted.`,
         { title: "Disconnect provider", confirmLabel: "Disconnect", danger: true }))) return;
-      try { await api(`/api/domains/${dom.id}/provider/disconnect`, { body: {} }); toast("Disconnected"); closeModal(); navigate(); }
+      try { await api(`/api/domains/${dom.id}/provider/disconnect`, { body: {} }); await refreshLive(); toast("Disconnected"); closeModal(); navigate(); }
       catch (err) { toast(err.message, "bad"); }
     });
   }

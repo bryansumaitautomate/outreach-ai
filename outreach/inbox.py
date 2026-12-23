@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from datetime import date, timedelta
 from email import message_from_bytes
 from email.policy import default as _default_policy
 from email.utils import parseaddr
@@ -227,7 +228,7 @@ def run_once(conn, messages=None, settings: "ImapSettings | None" = None) -> dic
     `settings` selects the mailbox (env main mailbox by default, or a member
     mailbox). Returns a summary with per-message results."""
     if messages is None:
-        messages = _imap_pull(settings)
+        messages = _imap_pull(settings, seen=models.seen_inbound(conn))
     results = []
     for raw in messages:
         try:
@@ -257,8 +258,8 @@ def _imap_connect(st: "ImapSettings"):
     """Open an IMAP connection honoring the identity's transport security."""
     import imaplib
     if st.security == "ssl":
-        return imaplib.IMAP4_SSL(st.host, st.port)
-    M = imaplib.IMAP4(st.host, st.port)
+        return imaplib.IMAP4_SSL(st.host, st.port, timeout=_IMAP_TIMEOUT)
+    M = imaplib.IMAP4(st.host, st.port, timeout=_IMAP_TIMEOUT)
     if st.security != "none":
         M.starttls()
     return M
@@ -291,21 +292,48 @@ def verify_imap(settings: "ImapSettings | None" = None) -> None:
                 pass
 
 
-def _imap_pull(settings: "ImapSettings | None" = None, limit: int = 200):
-    """Fetch UNSEEN messages from the mailbox as raw bytes. Marks them seen as
-    it reads (so the next run skips them). `settings` selects the identity."""
+_IMAP_TIMEOUT = 20      # seconds; an unresponsive server must not hang the worker
+_LOOKBACK_DAYS = 14
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _imap_pull(settings: "ImapSettings | None" = None, limit: int = 100,
+               seen: "set[str] | frozenset" = frozenset()):
+    """Fetch recent messages not processed before, as raw bytes, newest first.
+
+    What is new is decided by our own record of processed Message-IDs
+    (``seen``), not the mailbox's unread flag: a reply its owner opened before
+    we looked is still a reply, and must still stop the follow-ups. Everything
+    is read with PEEK, so the owner's unread mail stays unread."""
     st = _resolve(settings)
     if not st.configured():
         raise InboxError("IMAP is not configured")
     M = _imap_connect(st)
     try:
         M.login(st.user, st.password)
-        M.select(st.mailbox)
-        typ, data = M.search(None, "UNSEEN")
-        ids = (data[0].split() if data and data[0] else [])[:limit]
+        typ, _ = M.select(st.mailbox, readonly=True)
+        if typ != "OK":
+            raise InboxError(f"could not open mailbox {st.mailbox!r}")
+        day = date.today() - timedelta(days=_LOOKBACK_DAYS)
+        typ, data = M.search(None, "SINCE",
+                             f"{day.day:02d}-{_MONTHS[day.month - 1]}-{day.year}")
+        ids = (data[0].split() if data and data[0] else [])[-1000:]
+        fresh = []
+        for start in range(0, len(ids), 200):
+            part = ids[start:start + 200]
+            typ, heads = M.fetch(b",".join(part).decode("ascii"),
+                                 "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            known = set()
+            for item in heads or []:
+                if isinstance(item, tuple):
+                    mid = message_from_bytes(item[1], policy=_default_policy)
+                    if str(mid.get("Message-ID", "")).strip() in seen:
+                        known.add(item[0].split()[0])
+            fresh += [i for i in part if i not in known]
         out = []
-        for i in ids:
-            typ, md = M.fetch(i, "(RFC822)")
+        for i in reversed(fresh[-limit:]):
+            typ, md = M.fetch(i.decode("ascii"), "(BODY.PEEK[])")
             if md and md[0] and isinstance(md[0], tuple):
                 out.append(md[0][1])
         return out

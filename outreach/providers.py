@@ -23,6 +23,7 @@ Two kinds of provider:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.request
@@ -217,7 +218,13 @@ def resend_send(creds: dict, from_email, from_name, to, subject, text, html,
     if message_id is not None:
         from . import msgid
         payload["headers"] = {"Message-ID": msgid.make(message_id)}
-    st, p = _http("POST", f"{_RESEND_BASE}/emails", _resend_headers(creds),
+    headers = _resend_headers(creds)
+    if message_id is not None:
+        # If Resend accepted an email but the reply was lost, the retry carries
+        # the same key and Resend does not send it a second time (24 h window).
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8"))
+        headers["Idempotency-Key"] = f"outreach-{message_id}-{digest.hexdigest()[:32]}"
+    st, p = _http("POST", f"{_RESEND_BASE}/emails", headers,
                   payload, _opener=_opener)
     if st >= 400:
         raise ProviderError(_err("Resend", p, st))

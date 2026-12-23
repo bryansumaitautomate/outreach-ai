@@ -386,12 +386,11 @@ def delete_contact_list(conn, list_id: int) -> None:
 
 
 def _owned_contact_ids(conn, contact_ids) -> list[int]:
-    """Filter the given ids to contacts the acting member may touch."""
-    out = []
-    for cid in contact_ids:
-        if get_contact(conn, int(cid)):   # get_contact is owner-scoped
-            out.append(int(cid))
-    return out
+    """The given ids that exist and belong to the acting member, in order."""
+    s, a = _scope()
+    owned = {int(r[0]) for r in conn.execute(
+        "SELECT id FROM contacts WHERE 1=1" + s, a).fetchall()}
+    return [c for c in dict.fromkeys(int(i) for i in contact_ids) if c in owned]
 
 
 def add_contacts_to_list(conn, list_id: int, contact_ids) -> int:
@@ -402,21 +401,16 @@ def add_contacts_to_list(conn, list_id: int, contact_ids) -> int:
     owned = _owned_contact_ids(conn, contact_ids or [])
     if not owned:
         return 0
-    # Which are already members (so the count is right regardless of backend).
-    qs = ",".join("?" for _ in owned)
-    already = {int(r["contact_id"]) for r in conn.execute(
-        f"SELECT contact_id FROM contact_list_members "
-        f"WHERE list_id=? AND contact_id IN ({qs})", [list_id, *owned]).fetchall()}
-    for cid in owned:
-        # Explicit ON CONFLICT ... RETURNING: idempotent + race-safe, and the
-        # explicit RETURNING stops the Postgres shim appending its default
-        # `RETURNING id` (this join table has no id column; its key is the pair).
-        conn.execute(
-            "INSERT INTO contact_list_members (list_id, contact_id) VALUES (?,?) "
-            "ON CONFLICT (list_id, contact_id) DO NOTHING RETURNING list_id",
-            (list_id, cid))
+    already = {int(r[0]) for r in conn.execute(
+        "SELECT contact_id FROM contact_list_members WHERE list_id=?",
+        (list_id,)).fetchall()}
+    new = [c for c in owned if c not in already]
+    # ON CONFLICT keeps it idempotent if someone adds the same people meanwhile.
+    dbmod.insert_many(conn, "contact_list_members", "list_id, contact_id",
+                      [(list_id, c) for c in new],
+                      "ON CONFLICT (list_id, contact_id) DO NOTHING")
     dbmod.safe_commit(conn)
-    return len([c for c in owned if c not in already])
+    return len(new)
 
 
 def remove_contact_from_list(conn, list_id: int, contact_id: int) -> None:
@@ -596,16 +590,20 @@ def refresh_template_drafts(conn, campaign_id: int, step_number: int,
         return 0
     old_step = old_step or step
     sender = sender_name_for(conn, campaign)
-    changed = 0
     rows = conn.execute(
         "SELECT id,contact_id,subject,body,revision FROM messages "
         "WHERE campaign_id=? AND step_number=? AND status='pending_approval'",
         (campaign_id, step_number)).fetchall()
+    if not rows:
+        return 0
+    contacts = {c["id"]: c for c in list_contacts(conn, limit=100000)}
+    companies = _companies_by_id(conn)
+    updates = []
     for m in rows:
-        ct = get_contact(conn, m["contact_id"])
+        ct = contacts.get(m["contact_id"])
         if not ct:
             continue
-        company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
+        company = companies.get(ct.get("company_id"))
         originals = set()
         for name in {sender, (campaign.get("from_name") or "").strip(), ""}:
             subject, signed, raw = _render_step(ct, company, old_step, name)
@@ -613,13 +611,19 @@ def refresh_template_drafts(conn, campaign_id: int, step_number: int,
         if (m["subject"], m["body"]) not in originals:
             continue
         subject, body, _ = _render_step(ct, company, step, sender)
-        if (subject, body) == (m["subject"], m["body"]):
-            continue
-        try:
-            update_message_content(conn, m["id"], subject, body, m["revision"])
-            changed += 1
-        except StaleReviewError:
-            continue        # edited or approved meanwhile: leave it alone
+        if (subject, body) != (m["subject"], m["body"]):
+            updates.append((m["id"], m["revision"], subject, body, _now_iso()))
+    # Bound to the revision just read: one edited or approved meanwhile is left.
+    changed = dbmod.update_many(
+        conn, "UPDATE messages SET subject=v.column3, body=v.column4, "
+        "revision=messages.revision+1, updated_at=v.column5 FROM {rows} AS v "
+        "WHERE messages.id=CAST(v.column1 AS BIGINT) "
+        "AND messages.revision=CAST(v.column2 AS BIGINT) "
+        "AND messages.status='pending_approval'", updates)
+    dbmod.safe_commit(conn)
+    if changed:
+        log_event(conn, "messages_refreshed", f"{changed} draft(s) updated to the new template",
+                  entity=f"campaign:{campaign_id}", meta={"changed": changed})
     return changed
 
 
@@ -638,6 +642,16 @@ def reopen_if_unfinished(conn, campaign_id: int) -> bool:
         return False
     update_campaign(conn, campaign_id, {"status": "active"})
     return True
+
+
+def _companies_by_id(conn) -> dict[int, dict]:
+    s, a = _scope()
+    out = {}
+    for r in conn.execute("SELECT * FROM companies WHERE 1=1" + s, a).fetchall():
+        c = dict(r)
+        c["signals"] = dbmod.load_json(c.get("signals"), [])
+        out[c["id"]] = c
+    return out
 
 
 def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = None,
@@ -682,8 +696,16 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             if ai_on:
                 ai_client = drafter._tracked_client(conn, ai_key, ai_model, ai_provider)
 
-    sup_emails, sup_domains = suppression_sets(conn)
+    sup_emails, sup_domains = suppression_sets(conn, campaign.get("owner_email"))
     sender = sender_name_for(conn, campaign)
+    # Read once up front: a query per contact makes a few hundred contacts
+    # outlast the request.
+    companies = _companies_by_id(conn)
+    drafted = {r[0] for r in conn.execute(
+        "SELECT contact_id FROM messages WHERE campaign_id=? AND step_number=?",
+        (campaign_id, step_number)).fetchall()}
+    columns = "campaign_id,contact_id,step_number,subject,body,token_notes,status"
+    pending: list[tuple] = []
     created, skipped, ai_written, ai_failed = 0, [], 0, 0
     for ct in contacts:
         email = (ct.get("email") or "").strip().lower()
@@ -694,14 +716,10 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             skipped.append({"contact_id": ct["id"], "reason": "suppressed"})
             continue
         # Avoid duplicate draft for same (campaign, contact, step).
-        dup = conn.execute(
-            "SELECT id FROM messages WHERE campaign_id=? AND contact_id=? AND step_number=?",
-            (campaign_id, ct["id"], step_number),
-        ).fetchone()
-        if dup:
+        if ct["id"] in drafted:
             skipped.append({"contact_id": ct["id"], "reason": "already_exists"})
             continue
-        company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
+        company = companies.get(ct.get("company_id"))
         subject, body, rendered = _render_step(ct, company, step, sender)
         note = {"missing": rendered["missing_tokens"],
                 "unknown": rendered["unknown_tokens"]}
@@ -719,13 +737,14 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             except drafter.DraftError as e:
                 note["ai_error"] = str(e)[:200]
                 ai_failed += 1
-        conn.execute(
-            "INSERT INTO messages (campaign_id,contact_id,step_number,subject,body,"
-            "token_notes,status) VALUES (?,?,?,?,?,?, 'pending_approval')",
-            (campaign_id, ct["id"], step_number, subject, body,
-             dbmod.dump_json(note)),
-        )
+        pending.append((campaign_id, ct["id"], step_number, subject, body,
+                        dbmod.dump_json(note), "pending_approval"))
         created += 1
+        if ai_on:       # each one cost a model call: keep it even if we are cut off
+            dbmod.insert_many(conn, "messages", columns, pending)
+            dbmod.safe_commit(conn)
+            pending.clear()
+    dbmod.insert_many(conn, "messages", columns, pending)
     dbmod.safe_commit(conn)
     log_event(conn, "messages_generated",
               f"{created} draft(s) for {campaign['name']}",
@@ -784,30 +803,17 @@ def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
         prev = steps[idx - 1]
         wait = max(0, int(step.get("wait_days") or 0))
         rows = conn.execute(
-            "SELECT contact_id, sent_at FROM messages "
-            "WHERE campaign_id=? AND step_number=? AND status='sent'",
-            (campaign_id, prev["step_number"]),
-        ).fetchall()
-        due_contacts = []
-        for r in rows:
-            cid = r["contact_id"]
-            if not _followup_due(r["sent_at"], now, wait):
-                continue
-            # Replied or bounced anywhere in this campaign => stop the sequence.
-            if conn.execute(
-                "SELECT 1 FROM messages WHERE campaign_id=? AND contact_id=? "
-                "AND status IN ('replied','bounced') LIMIT 1",
-                (campaign_id, cid),
-            ).fetchone():
-                continue
-            # Already advanced to this step?
-            if conn.execute(
-                "SELECT 1 FROM messages WHERE campaign_id=? AND contact_id=? "
-                "AND step_number=? LIMIT 1",
-                (campaign_id, cid, step["step_number"]),
-            ).fetchone():
-                continue
-            due_contacts.append(cid)
+            "SELECT contact_id, step_number, status, sent_at FROM messages "
+            "WHERE campaign_id=?", (campaign_id,)).fetchall()
+        # Replied or bounced anywhere in this campaign => stop the sequence.
+        stopped = {r["contact_id"] for r in rows if r["status"] in ("replied", "bounced")}
+        advanced_to = {r["contact_id"] for r in rows
+                       if r["step_number"] == step["step_number"]}
+        due_contacts = [
+            r["contact_id"] for r in rows
+            if r["step_number"] == prev["step_number"] and r["status"] == "sent"
+            and r["contact_id"] not in stopped | advanced_to
+            and _followup_due(r["sent_at"], now, wait)]
         if due_contacts:
             res = generate_messages(conn, campaign_id, due_contacts,
                                     step_number=step["step_number"], use_ai=use_ai)
@@ -850,16 +856,21 @@ def campaign_sending_complete(conn, campaign_id: int) -> bool:
     steps = sorted(campaign["steps"], key=lambda s: s["step_number"])
     for idx in range(len(steps) - 1):
         cur, nxt = steps[idx]["step_number"], steps[idx + 1]["step_number"]
+        # Someone who opted out (or lost their address) will never get the next
+        # step, so they must not hold the campaign open.
         owed = conn.execute(
-            "SELECT 1 FROM messages m WHERE m.campaign_id=? AND m.step_number=? "
+            "SELECT ct.email FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
+            "WHERE m.campaign_id=? AND m.step_number=? "
             "AND m.status='sent' "
             "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.campaign_id=m.campaign_id "
             "    AND r.contact_id=m.contact_id AND r.status IN ('replied','bounced')) "
             "AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.campaign_id=m.campaign_id "
-            "    AND n.contact_id=m.contact_id AND n.step_number=?) LIMIT 1",
-            (campaign_id, cur, nxt)).fetchone()
+            "    AND n.contact_id=m.contact_id AND n.step_number=?)",
+            (campaign_id, cur, nxt)).fetchall()
         if owed:
-            return False
+            blocked = suppression_sets(conn, campaign.get("owner_email"))
+            if any(not scheduler.is_suppressed(r["email"], *blocked) for r in owed):
+                return False
     return True
 
 
@@ -879,9 +890,10 @@ def preview_message(conn, campaign_id: int, contact_id: int | None = None,
     if not step:
         raise ValueError(f"campaign has no step {step_number}")
     if contact_id is None:
+        s, a = _scope()
         row = conn.execute(
-            "SELECT id FROM contacts WHERE email IS NOT NULL AND email<>'' "
-            "ORDER BY id LIMIT 1").fetchone()
+            "SELECT id FROM contacts WHERE email IS NOT NULL AND email<>''" + s +
+            " ORDER BY id LIMIT 1", a).fetchone()
         if row is None:
             raise ValueError("no contact with an email to preview")
         contact_id = int(row["id"])
@@ -1105,14 +1117,15 @@ def restore_message(conn, message_id: int) -> None:
     (they are suppressed, or already replied/bounced in this campaign) — those
     drafts were skipped for a reason a click must not override."""
     row = conn.execute(
-        "SELECT m.campaign_id, m.contact_id, m.status, ct.email FROM messages m "
+        "SELECT m.campaign_id, m.contact_id, m.status, ct.email, cp.owner_email "
+        "FROM messages m JOIN campaigns cp ON cp.id=m.campaign_id "
         "JOIN contacts ct ON ct.id=m.contact_id WHERE m.id=?", (message_id,)).fetchone()
     if row is None:
         raise ValueError("message not found")
     if row["status"] != "skipped":
         raise ValueError("only a rejected draft can be restored")
     email = (row["email"] or "").strip().lower()
-    if email and scheduler.is_suppressed(email, *suppression_sets(conn)):
+    if email and scheduler.is_suppressed(email, *suppression_sets(conn, row["owner_email"])):
         raise ValueError(f"{email} is on your do-not-email list")
     if conn.execute(
             "SELECT 1 FROM messages WHERE campaign_id=? AND contact_id=? "
@@ -1438,6 +1451,14 @@ def register_inbound(conn, uid: str, kind: str, recipient: str = None,
     return newly
 
 
+def seen_inbound(conn) -> set[str]:
+    """Message-IDs of inbound mail already processed recently enough for the
+    inbox reader (which looks back two weeks) to meet again."""
+    return {r[0] for r in conn.execute(
+        "SELECT uid FROM inbound_events "
+        "WHERE datetime(created_at) >= datetime('now','-30 days')").fetchall()}
+
+
 def list_inbound_events(conn, kind: str | None = None) -> list[dict]:
     if kind:
         rows = conn.execute(
@@ -1477,18 +1498,17 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
     When ``send_fn`` is None (the default) nothing goes on the wire — this is
     the labeled simulation. When a ``send_fn(to_email, subject, body,
     from_email, from_name)`` is supplied (live sending), each message that
-    passes every gate is actually sent BEFORE it is marked 'sent'; if the send
-    raises, the message is held (never marked sent) and counted under
-    'send_error'. All policy below is identical in both modes.
+    passes every gate is claimed, transmitted, and released again if the send
+    raises (counted under 'send_error'); see _transmit. All policy below is
+    identical in both modes.
 
-    Concurrency: the whole pass runs inside one atomic unit on this
-    connection. The candidate snapshot includes approval evidence
+    Concurrency: evaluation (and, in simulation, marking) runs inside one
+    atomic unit on this connection. The candidate snapshot includes approval evidence
     (approved_at), the bound recipient (approved_recipient), and the
     content revision; each marking is a conditional UPDATE re-checked
     against that snapshot, so an edit or schedule change that slips in
-    cannot be marked sent (it is counted as held 'stale_state'). New
-    suppressions from other connections cannot commit mid-pass: the write
-    lock is held for the whole unit.
+    cannot be marked sent (it is counted as held 'stale_state'). Live sends
+    happen after that unit commits, so a slow mail server never holds a lock.
 
     Returns which messages were 'sent' and which were held and why.
     """
@@ -1531,7 +1551,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             (campaign_id,),
         ).fetchall()
         msgs = [dict(r) for r in msgs]
-        sup_emails, sup_domains = suppression_sets(conn)
+        sup_emails, sup_domains = suppression_sets(conn, campaign["owner_email"])
 
         decisions = scheduler.evaluate(
             msgs, now=now,
@@ -1542,6 +1562,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
         )
         by_id = {m["id"]: m for m in msgs}
         sent, held = 0, {}
+        to_send: list[dict] = []
         when_iso = now.replace(microsecond=0).isoformat()
         for d in decisions:
             if not d.sendable:
@@ -1553,27 +1574,9 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
             if m.get("approved_recipient") != (m.get("email") or "").strip().lower():
                 held["recipient_changed"] = held.get("recipient_changed", 0) + 1
                 continue
-            # Live mode: actually transmit BEFORE marking sent. A failure
-            # holds the message (never marked) and is counted, so a send that
-            # didn't happen can never look dispatched. (Network I/O here is
-            # done under the pass's write lock; acceptable at low volume, and
-            # a background worker will later move sending off this path.)
             if send_fn is not None:
-                from . import unsubscribe
-                # Every live email carries a one-click opt-out link (compliance).
-                body = (m.get("body") or "") + unsubscribe.footer_text(
-                    m["approved_recipient"])
-                try:
-                    send_fn(m["approved_recipient"], m.get("subject") or "",
-                            body,
-                            campaign.get("from_email"), campaign.get("from_name"),
-                            message_id=d.message_id)
-                except Exception as e:  # mailer raises MailerError; stay defensive
-                    held["send_error"] = held.get("send_error", 0) + 1
-                    log_event(conn, "message_send_failed",
-                              entity=f"message:{d.message_id}",
-                              meta={"error": str(e)[:300]})
-                    continue
+                to_send.append(m)
+                continue
             if _mark_simulated_sent(conn, d.message_id, m["status"],
                                     m["revision"], when_iso):
                 log_event(conn, "message_sent", entity=f"message:{d.message_id}",
@@ -1581,7 +1584,65 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
                 sent += 1
             else:
                 held["stale_state"] = held.get("stale_state", 0) + 1
+    for m in to_send:
+        outcome = _transmit(conn, campaign, m, send_fn, when_iso, today)
+        if outcome == "sent":
+            sent += 1
+        else:
+            held[outcome] = held.get(outcome, 0) + 1
     return {"sent": sent, "held": held, "simulated": send_fn is None}
+
+
+def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
+              today: str) -> str:
+    """Send one evaluated message for real; returns 'sent' or why it was held.
+
+    The message is claimed (committed as 'sent') BEFORE it goes out, and put
+    back if the send fails. Two passes can overlap (the scheduled worker and
+    someone pressing Send), and a hosted pass can be cut off part way. Only one
+    pass can win a claim, so nobody is emailed twice; if a pass dies in the
+    instant between claim and send, one email is missed rather than repeated.
+
+    The claim re-checks what may have changed since evaluation: the draft
+    itself, the recipient's address, the campaign being paused, the daily
+    limit, and new opt-outs."""
+    from . import unsubscribe
+    recipient = m["approved_recipient"]
+    if scheduler.is_suppressed(recipient,
+                               *suppression_sets(conn, campaign["owner_email"])):
+        return "suppressed"
+    claimed = conn.execute(
+        "UPDATE messages SET status='sent', sent_at=?, updated_at=? "
+        "WHERE id=? AND status=? AND revision=? AND approved_at IS NOT NULL "
+        "AND EXISTS (SELECT 1 FROM contacts ct WHERE ct.id=messages.contact_id "
+        "            AND LOWER(TRIM(ct.email))=?) "
+        "AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=messages.campaign_id "
+        "            AND c.status=?) "
+        "AND (SELECT COUNT(*) FROM messages x WHERE x.campaign_id=? "
+        "     AND x.status='sent' AND substr(IFNULL(x.sent_at,''),1,10)=?) < ?",
+        (when_iso, _now_iso(), m["id"], m["status"], m["revision"], recipient,
+         campaign["status"], campaign["id"], today, campaign["daily_limit"]))
+    dbmod.safe_commit(conn)
+    if claimed.rowcount != 1:
+        return "stale_state"
+    # Every live email carries a one-click opt-out link (compliance).
+    text = (m.get("body") or "") + unsubscribe.footer_text(recipient)
+    try:
+        send_fn(recipient, m.get("subject") or "", text,
+                campaign.get("from_email"), campaign.get("from_name"),
+                message_id=m["id"])
+    except Exception as e:  # mailer/provider errors; stay defensive
+        conn.execute(
+            "UPDATE messages SET status=?, sent_at=NULL, updated_at=? "
+            "WHERE id=? AND status='sent' AND revision=?",
+            (m["status"], _now_iso(), m["id"], m["revision"]))
+        dbmod.safe_commit(conn)
+        log_event(conn, "message_send_failed", entity=f"message:{m['id']}",
+                  meta={"error": str(e)[:300]}, actor=campaign.get("owner_email"))
+        return "send_error"
+    log_event(conn, "message_sent", entity=f"message:{m['id']}",
+              meta={"simulated": False}, actor=campaign.get("owner_email"))
+    return "sent"
 
 
 def sent_today_by_owner(conn, day: str | None = None) -> dict:
@@ -1609,10 +1670,28 @@ def sent_today_by_owner(conn, day: str | None = None) -> dict:
 # Suppressions
 # --------------------------------------------------------------------------
 
+def _suppression_scope() -> tuple[str, list]:
+    """Which do-not-email rows the acting member may see and remove: their own,
+    plus shared ones (opt-outs, bounces, rows from before ownership existed)
+    that concern one of their contacts or that they added themselves."""
+    actor = current_actor()
+    if actor is None:
+        return "", []
+    return (" AND (suppressions.owner_email=? OR (suppressions.owner_email IS NULL AND ("
+            "EXISTS (SELECT 1 FROM contacts c WHERE (c.owner_email=? OR c.owner_email IS NULL) "
+            "AND (LOWER(c.email)=LOWER(suppressions.email) "
+            "OR LOWER(c.email) LIKE ? || LOWER(suppressions.domain))) "
+            "OR EXISTS (SELECT 1 FROM events e WHERE e.actor=? "
+            "AND e.type IN ('suppression_added','opt_out') "
+            "AND e.summary IN (suppressions.email, suppressions.domain)))))",
+            [actor, actor, "%@", actor])
+
+
 def list_suppressions(conn) -> list[dict]:
+    s, a = _suppression_scope()
     return dbmod.rows_to_list(conn.execute(
-        "SELECT * FROM suppressions ORDER BY datetime(created_at) DESC"
-    ).fetchall())
+        "SELECT * FROM suppressions WHERE 1=1" + s +
+        " ORDER BY datetime(created_at) DESC", a).fetchall())
 
 
 def add_suppression(conn, email: str = "", domain: str = "",
@@ -1621,25 +1700,33 @@ def add_suppression(conn, email: str = "", domain: str = "",
     domain = (domain or "").strip().lower() or None
     if not email and not domain:
         raise ValueError("email or domain required")
+    # A row the member adds is theirs. Opt-outs and bounces recorded without a
+    # member (public link, worker) have no owner and apply to every workspace.
     cur = conn.execute(
-        "INSERT OR IGNORE INTO suppressions (email,domain,reason,note) VALUES (?,?,?,?)",
-        (email, domain, reason, note),
+        "INSERT OR IGNORE INTO suppressions (email,domain,reason,note,owner_email) "
+        "VALUES (?,?,?,?,?)", (email, domain, reason, note, current_actor()),
     )
     dbmod.safe_commit(conn)
-    if cur.lastrowid:
+    if cur.rowcount > 0:
         log_event(conn, "opt_out" if reason == "opt_out" else "suppression_added",
                   email or domain or "", meta={"reason": reason})
-    return int(cur.lastrowid or 0)
+    return int(cur.lastrowid or 0) if cur.rowcount > 0 else 0
 
 
-def remove_suppression(conn, suppression_id: int) -> None:
-    conn.execute("DELETE FROM suppressions WHERE id=?", (suppression_id,))
+def remove_suppression(conn, suppression_id: int) -> bool:
+    s, a = _suppression_scope()
+    cur = conn.execute("DELETE FROM suppressions WHERE id=?" + s, [suppression_id, *a])
     dbmod.safe_commit(conn)
+    return cur.rowcount > 0
 
 
-def suppression_sets(conn) -> tuple[set[str], set[str]]:
+def suppression_sets(conn, owner: str | None = None) -> tuple[set[str], set[str]]:
+    """Addresses and domains that must not be emailed by ``owner``: their own
+    list plus every shared row. Without an owner, everything counts."""
     emails, domains = set(), set()
-    for row in conn.execute("SELECT email, domain FROM suppressions"):
+    where = " WHERE owner_email=? OR owner_email IS NULL" if owner else ""
+    for row in conn.execute("SELECT email, domain FROM suppressions" + where,
+                            [owner] if owner else []):
         if row["email"]:
             emails.add(row["email"].strip().lower())
         if row["domain"]:
@@ -1658,7 +1745,8 @@ def list_meetings(conn, upcoming_only: bool = False, limit: int = 200) -> list[d
         "LEFT JOIN contacts ct ON ct.id=mt.contact_id "
         "LEFT JOIN companies co ON co.id=mt.company_id WHERE 1=1"
     )
-    args: list[Any] = []
+    s, args = _scope("mt.owner_email")
+    sql += s
     if upcoming_only:
         sql += " AND datetime(mt.scheduled_at) >= datetime('now') AND mt.status='scheduled'"
     sql += " ORDER BY datetime(mt.scheduled_at) ASC LIMIT ?"
@@ -1676,11 +1764,16 @@ def create_meeting(conn, data: dict) -> int:
         if contact is None:
             raise ValueError("contact not found")
         company_id = contact.get("company_id")
+    elif contact_id and get_contact(conn, contact_id) is None:
+        raise ValueError("contact not found")
+    elif company_id and get_company(conn, company_id) is None:
+        raise ValueError("company not found")
     cur = conn.execute(
-        "INSERT INTO meetings (contact_id,company_id,title,scheduled_at,status,notes)"
-        " VALUES (?,?,?,?,?,?)",
+        "INSERT INTO meetings (contact_id,company_id,title,scheduled_at,status,notes,"
+        "owner_email) VALUES (?,?,?,?,?,?,?)",
         (contact_id, company_id, data.get("title"),
-         data["scheduled_at"], data.get("status", "scheduled"), data.get("notes")),
+         data["scheduled_at"], data.get("status", "scheduled"), data.get("notes"),
+         current_actor()),
     )
     dbmod.safe_commit(conn)
     mid = int(cur.lastrowid)
@@ -1722,9 +1815,9 @@ def dashboard_metrics(conn) -> dict:
     }
     meetings_upcoming = scalar(
         "SELECT COUNT(*) FROM meetings WHERE datetime(scheduled_at) >= datetime('now') "
-        "AND status='scheduled'"
-    )
-    suppressed = scalar("SELECT COUNT(*) FROM suppressions")
+        "AND status='scheduled'" + s, a)
+    ss, sa = _suppression_scope()
+    suppressed = scalar("SELECT COUNT(*) FROM suppressions WHERE 1=1" + ss, sa)
 
     # Derived rates over TOTAL DISPATCHED (sent + replied + bounced), not the
     # current 'sent' bucket: replied/bounced messages leave 'sent', so dividing

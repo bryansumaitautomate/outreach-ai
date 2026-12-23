@@ -1621,6 +1621,75 @@ class CsvIOTest(unittest.TestCase):
         self.assertEqual(r["warnings"], [])
 
 
+class ScaleAndIsolationTest(unittest.TestCase):
+    """Work that grows with the contact list must not cost a query per contact:
+    the hosted database is a network round trip away and requests time out."""
+
+    def setUp(self):
+        self.conn = make_conn()
+        self.addCleanup(models.set_actor, None)
+
+    def _queries(self, fn):
+        counter = {"n": 0}
+        conn = self.conn
+        class Counting:
+            def __getattr__(self, name):
+                return getattr(conn, name)
+            def execute(self, *a, **k):
+                counter["n"] += 1
+                return conn.execute(*a, **k)
+        fn(Counting())
+        return counter["n"]
+
+    def test_query_count_does_not_grow_with_contacts(self):
+        text = "first_name,email,company_name\n" + "".join(
+            f"P{i},p{i}@co{i % 9}.example,Co{i % 9}\n" for i in range(300))
+        self.assertLess(self._queries(lambda c: csv_io.import_contacts(c, text)), 20)
+        self.assertLess(self._queries(lambda c: csv_io.import_contacts(c, text)), 20)
+        self.assertEqual(len(models.list_contacts(self.conn, limit=1000)), 300)
+        camp = models.create_campaign(self.conn, {"name": "C"})
+        steps = [{"subject": "Hi {{first_name}}", "body": "b"}, {"subject": "2", "body": "b"}]
+        models.set_steps(self.conn, camp, steps)
+        self.assertLess(self._queries(lambda c: models.generate_messages(c, camp)), 20)
+        models.set_steps(self.conn, camp, [{"subject": "Yo {{first_name}}", "body": "b"}, steps[1]])
+        self.assertLess(self._queries(lambda c: models.refresh_template_drafts(
+            c, camp, 1, {"step_number": 1, **steps[0]})), 20)
+        subjects = {m["subject"] for m in models.list_messages(self.conn, limit=1000)}
+        self.assertEqual(len(subjects), 300)
+        self.assertTrue(all(s.startswith("Yo P") for s in subjects))
+        self.conn.execute("UPDATE messages SET status='sent', sent_at='2020-01-01T00:00:00'")
+        self.conn.commit()
+        self.assertLess(self._queries(lambda c: models.generate_due_followups(c, camp)), 20)
+        ids = [c["id"] for c in models.list_contacts(self.conn, limit=1000)]
+        lst = models.create_contact_list(self.conn, "L")
+        self.assertLess(self._queries(lambda c: models.add_contacts_to_list(c, lst, ids)), 20)
+        self.assertEqual(len(models.contact_ids_in_list(self.conn, lst)), 300)
+
+    def test_import_never_touches_another_members_records(self):
+        models.set_actor("a@a.example")
+        co = models.upsert_company(self.conn, {"name": "Shared", "domain": "sh.example"})
+        ct = models.upsert_contact(self.conn, {"first_name": "Al", "last_name": "B",
+                                               "title": "CEO", "company_id": co})
+        models.set_actor("b@b.example")
+        csv_io.import_contacts(self.conn, "first_name,last_name,title,company_name\n"
+                                          "Al,B,CHANGED,Shared\n")
+        mine = models.list_contacts(self.conn)
+        self.assertEqual([(c["title"], c["company_id"] == co) for c in mine],
+                         [("CHANGED", False)])
+        models.set_actor("a@a.example")
+        self.assertEqual(models.get_contact(self.conn, ct)["title"], "CEO")
+
+    def test_one_members_blocklist_does_not_bind_another(self):
+        models.set_actor("a@a.example")
+        models.add_suppression(self.conn, email="x@x.example")
+        models.set_actor(None)
+        models.add_suppression(self.conn, email="everyone@x.example", reason="opt_out")
+        self.assertEqual(models.suppression_sets(self.conn, "a@a.example")[0],
+                         {"x@x.example", "everyone@x.example"})
+        self.assertEqual(models.suppression_sets(self.conn, "b@b.example")[0],
+                         {"everyone@x.example"})
+
+
 class ModelsTest(unittest.TestCase):
     def setUp(self):
         self.conn = make_conn()
@@ -2118,6 +2187,56 @@ class LiveSendTest(unittest.TestCase):
         self.assertEqual(r["held"].get("send_error"), 1)
         # Never marked sent on failure — stays approved for a later retry.
         self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+
+    def test_overlapping_passes_email_each_person_once(self):
+        """The worker and a manual Send can evaluate the same approved draft;
+        only the pass that wins the claim may transmit it."""
+        camp, mid = self._approved()
+        calls = []
+        def second_pass_mid_send(to, *a, **k):
+            calls.append(to)
+            if len(calls) == 1:
+                r = models.run_send_simulation(self.conn, camp, send_fn=second_pass_mid_send)
+                self.assertEqual(r["sent"], 0)
+        r = models.run_send_simulation(self.conn, camp, send_fn=second_pass_mid_send)
+        self.assertEqual((r["sent"], calls), (1, ["one@a.example"]))
+
+    def test_changes_after_evaluation_stop_the_send(self):
+        """Pausing the campaign, editing the draft, or an opt-out landing between
+        evaluation and transmission must keep the email from going out."""
+        from unittest import mock
+        real = models._transmit
+        def after(change):
+            camp, mid = self._approved()
+            calls = []
+            def wrapped(*a):
+                change(camp, mid)
+                return real(*a)
+            with mock.patch.object(models, "_transmit", wrapped):
+                r = models.run_send_simulation(
+                    self.conn, camp, send_fn=lambda *a, **k: calls.append(a))
+            self.assertEqual((r["sent"], calls), (0, []))
+        after(lambda c, m: models.update_campaign(self.conn, c, {"status": "paused"}))
+        after(lambda c, m: models.update_message_content(self.conn, m, "new", "new", 1))
+        after(lambda c, m: models.add_suppression(self.conn, email="one@a.example",
+                                                  reason="opt_out"))
+
+    def test_resend_retry_reuses_the_idempotency_key(self):
+        from outreach import providers
+        import io
+        keys = []
+        class Resp(io.BytesIO):
+            status = 200
+        def opener(req, timeout=None):
+            keys.append(req.get_header("Idempotency-key"))
+            return Resp(b'{"id":"x"}')
+        send = lambda mid, text: providers.resend_send(
+            {"api_key": "k"}, "a@a.example", "A", "b@b.example", "s", text, None,
+            message_id=mid, _opener=opener)
+        for mid, text in ((1, "t"), (1, "t"), (1, "edited"), (2, "t")):
+            send(mid, text)
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys)), 3)
 
     def test_default_pass_is_simulation(self):
         camp, mid = self._approved()
@@ -2735,6 +2854,35 @@ def _bounce_dsn(addr, status="5.1.1", msgid="<b1@mail.example>"):
     ).encode("utf-8")
 
 
+class ImapPullTest(unittest.TestCase):
+    """Replies must be found whether or not their owner already opened them, and
+    looking for them must not mark anyone's mail as read."""
+
+    def test_reads_opened_mail_once_without_marking_it(self):
+        from unittest import mock
+        from outreach import inbox
+        mail = {b"1": b"Message-ID: <old@x>\r\n\r\nold", b"2": b"Message-ID: <new@x>\r\n\r\nnew"}
+        log = []
+        class Imap:
+            def login(self, *a): pass
+            def logout(self): pass
+            def select(self, box, readonly=False):
+                log.append(("readonly", readonly)); return "OK", [b"2"]
+            def search(self, charset, *criteria):
+                log.append(("search", criteria[0])); return "OK", [b"1 2"]
+            def fetch(self, ids, what):
+                log.append(("fetch", what))
+                return "OK", [x for i in ids.split(",") for x in
+                              ((i.encode() + b" (BODY[] {9}", mail[i.encode()]), b")")]
+        st = inbox.ImapSettings(host="h", user="u")
+        with mock.patch.object(inbox, "_imap_connect", lambda s: Imap()):
+            out = inbox._imap_pull(st, seen={"<old@x>"})
+        self.assertEqual(out, [mail[b"2"]])
+        self.assertIn(("readonly", True), log)
+        self.assertIn(("search", "SINCE"), log)
+        self.assertTrue(all("PEEK" in w for k, w in log if k == "fetch"))
+
+
 class InboxTest(unittest.TestCase):
     """Mailbox reader: replies stop follow-ups, hard bounces suppress, soft
     bounces / auto-replies / unmatched mail go to review, and reprocessing the
@@ -2953,6 +3101,57 @@ class WorkerTest(unittest.TestCase):
         for m in models.list_messages(self.conn, campaign_id=camp):
             models.approve_message(self.conn, m["id"], m["revision"], m["email"])
         return camp
+
+    def test_hosted_worker_holds_mail_when_nothing_can_send(self):
+        """With no sender connected, a hosted pass must not record approved
+        emails as sent: nobody would have received them."""
+        from unittest import mock
+        from outreach import worker, config
+        camp, mid = self._approved_in("active")
+        with mock.patch.object(config, "PUBLIC", True):
+            r = worker.run_once(self.conn)
+        self.assertEqual((r["sent"], r["held"]), (0, {"no_sender": 1}))
+        self.assertEqual(models.get_message(self.conn, mid)["status"], "approved")
+
+    def test_one_broken_campaign_does_not_stop_the_others(self):
+        from unittest import mock
+        from outreach import worker
+        good, good_mid = self._approved_in("active")
+        bad = models.create_campaign(self.conn, {"name": "bad", "status": "active"})
+        real = worker._sender_for
+        def sender(conn, c):
+            if c["id"] == bad:
+                raise RuntimeError("credential could not be decrypted")
+            return real(conn, c)
+        with mock.patch.object(worker, "_sender_for", sender):
+            r = worker.run_once(self.conn)
+        self.assertEqual((r["errors"], r["sent"]), (1, 1))
+        self.assertIn("inbox", r)
+
+    def test_worker_uses_the_domain_matching_the_campaign(self):
+        from unittest import mock
+        from outreach import worker, providers, secrets
+        for d in ("one.example", "two.example"):
+            self.conn.execute(
+                "INSERT INTO sending_domains (domain,owner_email,provider,provider_status,"
+                "from_email,provider_secret_ref) VALUES (?,?,?,?,?,?)",
+                (d, "m@x.example", "resend", "verified", f"hi@{d}", d))
+        self.conn.commit()
+        used = []
+        with mock.patch.object(secrets, "get", lambda c, ref: '{"api_key":"%s"}' % ref), \
+             mock.patch.object(providers, "send", lambda p, c, *a, **k: used.append(c["api_key"])):
+            fn, _ = worker._provider_sender_for(self.conn, "m@x.example", "me@two.example")
+            fn("t@t.example", "s", "b", "me@two.example", "Me")
+        self.assertEqual(used, ["two.example"])
+
+    def test_opt_out_mid_sequence_lets_the_campaign_complete(self):
+        camp, mid = self._approved_in("active")
+        models.set_steps(self.conn, camp, [{"subject": "s", "body": "b"},
+                                           {"subject": "s2", "body": "b2"}])
+        models.run_send_simulation(self.conn, camp)
+        self.assertFalse(models.campaign_sending_complete(self.conn, camp))
+        models.add_suppression(self.conn, email="p@active.example", reason="opt_out")
+        self.assertTrue(models.campaign_sending_complete(self.conn, camp))
 
     def test_worker_batch_paces_bulk_across_passes(self):
         from outreach import worker, config

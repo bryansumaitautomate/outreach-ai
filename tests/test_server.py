@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from outreach import config, server as server_mod
@@ -728,6 +729,7 @@ class AuthAndDomainTest(ServerTestBase):
         self.cookie = self._cookie_from(headers2)
         self.assertEqual(self.get("/api/senders")[1], {"senders": [], "domains": []})
 
+    @mock.patch("outreach.dns_checks.available", lambda: False)   # no real lookups
     def test_sending_domain_flow(self):
         status, _, headers, _ = self.post("/api/auth/register", {
             "email": "owner2@example.com", "password": "long-enough-pass-1"})
@@ -1156,6 +1158,8 @@ class UnsubscribeEndpointTest(ServerTestBase):
 
     def test_valid_token_suppresses(self):
         from outreach import unsubscribe
+        # Members see opt-outs that concern their own contacts.
+        self.post("/api/contacts", {"first_name": "Bob", "email": "bob@target.example"})
         tok = unsubscribe.make_token("bob@target.example")
         status, raw, _, ctype = self.get(f"/api/unsubscribe?u={tok}", want_raw=True)
         self.assertEqual(status, 200)
@@ -1176,6 +1180,44 @@ class UnsubscribeEndpointTest(ServerTestBase):
         self.cookie = None  # drop the session — endpoint must still work
         status, raw, _, _ = self.get(f"/api/unsubscribe?u={tok}", want_raw=True)
         self.assertEqual(status, 200)
+
+
+class MemberPrivacyTest(ServerTestBase):
+    """Meetings and the do-not-email list belong to the member who made them."""
+
+    def test_meetings_and_suppressions_are_private(self):
+        _, ct, _, _ = self.post("/api/contacts", {"first_name": "Al", "email": "al@a.example"})
+        self.post("/api/meetings", {"title": "Private", "contact_id": ct["id"],
+                                    "scheduled_at": "2030-01-01T10:00"})
+        _, sup, _, _ = self.post("/api/suppressions", {"email": "blocked@a.example"})
+        self.post("/api/domains", {"domain": "a-sender.example"})
+        mine = self.cookie
+        status, _, hdrs, _ = self.post("/api/auth/register", {
+            "email": "other@b.example", "password": "another-pass-123"})
+        self.assertEqual(status, 200)
+        self.cookie = hdrs["Set-Cookie"].split(";")[0]
+        self.assertEqual(self.get("/api/meetings")[1]["meetings"], [])
+        self.assertEqual(self.get("/api/suppressions")[1]["suppressions"], [])
+        self.assertEqual(self.get("/api/dashboard")[1]["metrics"]["meetings_upcoming"], 0)
+        self.assertNotIn("a-sender", str(self.get("/api/readiness")[1]))
+        self.assertEqual(self.request("DELETE", f"/api/suppressions/{sup['id']}")[0], 404)
+        self.assertEqual(self.post("/api/meetings", {
+            "title": "x", "contact_id": ct["id"], "company_id": 1,
+            "scheduled_at": "2030-01-01T10:00"})[0], 404)
+        self.cookie = mine
+        self.assertEqual(len(self.get("/api/meetings")[1]["meetings"]), 1)
+        self.assertEqual(self.request("DELETE", f"/api/suppressions/{sup['id']}")[0], 200)
+
+    def test_duplicate_account_and_unsaved_opt_out_are_reported(self):
+        from unittest import mock
+        from outreach import models, unsubscribe
+        body = {"email": "twice@b.example", "password": "another-pass-123"}
+        self.assertEqual(self.post("/api/auth/register", body)[0], 200)
+        status, r, _, _ = self.post("/api/auth/register", body)
+        self.assertEqual((status, "already exists" in r["error"]), (400, True))
+        tok = unsubscribe.make_token("bob@target.example")
+        with mock.patch.object(models, "add_suppression", side_effect=RuntimeError("down")):
+            self.assertEqual(self.get(f"/api/unsubscribe?u={tok}", want_raw=True)[0], 503)
 
 
 class WorkerEndpointTest(ServerTestBase):
@@ -1301,7 +1343,8 @@ class DeliveryWebhookEndpointTest(ServerTestBase):
             bad, _, _, _ = self.post("/api/webhooks/delivery", raw,
                                      headers={"X-Signature": "deadbeef"})
             self.assertEqual(bad, 403)
-            # The recipient is now on the suppression list.
+            # The recipient is now on the suppression list, for members it concerns.
+            self.post("/api/contacts", {"first_name": "Bo", "email": "bouncer@acme.example"})
             status, sups, _, _ = self.get("/api/suppressions")
             emails = [s["email"] for s in sups["suppressions"]]
             self.assertIn("bouncer@acme.example", emails)

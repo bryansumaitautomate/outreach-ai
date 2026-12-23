@@ -94,9 +94,7 @@ CREATE TABLE IF NOT EXISTS suppressions (
     domain      TEXT,
     reason      TEXT NOT NULL DEFAULT 'manual',
     note        TEXT,
-    created_at  TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS'),
-    UNIQUE(email),
-    UNIQUE(domain)
+    created_at  TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')
 );
 
 CREATE TABLE IF NOT EXISTS inbound_events (
@@ -264,7 +262,8 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
--- Per-member isolation. This schema file is re-run on EVERY connect, and on
+-- Per-member isolation. This file runs once per version (pg._ensure_schema);
+-- it used to be re-run on EVERY connect, and on
 -- Vercel many serverless instances cold-start at once. Bare ALTER/DROP
 -- CONSTRAINT/CREATE INDEX each take an ACCESS EXCLUSIVE lock even when they are
 -- no-ops (IF [NOT] EXISTS), so concurrent connects DEADLOCK on each other.
@@ -319,6 +318,22 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'idx_campaigns_owner') THEN
         CREATE INDEX idx_campaigns_owner ON campaigns(owner_email);
     END IF;
+
+    -- Do-not-email list and meetings become per member. Uniqueness moves from
+    -- global to per owner. Existing suppressions keep a NULL owner, which still
+    -- applies to every workspace, so nobody becomes emailable by this change.
+    ALTER TABLE suppressions ADD COLUMN IF NOT EXISTS owner_email TEXT;
+    ALTER TABLE suppressions DROP CONSTRAINT IF EXISTS suppressions_email_key;
+    ALTER TABLE suppressions DROP CONSTRAINT IF EXISTS suppressions_domain_key;
+    CREATE UNIQUE INDEX IF NOT EXISTS suppressions_owner_email
+        ON suppressions(COALESCE(owner_email, ''), email);
+    CREATE UNIQUE INDEX IF NOT EXISTS suppressions_owner_domain
+        ON suppressions(COALESCE(owner_email, ''), domain);
+    ALTER TABLE meetings ADD COLUMN IF NOT EXISTS owner_email TEXT;
+    UPDATE meetings SET owner_email = COALESCE(
+        (SELECT owner_email FROM contacts WHERE id = meetings.contact_id),
+        (SELECT owner_email FROM companies WHERE id = meetings.company_id))
+        WHERE owner_email IS NULL;
 
     -- ai_keys.provider: added after ai_keys shipped, so existing prod tables
     -- need the column. Guarded like the rest (no lock in steady state).

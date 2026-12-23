@@ -152,16 +152,23 @@ class RollbackOnlyError(RuntimeError):
     """A quarantined transaction refused a commit (fail-closed)."""
 
 
+def _key(conn) -> int:
+    """Identity of the transaction scope. Postgres gives each thread its own
+    link under one shared connection object, so it names the scope itself."""
+    scope = getattr(conn, "tx_key", None)
+    return scope() if scope else id(conn)
+
+
 def safe_commit(conn: sqlite3.Connection) -> None:
     """Models-layer commit: identical to conn.commit(), except that inside
     an open atomic(conn) block the commit is deferred — the block owns
     transaction control for its connection — and a quarantined connection
     refuses to commit at all (fail-closed)."""
-    if id(conn) in _rollback_only:
+    if _key(conn) in _rollback_only:
         raise RollbackOnlyError(
             "connection is quarantined after an unverified transaction end; "
             "commit refused until the state is confirmed")
-    if id(conn) in _atomic_blocks:
+    if _key(conn) in _atomic_blocks:
         return
     conn.commit()
 
@@ -193,42 +200,84 @@ def atomic(conn: sqlite3.Connection) -> Iterator[None]:
       next atomic() (whose successful BEGIN proves the old transaction is
       gone), which clears it.
     """
-    if id(conn) in _atomic_blocks:
+    key = _key(conn)    # fixed for the whole block, even if the link is lost
+    if key in _atomic_blocks:
         # Reject BEFORE the inner body runs: no inner write may execute
         # inside the outer transaction without owning its own unit.
         raise RuntimeError(
             "atomic(): nested blocks are not supported on this connection; "
             "refused before any inner write executed")
     conn.execute("BEGIN IMMEDIATE")   # before registration: no leak on failure
-    _atomic_blocks[id(conn)] = conn   # strong ref prevents id() reuse mid-block
+    _atomic_blocks[key] = conn   # strong ref prevents id reuse mid-block
     # Any surviving quarantine flag is provably stale here: BEGIN succeeding
     # demonstrates the previous transaction is definitively gone.
-    _rollback_only.pop(id(conn), None)
+    _rollback_only.pop(key, None)
     try:
         yield
     except BaseException:
         try:
             conn.execute("ROLLBACK")
-            _rollback_only.pop(id(conn), None)   # verified end
+            _rollback_only.pop(key, None)   # verified end
         except _DB_ERRORS:
             # Cannot verify the transaction ended: quarantine so no later
             # commit can land through safe_commit.
-            _rollback_only[id(conn)] = conn
+            _rollback_only[key] = conn
         raise   # the caller's original exception, preserved
     else:
         try:
             conn.execute("COMMIT")
-            _rollback_only.pop(id(conn), None)   # verified end
+            _rollback_only.pop(key, None)   # verified end
         except _DB_ERRORS:
             # COMMIT failed: the transaction may still be live. Quarantine
             # FIRST so nothing else can commit, then — as sole owner — try
             # to end it for real.
-            _rollback_only[id(conn)] = conn
+            _rollback_only[key] = conn
             try:
                 conn.execute("ROLLBACK")
-                _rollback_only.pop(id(conn), None)   # verified end
+                _rollback_only.pop(key, None)   # verified end
             except _DB_ERRORS:
                 pass   # quarantine persists until a fresh BEGIN confirms
             raise   # the original error, preserved
     finally:
-        _atomic_blocks.pop(id(conn), None)
+        _atomic_blocks.pop(key, None)
+
+
+# --------------------------------------------------------------------------
+# Set-based writes. The hosted database is a network round trip away, so work
+# that grows with the number of contacts must not issue a statement per row.
+# --------------------------------------------------------------------------
+_CHUNK = 500
+
+
+def _chunks(rows: list) -> Iterator[list]:
+    for i in range(0, len(rows), _CHUNK):
+        yield rows[i:i + _CHUNK]
+
+
+def _values(rows: list) -> tuple[str, list]:
+    one = "(" + ",".join("?" for _ in rows[0]) + ")"
+    return ",".join([one] * len(rows)), [v for r in rows for v in r]
+
+
+def insert_many(conn, table: str, columns: str, rows: Iterable[tuple],
+                suffix: str = "") -> int:
+    """Insert rows a chunk at a time; returns how many were written. Table,
+    columns and suffix are code literals, never user input."""
+    written = 0
+    for part in _chunks([tuple(r) for r in rows]):
+        sql, args = _values(part)
+        cur = conn.execute(
+            f"INSERT INTO {table} ({columns}) VALUES {sql} {suffix}", args)
+        written += max(0, cur.rowcount)
+    return written
+
+
+def update_many(conn, sql: str, rows: Iterable[tuple]) -> int:
+    """Run ``sql`` once per chunk. ``{rows}`` in it becomes a VALUES list whose
+    columns are named column1, column2, ... on both backends."""
+    changed = 0
+    for part in _chunks([tuple(r) for r in rows]):
+        values, args = _values(part)
+        changed += max(0, conn.execute(sql.replace("{rows}", f"(VALUES {values})"),
+                                       args).rowcount)
+    return changed

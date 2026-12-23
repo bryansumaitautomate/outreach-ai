@@ -116,8 +116,7 @@ CREATE TABLE IF NOT EXISTS suppressions (
     reason      TEXT NOT NULL DEFAULT 'manual',
     note        TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(email),
-    UNIQUE(domain)
+    owner_email TEXT    -- NULL = applies to every workspace (opt-outs, bounces)
 );
 
 -- Inbound mailbox events already processed (replies & bounce notices read
@@ -144,7 +143,8 @@ CREATE TABLE IF NOT EXISTS meetings (
     scheduled_at TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'scheduled',
     notes       TEXT,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    owner_email TEXT
 );
 
 -- Append-only activity/event log. Powers funnel metrics & recent activity.

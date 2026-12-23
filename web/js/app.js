@@ -2053,14 +2053,14 @@ views.data = async (el) => {
   });
   $("#runContacts").addEventListener("click", async () => {
     try {
-      const r = await api("/api/import/contacts", {body: {csv: $("#imp_contacts").value}});
+      const r = await api("/api/import/contacts", {body: {csv: $("#imp_contacts").value}, timeout: 120000});
       $("#resContacts").innerHTML = importResult(r);
       toast(`Imported: ${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok");
     } catch (e) { toast(e.message, "bad"); }
   });
   $("#runCompanies").addEventListener("click", async () => {
     try {
-      const r = await api("/api/import/companies", {body: {csv: $("#imp_companies").value}});
+      const r = await api("/api/import/companies", {body: {csv: $("#imp_companies").value}, timeout: 120000});
       $("#resCompanies").innerHTML = importResult(r);
       toast(`Imported: ${r.created} created, ${r.updated} updated, ${r.skipped.length} skipped`, "ok");
     } catch (e) { toast(e.message, "bad"); }
@@ -2236,12 +2236,12 @@ function syncModeChip() {
   if (!chip || !text) return;
   if (LIVE) {
     chip.classList.add("live");
-    chip.title = "Live sending is ON — approved, eligible messages are emailed over SMTP.";
+    chip.title = "Live sending is ON — approved emails in active campaigns are really sent.";
     text.textContent = "Live sending ON";
   } else {
     chip.classList.remove("live");
-    chip.title = "This app is not sending email. Dispatch actions are labeled local simulations.";
-    text.textContent = "Simulation mode — nothing is sent";
+    chip.title = "No sender is connected yet, so nothing can be sent. Approved emails wait.";
+    text.textContent = "No sender connected";
   }
 }
 
@@ -2335,6 +2335,10 @@ views.login = async (el) => {
         : {email, password};
       const r = await api(path, {body});
       ME = r.user;
+      // Everything boot() learns about a member, which it could not know yet.
+      await Promise.all([refreshLive(), refreshAiStatus()]);
+      if (window.OutreachUI && window.OutreachUI.refresh) window.OutreachUI.refresh();
+      refreshReviewBadge();
       syncUserChip();
       toast(`Signed in as ${ME.email}`, "ok");
       location.hash = "#/dashboard";
@@ -2721,19 +2725,27 @@ async function refreshAiStatus() {
   } catch { AI_DRAFTING = false; }
 }
 
+// Can THIS member's mail really go out? True with a verified mailbox or a
+// sending domain connected to a verified email provider — the same senders the
+// server would use — or when the deployment itself sends.
+let SERVER_LIVE = false;
+async function refreshLive() {
+  LIVE = SERVER_LIVE;
+  if (!LIVE && ME) {
+    try {
+      const r = await api("/api/senders");
+      LIVE = (r.senders || []).some((s) => s.via === "mailbox")
+        || (r.domains || []).some((d) => d.connected && d.provider_verified && d.default_from);
+    } catch { /* keep the cautious answer */ }
+  }
+  syncModeChip();
+}
+
 (async function boot() {
   try { ME = (await api("/api/auth/me")).user; } catch { ME = null; }
-  try { const meta = await api("/api/meta"); AI_AVAILABLE = !!meta.ai_available; LIVE = !!meta.send_live; MX_VERIFY = !!meta.mx_verification; }
-  catch { AI_AVAILABLE = false; LIVE = false; MX_VERIFY = false; }
-  // A member with a verified mailbox can really send, regardless of the env
-  // switch — so drop the "simulation" labels for them too.
-  if (ME) {
-    try {
-      const mbx = (await api("/api/mailboxes")).mailboxes || [];
-      if (mbx.some((m) => m.smtp_verified_at)) LIVE = true;
-    } catch { /* ignore */ }
-    await refreshAiStatus();
-  }
+  try { const meta = await api("/api/meta"); AI_AVAILABLE = !!meta.ai_available; SERVER_LIVE = !!meta.send_live; MX_VERIFY = !!meta.mx_verification; }
+  catch { AI_AVAILABLE = false; MX_VERIFY = false; }
+  await Promise.all([refreshLive(), ME ? refreshAiStatus() : null]);
   // Now that the member is known, apply THEIR saved view choice (new/legacy).
   if (window.OutreachUI && window.OutreachUI.refresh) window.OutreachUI.refresh();
   syncModeChip();

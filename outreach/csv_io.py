@@ -120,26 +120,66 @@ def _read_rows(text: str) -> tuple[list[dict], list[str]]:
     return rows, warnings
 
 
+# Imports read the member's existing rows once, decide everything in memory and
+# write in chunks. A few queries per row meant a few hundred rows outlasted the
+# request on the hosted database. Lookups are scoped to the acting member: an
+# import must never match, link to or overwrite another member's records.
+
+_COMPANY_COLS = ("name", "domain", "industry", "size", "location", "website",
+                 "signals", "notes")
+_CONTACT_COLS = ("company_id", "first_name", "last_name", "title", "email",
+                 "email_status", "phone", "linkedin", "location")
+
+
+def _existing(conn, table: str, columns: str) -> list:
+    s, a = models._scope()
+    return conn.execute(f"SELECT {columns} FROM {table} WHERE 1=1{s} ORDER BY id",
+                        a).fetchall()
+
+
+def _write(conn, table: str, columns: tuple, new: list[dict],
+           changed: dict[int, dict], only: tuple | None = None) -> None:
+    """Insert ``new`` rows, and update ``changed`` rows (keyed by id)."""
+    owner = models.current_actor()
+    dbmod.insert_many(conn, table, ",".join(columns) + ",owner_email",
+                      [tuple(r.get(c) for c in columns) + (owner,) for r in new])
+    cols = only or columns
+    sets = ", ".join(
+        f"{c}=" + (f"CAST(v.column{n} AS BIGINT)" if c == "company_id" else f"v.column{n}")
+        for n, c in enumerate(cols, 2))
+    dbmod.update_many(
+        conn, f"UPDATE {table} SET {sets} FROM {{rows}} AS v "
+              f"WHERE {table}.id=CAST(v.column1 AS BIGINT)",
+        [(i, *(r.get(c) for c in cols)) for i, r in changed.items()])
+
+
 def import_companies(conn, text: str) -> dict:
     rows, warnings = _read_rows(text)
     created = updated = 0
     skipped: list[dict] = []
-    # One transaction for the whole import: per-row safe_commit() is deferred
-    # inside atomic(), so N rows cost one COMMIT, not N. This is both a large
-    # speed-up and the fix for the slow-import teardown race (a per-row-commit
-    # import could outlast the test client's timeout). Unexpected errors roll
-    # the whole import back — expected bad rows are collected in `skipped`.
+    # One transaction: an unexpected error rolls the whole import back, while
+    # expected bad rows are collected in `skipped`.
     with dbmod.atomic(conn):
+        known = {(r["name"], r["domain"] or ""): r["id"]
+                 for r in _existing(conn, "companies", "id, name, domain")}
+        new: dict[tuple, dict] = {}
+        changed: dict[int, dict] = {}
         for row in rows:
             line = row.pop("_line")
             if not row.get("name"):
                 skipped.append({"line": line, "reason": "missing name"})
                 continue
-            if _company_exists(conn, row["name"], row.get("domain")):
+            signals = [x.strip() for x in (row.get("signals") or "").split(",") if x.strip()]
+            row = {**row, "signals": dbmod.dump_json(signals)}
+            key = (row["name"], row.get("domain") or "")
+            if key in known:
+                changed[known[key]] = row
                 updated += 1
-            else:
-                created += 1
-            models.upsert_company(conn, row)
+            else:                       # a repeat within the file: last one wins
+                updated += key in new
+                created += key not in new
+                new[key] = row
+        _write(conn, "companies", _COMPANY_COLS, list(new.values()), changed)
     return {"created": created, "updated": updated, "skipped": skipped,
             "warnings": warnings}
 
@@ -148,91 +188,89 @@ def import_contacts(conn, text: str) -> dict:
     rows, warnings = _read_rows(text)
     created = updated = 0
     skipped: list[dict] = []
-    # One transaction for the whole import — see import_companies() for why.
-    with dbmod.atomic(conn):
-        for row in rows:
-            line = row.pop("_line")
-            # Round-trip columns our exporter emits: drop before processing.
-            row.pop("email_status", None)
-            row.pop("company_industry", None)
-            if not row.get("first_name") and not row.get("email"):
-                skipped.append({"line": line, "reason": "missing first_name and email"})
+    ready: list[dict] = []
+    for row in rows:
+        line = row.pop("_line")
+        # Round-trip columns our exporter emits: drop before processing.
+        row.pop("email_status", None)
+        row.pop("company_industry", None)
+        if not row.get("first_name") and not row.get("email"):
+            skipped.append({"line": line, "reason": "missing first_name and email"})
+            continue
+        email = verify.normalize(row.get("email"))
+        status = "unverified"
+        if email:
+            if len(email) > MAX_EMAIL_LEN:
+                skipped.append({"line": line, "reason": "email too long"})
                 continue
-            company_id = None
-            cname = row.pop("company_name", None)
-            cdomain = row.pop("company_domain", None)
-            if cname or cdomain:
-                company_id = _find_or_create_company(conn, cname, cdomain)
-            email = verify.normalize(row.get("email"))
-            if email:
-                if len(email) > MAX_EMAIL_LEN:
-                    skipped.append({"line": line, "reason": "email too long"})
-                    continue
-                verdict = verify.classify(email)
-                if verdict.status == "invalid":
-                    skipped.append({"line": line, "reason": f"invalid email '{email}'"})
-                    continue
-                if _contact_exists(conn, email):
-                    updated += 1
-                else:
-                    created += 1
-                row["email"] = email
-                models.upsert_contact(conn, {**row, "company_id": company_id})
+            status = verify.classify(email).status
+            if status == "invalid":
+                skipped.append({"line": line, "reason": f"invalid email '{email}'"})
+                continue
+        ready.append({**row, "email": email or None, "email_status": status})
+    with dbmod.atomic(conn):            # see import_companies
+        _attach_companies(conn, ready)
+        by_email: dict[str, int] = {}
+        by_name: dict[tuple, int] = {}
+        for r in _existing(conn, "contacts", "id, email, first_name, last_name, company_id"):
+            if r["email"]:
+                by_email.setdefault(r["email"], r["id"])
+            by_name.setdefault((r["first_name"], r["last_name"] or "", r["company_id"]), r["id"])
+        new: dict[tuple, dict] = {}
+        changed: dict[int, dict] = {}
+        changed_no_email: dict[int, dict] = {}
+        for row in ready:
+            # Email identifies a person; without one, name plus company does, so
+            # re-importing the same row updates it rather than duplicating it.
+            name = (row.get("first_name"), row.get("last_name") or "", row["company_id"])
+            key = (row["email"],) if row["email"] else name
+            match = by_email.get(row["email"]) if row["email"] else by_name.get(name)
+            if match is not None:
+                (changed if row["email"] else changed_no_email)[match] = row
+                updated += 1
             else:
-                # No email: email is the normal identity key, so dedup on
-                # (first_name, last_name, company) instead — re-importing the
-                # same email-less row UPDATES it rather than duplicating it.
-                dup = conn.execute(
-                    "SELECT id FROM contacts WHERE first_name=? "
-                    "AND IFNULL(last_name,'')=IFNULL(?,'') "
-                    "AND IFNULL(company_id,-1)=IFNULL(?,-1)",
-                    (row.get("first_name"), row.get("last_name"), company_id),
-                ).fetchone()
-                if dup:
-                    updated += 1
-                    conn.execute(
-                        "UPDATE contacts SET title=?, phone=?, linkedin=?, "
-                        "location=?, company_id=? WHERE id=?",
-                        (row.get("title"), row.get("phone"), row.get("linkedin"),
-                         row.get("location"), company_id, dup["id"]))
-                    dbmod.safe_commit(conn)
-                else:
-                    created += 1
-                    models.upsert_contact(conn, {**row, "email": None,
-                                                 "company_id": company_id})
+                updated += key in new
+                created += key not in new
+                new[key] = row
+        _write(conn, "contacts", _CONTACT_COLS, list(new.values()), changed)
+        # No email in the file: leave the stored email and its status alone.
+        _write(conn, "contacts", _CONTACT_COLS, [], changed_no_email,
+               only=("title", "phone", "linkedin", "location", "company_id"))
     return {"created": created, "updated": updated, "skipped": skipped,
             "warnings": warnings}
 
 
-def _company_exists(conn, name: str, domain: str | None) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM companies WHERE name=? AND IFNULL(domain,'')=IFNULL(?,'')",
-        (name, domain),
-    ).fetchone() is not None
+def _attach_companies(conn, rows: list[dict]) -> None:
+    """Give each contact row a company_id, creating companies as needed."""
+    def lookup() -> tuple[dict, dict]:
+        names: dict[str, int] = {}
+        domains: dict[str, int] = {}
+        for r in _existing(conn, "companies", "id, name, domain"):
+            names.setdefault(r["name"], r["id"])
+            if r["domain"]:
+                domains.setdefault(r["domain"], r["id"])
+        return names, domains
 
-
-def _contact_exists(conn, email: str) -> bool:
-    return conn.execute("SELECT 1 FROM contacts WHERE email=?",
-                        (email,)).fetchone() is not None
-
-
-def _find_or_create_company(conn, name: str | None, domain: str | None) -> int | None:
-    name = (name or "").strip()
-    domain = (domain or "").strip().lower()
-    if name:
-        row = conn.execute(
-            "SELECT id FROM companies WHERE name=? OR (domain=? AND domain<>'')",
-            (name, domain),
-        ).fetchone()
-        if row:
-            return row["id"]
-    elif domain:
-        row = conn.execute("SELECT id FROM companies WHERE domain=?", (domain,)).fetchone()
-        if row:
-            return row["id"]
-    if not name and not domain:
-        return None
-    return models.upsert_company(conn, {"name": name or domain, "domain": domain or None})
+    names, domains = lookup()
+    missing: dict[str, dict] = {}
+    seen_domains: set[str] = set()
+    for row in rows:
+        name = row["_co"] = (row.pop("company_name", None) or "").strip()
+        domain = row["_dom"] = (row.pop("company_domain", None) or "").strip().lower()
+        if not (name or domain) or name in names or domain in domains \
+                or name in missing or domain in seen_domains:
+            continue
+        missing[name or domain] = {"name": name or domain, "domain": domain or None,
+                                   "signals": dbmod.dump_json([])}
+        if domain:
+            seen_domains.add(domain)
+    if missing:
+        _write(conn, "companies", _COMPANY_COLS, list(missing.values()), {})
+        names, domains = lookup()
+    for row in rows:
+        name, domain = row.pop("_co"), row.pop("_dom")
+        row["company_id"] = (names.get(name) if name else None) or \
+            (domains.get(domain) if domain else None)
 
 
 def export_contacts(conn) -> str:

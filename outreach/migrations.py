@@ -297,6 +297,33 @@ def _m16_domain_provider(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE sending_domains ADD COLUMN {col} TEXT")
 
 
+def _m17_scoped_suppressions_meetings(conn: sqlite3.Connection) -> None:
+    """Per-member isolation for the do-not-email list and meetings, which every
+    member could see. suppressions is rebuilt because its uniqueness moves from
+    global to per owner; existing rows keep a NULL owner, which still applies to
+    every workspace, so nobody becomes emailable by this change."""
+    if "owner_email" not in _table_columns(conn, "suppressions"):
+        conn.execute(
+            "CREATE TABLE suppressions_new ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, domain TEXT, "
+            "reason TEXT NOT NULL DEFAULT 'manual', note TEXT, "
+            "created_at TEXT NOT NULL DEFAULT (datetime('now')), owner_email TEXT)")
+        conn.execute("INSERT INTO suppressions_new (id,email,domain,reason,note,created_at) "
+                     "SELECT id,email,domain,reason,note,created_at FROM suppressions")
+        conn.execute("DROP TABLE suppressions")
+        conn.execute("ALTER TABLE suppressions_new RENAME TO suppressions")
+    for col in ("email", "domain"):
+        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS suppressions_owner_{col} "
+                     f"ON suppressions(IFNULL(owner_email,''), {col})")
+    if "owner_email" not in _table_columns(conn, "meetings"):
+        conn.execute("ALTER TABLE meetings ADD COLUMN owner_email TEXT")
+    conn.execute(
+        "UPDATE meetings SET owner_email=COALESCE("
+        "(SELECT owner_email FROM contacts WHERE id=meetings.contact_id),"
+        "(SELECT owner_email FROM companies WHERE id=meetings.company_id)) "
+        "WHERE owner_email IS NULL")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -314,6 +341,7 @@ MIGRATIONS = [
     (14, "workspaces", _m14_workspaces),
     (15, "domain_verification", _m15_domain_verification),
     (16, "domain_provider", _m16_domain_provider),
+    (17, "scoped_suppressions_meetings", _m17_scoped_suppressions_meetings),
 ]
 
 

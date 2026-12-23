@@ -180,8 +180,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             models.add_suppression(self.conn, email=email, reason="opt_out",
                                    note="one-click unsubscribe")
-        except Exception:
-            pass  # already suppressed or storage hiccup — still confirm to the user
+        except Exception as e:  # never claim an opt-out that was not recorded
+            print(f"[http] unsubscribe failed: {e!r}")
+            self._html(503,
+                "<!doctype html><meta charset=utf-8><title>Please try again</title>"
+                "<body style='font:16px system-ui;max-width:34rem;margin:4rem auto;padding:0 1rem'>"
+                "<h1>Please try again</h1><p>We could not save your request just "
+                "now. Reload this page in a minute, or reply to the email and ask "
+                "to be removed.</p>")
+            return
         self._html(200,
             "<!doctype html><meta charset=utf-8><title>Unsubscribed</title>"
             "<body style='font:16px system-ui;max-width:34rem;margin:4rem auto;padding:0 1rem'>"
@@ -204,7 +211,8 @@ class Handler(BaseHTTPRequestHandler):
         bearer = auth[7:] if auth[:7].lower() == "bearer " else ""
         supplied = (self.headers.get("X-Worker-Token") or bearer
                     or params.get("token") or "")
-        if not _hmac.compare_digest(supplied, config.WORKER_TOKEN):
+        if not _hmac.compare_digest(supplied.encode("utf-8", "replace"),
+                                    config.WORKER_TOKEN.encode("utf-8")):
             self._json(403, {"error": "invalid worker token"})
             return
         self._json(200, worker.run_once(self.conn))
@@ -465,7 +473,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(e.status, {"error": e.message})
             except Exception as e:  # noqa: BLE001 — convert to 500, log details
                 print(f"[http] internal error on {path}: {e!r}")
-                self._json(500, {"error": "internal error (see server console)"})
+                self._json(500, {"error": "Something went wrong on our side. "
+                                          "Please try again."})
+            finally:
+                release = getattr(self.conn, "release", None)
+                if release:          # Postgres: hand this thread's link back
+                    release()
             return
 
         if self.command in ("GET", "HEAD"):

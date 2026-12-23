@@ -27,22 +27,25 @@ from . import config, mailer, models
 from . import db as dbmod
 
 
-def _provider_sender_for(conn, owner: str) -> "tuple[object, str] | None":
+def _provider_sender_for(conn, owner: str,
+                         from_email: str | None = None) -> "tuple[object, str] | None":
     """If the owner has a sending domain connected to an email provider
     (Resend/Postmark) that the provider reports verified, build a send function
     that posts through that provider's API. Sends leave from the domain's
-    configured From address (or a campaign override on the same domain)."""
+    configured From address (or a campaign override on the same domain). With
+    several connected domains, the one matching ``from_email`` is used."""
     if not owner:
         return None
     from . import providers, secrets
-    row = conn.execute(
+    rows = conn.execute(
         "SELECT * FROM sending_domains WHERE (owner_email=? OR owner_email IS NULL) "
         "AND provider IS NOT NULL AND provider_status='verified' "
-        "AND from_email IS NOT NULL AND from_email!='' ORDER BY id LIMIT 1",
-        (owner,)).fetchone()
-    if row is None:
+        "AND from_email IS NOT NULL AND from_email!='' ORDER BY id",
+        (owner,)).fetchall()
+    if not rows:
         return None
-    d = dict(row)
+    wanted = (from_email or "").strip().lower().rpartition("@")[2]
+    d = dict(next((r for r in rows if (r["domain"] or "").lower() == wanted), rows[0]))
     provider = d.get("provider")
     if not providers.is_api_provider(provider or ""):
         return None
@@ -71,7 +74,7 @@ def _sender_for(conn, campaign) -> tuple[object, str]:
     Otherwise None → the labeled simulation (nothing on the wire)."""
     from . import mailboxes
     owner = campaign.get("owner_email")
-    prov = _provider_sender_for(conn, owner)
+    prov = _provider_sender_for(conn, owner, campaign.get("from_email"))
     if prov is not None:
         return prov
     mb = mailboxes.default_sender(conn, owner) if owner else None
@@ -99,8 +102,9 @@ def _poll_replies(conn) -> dict:
             s = mailboxes.poll(conn, owner, mbid)
             for k in ("replies", "bounces", "review"):
                 agg[k] += int(s.get(k, 0) or 0)
-        except Exception:  # one mailbox's failure must not sink the pass
+        except Exception as e:  # one mailbox's failure must not sink the pass
             agg["errors"] += 1
+            print(f"[worker] mailbox {mbid} poll error: {e!r}", flush=True)
     return agg
 
 
@@ -118,6 +122,7 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
     held: dict[str, int] = {}
     per = []
     completed: list[dict] = []
+    errors = 0
     any_live = False
     # Bulk-sending pacing, enforced per SENDER ACCOUNT (campaign owner), since
     # each member sends from their own default mailbox:
@@ -149,19 +154,34 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
             day_left.setdefault(owner, max(0, day_cap - sent_today.get(owner, 0)))
             caps.append(day_left[owner])
         max_send = min(caps) if caps else None
-        if live is None:
+        # One campaign's problem (say, a mailbox password that no longer
+        # decrypts) must not stop everyone else's sending.
+        try:
             send_fn, label = _sender_for(conn, c)
-        else:
-            # Explicit override still prefers the owner mailbox when present.
-            send_fn, label = _sender_for(conn, c)
-            if send_fn is None and live:
-                send_fn, label = mailer.send, "env mailbox"
-            elif not live:
-                send_fn, label = None, "simulation"
-        if send_fn is not None:
-            any_live = True
-        r = models.run_send_simulation(conn, c["id"], send_fn=send_fn,
-                                       max_send=max_send)
+            if live is not None:
+                # Explicit override still prefers the owner mailbox when present.
+                if send_fn is None and live:
+                    send_fn, label = mailer.send, "env mailbox"
+                elif not live:
+                    send_fn, label = None, "simulation"
+            if send_fn is None and live is None and config.PUBLIC:
+                # Hosted, with nothing able to send: hold the mail. Simulating
+                # here would record real approved emails as sent when nobody
+                # received them.
+                held["no_sender"] = held.get("no_sender", 0) + 1
+                per.append({"campaign_id": c["id"], "name": c.get("name"),
+                            "sent": 0, "via": "no sender connected"})
+                continue
+            if send_fn is not None:
+                any_live = True
+            r = models.run_send_simulation(conn, c["id"], send_fn=send_fn,
+                                           max_send=max_send)
+        except Exception as e:
+            errors += 1
+            print(f"[worker] send error c{c['id']}: {e!r}", flush=True)
+            per.append({"campaign_id": c["id"], "name": c.get("name"),
+                        "sent": 0, "error": str(e)[:200]})
+            continue
         sent += r["sent"]
         if batch:
             batch_left[owner] -= r["sent"]
@@ -186,7 +206,7 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
         per.append(entry)
     result = {"live": any_live, "campaigns": len(campaigns), "sent": sent,
               "held": held, "per_campaign": per, "followups_drafted": followups,
-              "completed": completed}
+              "completed": completed, "errors": errors}
     if poll:
         result["inbox"] = _poll_replies(conn)
     return result

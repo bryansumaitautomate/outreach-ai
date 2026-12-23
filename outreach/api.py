@@ -411,7 +411,7 @@ def campaign_preview(conn, params, body, campaign_id: int):
     """Read-only render of the offer a contact would receive (no draft)."""
     cid_raw = params.get("contact_id")
     contact_id = int(cid_raw) if cid_raw not in (None, "") else None
-    step = int(params.get("step") or params.get("step_number") or 1)
+    step = _id_param(params, "step") or _id_param(params, "step_number") or 1
     try:
         return 200, models.preview_message(conn, campaign_id, contact_id, step)
     except KeyError:
@@ -518,7 +518,7 @@ def campaign_generate(conn, params, body, campaign_id: int):
     return 200, result
 
 
-def _resolve_live_send_fn(conn):
+def _resolve_live_send_fn(conn, from_email=None):
     """Return (send_fn, via) for a real send from the acting member, matching
     the autonomous worker's preference order so the UI and the worker never
     disagree about whether a send is live:
@@ -533,7 +533,7 @@ def _resolve_live_send_fn(conn):
     # Prefer a provider-connected domain, exactly like the worker — otherwise a
     # member who connected Resend/Postmark (but no SMTP mailbox) could not send
     # for real from the UI even though the worker could.
-    prov = worker._provider_sender_for(conn, owner) if owner else None
+    prov = worker._provider_sender_for(conn, owner, from_email) if owner else None
     if prov is not None:
         return prov  # (send_fn, "<provider> <from_email>")
     sender = mailboxes.default_sender(conn, owner) if owner else None
@@ -676,7 +676,7 @@ def campaign_approve_send(conn, params, body, campaign_id: int):
     send_fn = None
     via = None
     if live:
-        send_fn, via = _resolve_live_send_fn(conn)   # raises 400 if can't
+        send_fn, via = _resolve_live_send_fn(conn, campaign.get("from_email"))
     try:
         result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
     except KeyError:
@@ -730,7 +730,10 @@ def campaign_send(conn, params, body, campaign_id: int):
     messages that pass all of them are sent.
     """
     from . import mailer
-    send_fn, via = _resolve_live_send_fn(conn)
+    campaign = models.get_campaign(conn, campaign_id)
+    if not campaign:
+        raise ApiError(404, "campaign not found")
+    send_fn, via = _resolve_live_send_fn(conn, campaign.get("from_email"))
     try:
         result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
     except KeyError:
@@ -745,10 +748,19 @@ def campaign_send(conn, params, body, campaign_id: int):
     return 200, result
 
 
+def _id_param(params: dict, name: str):
+    raw = params.get(name)
+    if not raw:
+        return None
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        raise ApiError(400, f"'{name}' must be a number")
+    return int(raw)
+
+
 def messages_list(conn, params, body):
     return 200, {"messages": models.list_messages(
         conn, status=params.get("status", ""),
-        campaign_id=int(params["campaign_id"]) if params.get("campaign_id") else None)}
+        campaign_id=_id_param(params, "campaign_id"))}
 
 
 def message_get(conn, params, body, message_id: int):
@@ -1717,7 +1729,8 @@ def suppressions_create(conn, params, body):
 
 
 def suppressions_delete(conn, params, body, suppression_id: int):
-    models.remove_suppression(conn, suppression_id)
+    if not models.remove_suppression(conn, suppression_id):
+        raise ApiError(404, "not on your do-not-email list")
     return 200, {"ok": True}
 
 
@@ -1746,7 +1759,7 @@ def meetings_create(conn, params, body):
                                            "status": status,
                                            "notes": opt_str(body, "notes")})
     except ValueError:
-        raise ApiError(404, "contact not found")
+        raise ApiError(404, "contact or company not found")
     return 200, {"id": mid}
 
 
