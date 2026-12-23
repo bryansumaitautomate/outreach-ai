@@ -1230,3 +1230,22 @@ body[data-ui="new"] .nova-wsend .ic { width: 17px; height: 17px; }
   body[data-ui="new"] .nova-fab,
   body[data-ui="new"] .nova-widget-panel { animation: none !important; }
 }
+
+/* ---- top bar on phones: everything must fit the screen width (it used to
+   push Log out off the edge and make the whole page scroll sideways) ---- */
+body[data-ui="new"] .topbar { min-width: 0; max-width: 100vw; }
+body[data-ui="new"] .topbar .user-chip {
+  min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis;
+}
+body[data-ui="new"] .topbar .sim-chip, body[data-ui="new"] .topbar #logoutBtn,
+body[data-ui="new"] .topbar .nav-toggle, body[data-ui="new"] .topbar .brand { flex: none; }
+@media (max-width: 640px) {
+  body[data-ui="new"] .topbar { gap: 8px; padding: 0 10px; }
+  body[data-ui="new"] .topbar .brand-name { display: none; }
+  body[data-ui="new"] .topbar .sim-chip { padding: 4px 8px; gap: 5px; }
+  body[data-ui="new"] .topbar .user-chip { max-width: 96px; }
+  body[data-ui="new"] .topbar #logoutBtn { padding-inline: 10px; }
+}
+@media (max-width: 400px) {
+  body[data-ui="new"] .topbar .user-chip { display: none; }
+}
