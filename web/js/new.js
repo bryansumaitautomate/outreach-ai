@@ -1905,6 +1905,89 @@ function senderBanner(c, senders, domains) {
       <button class="btn sm" id="cgSetFrom">Change</button></div>`;
 }
 
+// ---------------------------------------------------------------------------
+// Scheduling controls (timezone + quiet hours), shared by the New/Edit campaign
+// dialogs. Quiet hours are judged in the campaign's OWN zone on the server, so
+// a new campaign defaults to the member's browser zone — never UTC. The old
+// UTC default was a trap: at local noon in, say, Asia/Manila the server read
+// 04:00 UTC, inside the 20:00–08:00 quiet window, and silently held every send.
+function browserZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; }
+  catch (_) { return "UTC"; }
+}
+function tzOptions(selected) {
+  let zones = [];
+  try { zones = Intl.supportedValuesOf("timeZone"); } catch (_) { zones = []; }
+  if (!zones.length) {
+    zones = ["UTC", "America/New_York", "America/Chicago", "America/Denver",
+      "America/Los_Angeles", "Europe/London", "Europe/Paris", "Europe/Berlin",
+      "Asia/Kolkata", "Asia/Singapore", "Asia/Manila", "Asia/Tokyo", "Australia/Sydney"];
+  }
+  if (!zones.includes("UTC")) zones.unshift("UTC");
+  const sel = selected || "UTC";
+  if (!zones.includes(sel)) zones.unshift(sel);     // preserve a stored odd value
+  return zones.map((z) =>
+    `<option value="${esc(z)}" ${z === sel ? "selected" : ""}>${esc(z)}</option>`).join("");
+}
+function quietOptions(selected) {
+  const opts = ['<option value="">— none —</option>'];
+  for (let h = 0; h < 24; h++) {
+    const v = String(h).padStart(2, "0") + ":00";
+    const ampm = h < 12 ? "AM" : "PM";
+    const h12 = ((h + 11) % 12) + 1;
+    opts.push(`<option value="${v}" ${selected === v ? "selected" : ""}>${h12}:00 ${ampm} (${v})</option>`);
+  }
+  if (selected && !/^\d{2}:00$/.test(selected)) {   // keep a non-hourly stored value
+    opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
+  }
+  return opts.join("");
+}
+// `c` is the existing campaign when editing, or null for a new one (which then
+// defaults to the browser zone and a sensible 8pm–8am quiet window). Ids are
+// prefixed so both dialogs can mount the block without colliding.
+function scheduleFieldsHtml(pfx, c) {
+  const qs = c ? (c.quiet_start || "") : "20:00";
+  const qe = c ? (c.quiet_end || "") : "08:00";
+  const tz = (c && c.timezone) || browserZone();
+  return `
+    <div class="w-field"><label class="w-label">Timezone</label>
+      <select id="${pfx}_tz">${tzOptions(tz)}</select>
+      <div class="w-hint">Quiet hours below are judged in this zone. Keep it set to where you are, or daytime sends can be held as if it were the middle of the night.</div></div>
+    <div class="w-field" style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px;margin:0">
+      <div><label class="w-label">Quiet from</label><select id="${pfx}_qs">${quietOptions(qs)}</select></div>
+      <div><label class="w-label">Quiet until</label><select id="${pfx}_qe">${quietOptions(qe)}</select></div>
+    </div>`;
+}
+// Read the scheduling fields back into an API body fragment. A quiet window
+// needs BOTH bounds, so: both set -> send them; both "— none —" -> send
+// 00:00/00:00 (which the scheduler reads as "never quiet"); exactly one set is
+// ambiguous, so leave quiet hours unchanged. We never send an empty string —
+// the server would store it and the scheduler's HH:MM parse would then crash.
+function scheduleFieldsBody(pfx) {
+  const out = {};
+  const tz = $(`#${pfx}_tz`) && $(`#${pfx}_tz`).value.trim();
+  if (tz) out.timezone = tz;
+  const qs = ($(`#${pfx}_qs`) && $(`#${pfx}_qs`).value.trim()) || "";
+  const qe = ($(`#${pfx}_qe`) && $(`#${pfx}_qe`).value.trim()) || "";
+  if (qs && qe) { out.quiet_start = qs; out.quiet_end = qe; }
+  else if (!qs && !qe) { out.quiet_start = "00:00"; out.quiet_end = "00:00"; }
+  return out;
+}
+// Always-visible line on the campaign page summarising the schedule that
+// governs sending — this is where the "held for quiet hours" trap becomes
+// obvious. When the campaign's zone differs from the viewer's device, it flags
+// it with a shortcut into Edit, because a UTC campaign viewed from Manila is
+// exactly how daytime sends end up silently held.
+function scheduleSummary(c) {
+  const tz = c.timezone || "UTC";
+  const qs = c.quiet_start || "", qe = c.quiet_end || "";
+  const quiet = (qs && qe && qs !== qe) ? `Quiet hours ${esc(qs)}–${esc(qe)}` : "No quiet hours";
+  const here = browserZone();
+  const mismatch = tz !== here
+    ? ` · <span class="w-warn">your device is ${esc(here)} — <a id="cgTzFix" href="#">fix timezone</a></span>` : "";
+  return `<div class="w-hint" style="margin:-4px 0 14px">Schedule: ${quiet} · timezone <strong>${esc(tz)}</strong>${mismatch}</div>`;
+}
+
 function openNewCampaign(senders, domains) {
   const first = (senders || [])[0];
   // Prefer a ready sender; otherwise default onto the member's own verified /
@@ -1921,6 +2004,7 @@ function openNewCampaign(senders, domains) {
     <div class="w-field"><label class="w-label">From name</label>
       <input type="text" id="nc_fromname" value="${esc(fromName)}"></div>
     ${senderFieldHtml(senders, fromEmail, "nc_fromname")}
+    ${scheduleFieldsHtml("nc", null)}
     <div class="modal-actions"><button class="btn" id="nc_cancel">Cancel</button>
       <button class="btn primary" id="nc_create">Create campaign</button></div>`);
   wireSenderField(senders, "nc_fromname");
@@ -1930,7 +2014,8 @@ function openNewCampaign(senders, domains) {
     if (!name) return toast("Name your campaign", "bad");
     try {
       const r = await api("/api/campaigns", { body: {
-        name, from_name: $("#nc_fromname").value.trim(), from_email: senderEmailValue() } });
+        name, from_name: $("#nc_fromname").value.trim(), from_email: senderEmailValue(),
+        ...scheduleFieldsBody("nc") } });
       closeModal();
       location.hash = `#/campaign/${r.id}`;
     } catch (e) { toast(e.message, "bad"); }
@@ -2042,6 +2127,7 @@ NV.campaign = async (el, id) => {
       <button class="btn sm" id="cgEdit">Edit</button>
       <button class="btn sm danger" id="cgDelete">Delete</button></div>
     ${senderBanner(c, senders, domains) || modeNote()}
+    ${scheduleSummary(c)}
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
     ${total || isActive ? activation : ""}
@@ -2199,6 +2285,7 @@ NV.campaign = async (el, id) => {
       <div class="w-field"><label class="w-label">From name</label>
         <input type="text" id="ec_fromname" value="${esc(c.from_name || "")}"></div>
       ${senderFieldHtml(senders, c.from_email, "ec_fromname")}
+      ${scheduleFieldsHtml("ec", c)}
       <div class="modal-actions"><button class="btn" id="ec_cancel">Cancel</button>
         <button class="btn primary" id="ec_save">Save changes</button></div>`);
     wireSenderField(senders, "ec_fromname");
@@ -2208,7 +2295,8 @@ NV.campaign = async (el, id) => {
       if (!name) return toast("Name your campaign", "bad");
       try {
         const r = await api(`/api/campaigns/${id}`, { method: "PUT", body: {
-          name, from_name: $("#ec_fromname").value.trim(), from_email: senderEmailValue() } });
+          name, from_name: $("#ec_fromname").value.trim(), from_email: senderEmailValue(),
+          ...scheduleFieldsBody("ec") } });
         closeModal();
         if (r.sender_warning) toast(r.sender_warning, "warn");
         else toast("Campaign updated", "ok");
@@ -2218,6 +2306,7 @@ NV.campaign = async (el, id) => {
   };
   $("#cgEdit").addEventListener("click", openEdit);
   if ($("#cgSetFrom")) $("#cgSetFrom").addEventListener("click", openEdit);
+  if ($("#cgTzFix")) $("#cgTzFix").addEventListener("click", (e) => { e.preventDefault(); openEdit(); });
 
   // Delete the campaign and all its drafts/messages (cascades on the server).
   $("#cgDelete").addEventListener("click", async () => {
@@ -3146,6 +3235,8 @@ NV.domain = async (el) => {
           <input type="text" id="dm_selector" placeholder="DKIM selector (optional)" style="max-width:190px">
           <button class="btn primary sm" id="dm_add">Save domain</button></div>
         <p class="w-hint">“Check DNS” connects a domain by confirming its SPF &amp; DMARC (and DKIM, if you give the selector) are published. Add the records below first, then check.</p></div></div>
+    ${saved.filter(d => d.provider === "resend").map(d =>
+      `<div class="w-panel"><div class="w-panel-body">${replyGuide(d.domain)}</div></div>`).join("")}
     <div class="w-panel"><div class="w-panel-head"><h2>DNS record guidance</h2></div><div class="w-panel-body">
       <div class="w-row wrap">
         <input type="text" id="dr_domain" placeholder="example.com" style="max-width:220px" list="dm_saved">
@@ -3171,10 +3262,9 @@ NV.domain = async (el) => {
       const r = await api(`/api/domains/${b.dataset.verify}/verify`, { body: {} });
       // Update this row's status badge in place (no full re-render — keeps the modal).
       const row = el.querySelector(`tr[data-domrow="${b.dataset.verify}"]`);
-      if (row && row.children[2]) row.children[2].innerHTML = r.connected
-        ? `<span class="w-status sent">connected</span>`
-        : `<span class="w-status neutral">not verified</span>`;
-      domainVerifyModal(b.dataset.domain, r);
+      const domain = byId(b.dataset.verify);
+      if (row && row.children[2]) row.children[2].innerHTML = statusCell(r) + provCell(domain);
+      domainVerifyModal(b.dataset.domain, r, domain.provider);
     } catch (e) { toast(e.message, "bad"); }
     finally { b.disabled = false; b.textContent = label; }
   }));
@@ -3203,7 +3293,30 @@ NV.domain = async (el) => {
     } catch (e) { toast(e.message, "bad"); }
   });
 };
-function domainVerifyModal(domain, r) {
+function replyGuide(domain, expanded = false) {
+  return `<details ${expanded ? "open" : ""}>
+    <summary style="cursor:pointer"><strong>Receive replies at @${esc(domain)} · GoDaddy + Resend</strong></summary>
+    <p>Sending and receiving are separate. Choose where replies should arrive before editing DNS.</p>
+    <p class="w-note">Already use a mailbox for this domain? Keep its MX records. To track replies in Outreach, connect the receiving account in <a href="#/mailbox" data-reply-mailbox>My Mailbox</a>, verify Replies (IMAP), then select <strong>Check inbox now</strong>.</p>
+    <p>To receive all mail for this domain in Resend instead, follow these steps.</p>
+    <ol style="padding-left:20px;line-height:1.6">
+      <li>Open <a href="https://resend.com/domains" target="_blank" rel="noopener">Resend Domains</a>, select <strong>${esc(domain)}</strong> and enable <strong>Receiving</strong>. Copy the receiving MX value and priority.</li>
+      <li>In <a href="https://dcc.godaddy.com/" target="_blank" rel="noopener">GoDaddy Domain Portfolio</a>, select your domain → DNS → Add New Record → MX. For the root domain enter <code>@</code> as Name. For a subdomain enter only its prefix. Paste the value and priority from Resend, keep the default TTL and save. Leave the existing <code>send</code> record alone.</li>
+      <li>In Resend, select <strong>Verify DNS Records</strong>. Once verified, run <strong>Check DNS</strong> here and compare the incoming MX host with Resend.</li>
+      <li>From another account, email your exact campaign sender address. Open <a href="https://resend.com/emails" target="_blank" rel="noopener">Resend Emails</a> → <strong>Receiving</strong> and look for the test message.</li>
+    </ol>
+    <p class="w-hint">Outreach does not import replies directly from Resend. Check Resend before sending follow-ups. <a href="https://resend.com/docs/guides/dns/godaddy" target="_blank" rel="noopener">GoDaddy setup guide</a></p>
+  </details>`;
+}
+
+function replyMxStatus(mx) {
+  if (mx.error || typeof mx.found !== "boolean") return "Lookup unavailable. Check again later.";
+  if (!mx.found) return "No incoming MX record found. Check your reply setup.";
+  if (!(mx.hosts || []).some(Boolean)) return "This domain declares that it does not accept mail.";
+  return "MX found. Send a test message to confirm delivery.";
+}
+
+function domainVerifyModal(domain, r, provider) {
   const line = (label, obj, needed = true) => {
     if (!obj) return "";
     const ok = !!obj.found;
@@ -3216,18 +3329,22 @@ function domainVerifyModal(domain, r) {
       ${detail ? `<span class="w-li-sub" style="font-family:var(--w-mono);word-break:break-all">${esc(detail)}</span>` : ""}</span></li>`;
   };
   const mx = r.mx || {};
-  const mxLine = `<li class="w-li"><span class="w-act-ic" style="width:30px;height:30px;background:${mx.found ? "var(--w-ok-soft)" : "var(--w-warn-soft)"};color:${mx.found ? "var(--w-ok)" : "var(--w-warn)"}">${wic(mx.found ? "check" : "x")}</span>
-    <span class="w-grow"><span class="w-li-main">MX — ${mx.found ? "found" : "none"}</span>
-    ${(mx.hosts && mx.hosts.length) ? `<span class="w-li-sub" style="font-family:var(--w-mono)">${esc(mx.hosts.join(", "))}</span>` : ""}</span></li>`;
+  const hosts = (mx.hosts || []).filter(Boolean);
+  const mxLine = `<li class="w-li"><span class="w-grow">
+    <span class="w-li-main">Incoming mail (MX)</span>
+    <span class="w-li-sub">${replyMxStatus(mx)}</span>
+    ${hosts.length ? `<span class="w-li-sub" style="overflow-wrap:anywhere">${esc(hosts.join(", "))}</span>` : ""}</span></li>`;
   const items = [line("SPF", r.spf), line("DMARC", r.dmarc), r.dkim ? line("DKIM", r.dkim) : "", mxLine].join("");
-  openModal(r.connected ? "Domain connected ✓" : "Not connected yet", `
+  openModal("DNS check", `
     <p class="w-muted" style="margin:0 0 12px">${r.connected
-      ? `<strong>${esc(domain)}</strong> has the records it needs — you’re set to send.`
+      ? `<strong>${esc(domain)}</strong> passed the sending DNS checks. Check your provider status separately.`
       : `<strong>${esc(domain)}</strong> is missing one or more records. Generate them below, add them at your DNS host, wait for DNS to propagate (minutes to a few hours), then check again.`}</p>
     <ul class="w-list" style="border:1px solid var(--w-line);border-radius:8px;overflow:hidden">${items}</ul>
     <p class="w-hint">Checked live in DNS via ${esc(r.via || "lookup")}.${r.dkim ? "" : " Add a DKIM selector on the domain to check DKIM too."}</p>
+    ${provider === "resend" ? replyGuide(domain, !hosts.length) : ""}
     <div class="modal-actions"><button class="btn primary" id="dv_close">Close</button></div>`);
   $("#dv_close").addEventListener("click", closeModal);
+  $("#modalBody [data-reply-mailbox]")?.addEventListener("click", closeModal);
 }
 
 /* Connect a sending domain to an email provider: pick one, follow its guided

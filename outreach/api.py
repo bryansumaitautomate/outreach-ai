@@ -1271,6 +1271,8 @@ def assistant_threads(conn, user_id, method, thread_id, body):
     # Nova carries out its actions itself (it asks in chat before anything
     # destructive/outbound). Only navigation comes back as a UI link.
     notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
+    if result.get("setup_note"):
+        notes.append(result["setup_note"])
     if result.get("dropped"):
         # Some step the model planned didn't validate (bad/invented id). Say so,
         # so Nova's own wording can't claim an action that never happened.

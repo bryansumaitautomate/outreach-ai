@@ -1701,6 +1701,29 @@ class AssistantApiTest(ServerTestBase):
         camp = self.get(f"/api/campaigns/{cid}")[1]
         self.assertEqual(camp["from_email"], "hi@aiyige.online")
 
+    def test_nova_completes_partial_setup_from_thread(self):
+        from unittest.mock import patch
+        cid = self.post("/api/campaigns", {"name": "Warm Leads"})[1]["id"]
+        other = self.post("/api/campaigns", {"name": "Cold Leads"})[1]["id"]
+        self.post("/api/contacts", {"email": "al@x.io", "first_name": "Al"})
+        path = "/api/assistant/threads"
+        data = {"workspace": "member@example.com"}
+        sender = {"email": "hi@example.com", "name": "Team", "via": "domain"}
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.assistant._sending_identities", return_value=([sender], [])), \
+                patch("outreach.drafter.complete_json", side_effect=[
+                    {"reply": "Warm Leads has no sender."},
+                    {"actions": [{"type": "navigate", "href": "#/campaigns"}]}]):
+            chat = self.post(path, dict(data, text="What is missing on Warm Leads?"))[1]
+            status, chat, _, _ = self.post(f"{path}/{chat['id']}", dict(
+                data, length=2, text="create draft for that and set my sending domains"))
+        self.assertEqual(status, 200, chat)
+        self.assertIn("hi@example.com", chat["messages"][-1]["content"])
+        self.assertEqual(self.get(f"/api/campaigns/{cid}")[1]["from_email"], sender["email"])
+        self.assertFalse(self.get(f"/api/campaigns/{other}")[1]["from_email"])
+        msgs = self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
+        self.assertEqual([m["status"] for m in msgs], ["pending_approval"])
+
     def test_nova_first_step_and_drafts_through_chat(self):
         from unittest.mock import patch
         cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]

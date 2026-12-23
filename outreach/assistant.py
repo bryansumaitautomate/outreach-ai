@@ -71,7 +71,8 @@ _SYSTEM = (
     "to a page to do a supported task. Navigate only when asked to open a page. "
     "For 'configure it' continue the previous campaign request, including requested "
     "drafts. Ask for missing decisions here. Never invent sender addresses. "
-    "When setup needs a sender use the sole ready address or ask which of several. "
+    "Infer the goal from the conversation and live data. Answer questions without edits. "
+    "For setup, reuse existing settings and pick a ready sender automatically. "
     "If none are ready, drafts are still possible.\n"
     "SETUP GUIDANCE: Use setup_status to explain missing steps, one question at a time. "
     "You can save a sending domain and check its DNS in chat. Saving is not verification. "
@@ -142,6 +143,12 @@ _SYSTEM = (
     "the missing step. Do not promise future work. Drafts need no sender or activation.\n"
     '  {"type":"show_drafts","campaign_id":<int>,"page":<optional int>} '
     "— review pending drafts directly in chat, three at a time starting at page 1.\n"
+    '  {"type":"prepare_campaign","campaign_id":<int>,"list_id":<optional int>} '
+    "— for broad goals like 'get it ready for review' or 'handle the whole setup'. "
+    "This fills a missing sender, ensures step 1 and generates review drafts. "
+    "Include the requested list id. If the audience is ambiguous, ask first. "
+    "Never activate, approve or send as part of preparation. For narrower requests "
+    "use only the requested actions. Resolve 'that one' from recent context.\n"
     '  {"type":"generate_drafts","campaign_id":<int>,"list_id":<optional int>} '
     "— all eligible contacts unless a list is specified. For a requested list "
     "always include list_id. If unsure which list, ask first.\n"
@@ -285,11 +292,16 @@ def _resolve_sender(senders, hint=""):
     if not senders:
         return None
     h = (hint or "").strip().lower()
-    if h:
-        for s in senders:
-            em = s["email"].lower()
-            if em in h or em.split("@")[-1] in h:   # full address or its domain
-                return s
+    addresses = re.findall(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", h)
+    if addresses:
+        return next((s for s in senders if s["email"].lower() in addresses), None)
+    domains = re.findall(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b", h)
+    if domains:
+        senders = [s for s in senders if s["email"].lower().split("@")[-1] in domains]
+        if not senders:
+            return None
+    if "domain" in h:
+        return next((s for s in senders if s.get("via") == "domain"), senders[0])
     return senders[0]
 
 
@@ -624,8 +636,43 @@ _CREATE_STEP = re.compile(
 # "change the from address" — vague requests to set a campaign's From that weak
 # models fail to turn into a set_campaign_from with a concrete address.
 _SET_SENDER = re.compile(
-    r"\b(?:set|change|use|pick|choose|update)\b[^.?!]{0,30}?"
-    r"\b(?:sender|sending\s+domains?|from\s+(?:address|email|name))\b", re.I)
+    r"\b(?:set|change|use|pick|choose|update|assign|fix|configure|select)\b[^.?!]{0,30}?"
+    r"\b(?:sender|sending\s+domains?|from\s+(?:address|email))\b", re.I)
+
+
+_PREPARE = re.compile(
+    r"\b(?:get|make) (?:it|this|that|(?:this |the )?campaign) ready(?: for review)?[.!?]*$", re.I)
+_DRAFT_REQUEST = re.compile(r"\b(?:create|make|write|generate|prepare) (?:some |the |a )?drafts?\b", re.I)
+_READ_ONLY = re.compile(
+    r"^(?:how|what|why|where|which|who|is|does|should|can i|can we|tell me|explain|show me)\b"
+    r"|\b(?:don['’]?t|do not|never|without|not yet)\b", re.I)
+
+
+def _setup_target(snapshot, messages, actions):
+    """Keep all inferred work on a single campaign. Stop on conflicting clues."""
+    campaigns = snapshot.get("campaigns", [])
+
+    def mentioned(text):
+        return [c for c in campaigns if c.get("name") and
+                re.search(r"(?<!\w)" + re.escape(c["name"]) + r"(?!\w)", text, re.I)]
+
+    named = mentioned(messages[-1]["content"])
+    ids = {a.get("campaign_id") for a in actions if a["type"] in _SETUP_ACTIONS}
+    if ids:
+        if len(ids) != 1 or None in ids:
+            return None
+        target = _find(campaigns, "id", ids.pop())
+        return target if not named or target in named else None
+    if named:
+        return named[0] if len(named) == 1 else None
+    if snapshot.get("open_campaign_id"):
+        return _step_target(snapshot)
+    for msg in reversed(messages[:-1][-6:]):
+        if not _is_summary(msg):
+            matches = mentioned(msg["content"])
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+    return _step_target(snapshot)
 
 
 def _step_target(snapshot):
@@ -736,7 +783,20 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
     steps = [str(s).strip()[:160] for s in (raw.get("steps") or [])
              if str(s).strip()][:6]
     actions, dropped = [], 0
-    for a in (raw.get("actions") or [])[:8]:
+    text = messages[-1]["content"].strip() if messages else ""
+    sender_request = bool(_SET_SENDER.search(text))
+    prepare = bool(_PREPARE.search(text))
+    proposed = (raw.get("actions") or [])[:8]
+    read_only = bool(_READ_ONLY.search(text))
+
+    for a in proposed:
+        if isinstance(a, dict) and a.get("type") == "prepare_campaign":
+            if read_only:
+                continue
+            prepare = True
+            a = dict(a, type="generate_drafts")
+        if read_only and isinstance(a, dict) and a.get("type") == "set_campaign_from":
+            continue
         cleaned = _valid_action(a, snapshot)
         if cleaned:
             actions.append(cleaned)
@@ -745,35 +805,71 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
             # etc). Count it so the caller can tell the user instead of letting
             # Nova's prose claim it was done.
             dropped += 1
-    if messages and _SETUP.match(messages[-1]["content"].strip()):
+    if read_only and (prepare or sender_request):
+        actions = [a for a in actions if a["type"] in (*NAV_TYPES, "show_drafts")]
+    elif prepare or sender_request:
+        actions = [a for a in actions if a["type"] in _SETUP_ACTIONS or
+                   a["type"] in (*NAV_TYPES, "create_campaign", "show_drafts", "add_domain", "verify_domain")]
+    elif _SETUP.match(text):
         # Neither model pass may turn a setup request into approval or delivery.
         actions = [a for a in actions if a["type"] != "approve_and_send"
                    and not (a["type"] == "set_campaign_status" and a["status"] == "active")]
     # Normally we skip recovery when an action was dropped (the caller tells the
     # user). But a clear "create the first step/sequence" request must still
     # recover even if the model fumbled the campaign id into a dropped action.
-    if messages and (not dropped or _CREATE_STEP.search(messages[-1]["content"])):
+    if messages and not (prepare or sender_request) and (not dropped or _CREATE_STEP.search(text)):
         repair = _repair_setup(conn, snapshot, messages, actions, reply, client)
         if repair:
             actions, reply = repair.get("actions", []), repair.get("reply", "")
             intent, steps = "", []
-    # Vague "set my sending domain / set the sender" that the model didn't turn
-    # into a concrete set_campaign_from: resolve the member's ready sender
-    # ourselves instead of bouncing them or asking for an exact address.
-    if (messages and _SET_SENDER.search(messages[-1]["content"])
-            and not any(a["type"] == "set_campaign_from" for a in actions)):
-        target = _step_target(snapshot)
-        chosen = _resolve_sender(snapshot.get("senders") or [],
-                                 messages[-1]["content"])
-        if target and chosen:
-            act = _valid_action({"type": "set_campaign_from",
-                                 "campaign_id": target["id"],
-                                 "from_email": chosen["email"],
-                                 "from_name": chosen.get("name") or ""}, snapshot)
-            if act:
-                actions = [a for a in actions if a["type"] != "navigate"] + [act]
+    setup_note = ""
+    if messages and (prepare or sender_request) and not read_only:
+        target = _setup_target(snapshot, messages, actions)
+        if target:
+            cid = target["id"]
+            # Never replace an invalid or scoped audience with all contacts.
+            if (not dropped and (prepare or _DRAFT_REQUEST.search(text))
+                    and not any(a["type"] == "generate_drafts" for a in actions)):
+                lists = [item for item in snapshot.get("lists", []) if item.get("name") and
+                         re.search(r"(?<!\w)" + re.escape(item["name"]) + r"(?!\w)", text, re.I)]
+                draft = {"type": "generate_drafts", "campaign_id": cid}
+                if len(lists) == 1:
+                    draft["list_id"] = lists[0]["id"]
+                elif lists or re.search(r"\b(?:lists?|only|segment|group)\b", text, re.I):
+                    setup_note = "Which contact list should I draft for?"
+                if not setup_note:
+                    actions.append(_valid_action(draft, snapshot))
+            if sender_request or not target.get("from_email"):
+                chosen = _resolve_sender(snapshot.get("senders"), text)
+                planned = next((a for a in actions if a["type"] == "set_campaign_from"), None)
+                actions = [a for a in actions if a["type"] != "set_campaign_from"]
+                # An explicitly requested custom address may be on a connected
+                # domain without being its default. Keep the validated action.
+                if planned and planned["from_email"].lower() in text.lower():
+                    actions.insert(0, planned)
+                elif chosen:
+                    sender = _valid_action({
+                        "type": "set_campaign_from", "campaign_id": cid,
+                        "from_email": chosen["email"], "from_name": chosen.get("name", "")
+                    }, snapshot)
+                    if sender:
+                        actions.insert(0, sender)
+                if not any(a["type"] == "set_campaign_from" for a in actions):
+                    setup_note = ("I couldn't find a matching ready sender. Check your verified "
+                                  "mailbox or sending domain. " + setup_note).strip()
+            elif prepare:
+                actions = [a for a in actions if a["type"] != "set_campaign_from"]
+            if actions or setup_note:
+                actions = [a for a in actions if a["type"] != "navigate"]
                 intent, steps = "", []
+        elif not any(a["type"] in ("create_campaign", "add_domain", "verify_domain")
+                     for a in actions):
+            actions = []
+            reply = "Which campaign should I set up?"
+    if setup_note:
+        reply = setup_note
     if not reply and not actions:
         reply = "Sorry — I didn't catch that. Could you rephrase?"
     return {"persona": PERSONA, "intent": intent, "steps": steps,
-            "reply": reply, "actions": actions, "dropped": dropped}
+            "reply": reply, "actions": actions, "dropped": dropped,
+            "setup_note": setup_note}

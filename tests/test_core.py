@@ -785,6 +785,36 @@ class AssistantTest(unittest.TestCase):
         self.assertNotIn("", r["steps"])
         self.assertEqual(r["steps"][0], "Read the snapshot")
 
+    def test_campaign_preparation(self):
+        snap = dict(self.snap, campaigns=[{"id": 7, "name": "Warm Leads"}],
+                    lists=[{"id": 2, "name": "Clients"}], senders=[
+                        {"email": "first@test.com", "via": "mailbox"},
+                        {"email": "team@test.com", "via": "domain"}])
+
+        def plan(text, *actions):
+            return self.a.respond(None, [{"role": "user", "content": text}],
+                                  client=self._client({"actions": actions}),
+                                  snapshot_fn=lambda c: snap)
+
+        goal = {"type": "prepare_campaign", "campaign_id": 7, "list_id": 2}
+        result = plan("Handle setup for Clients", goal,
+                      {"type": "approve_and_send", "campaign_id": 7})
+        sender, draft = result["actions"]
+        self.assertEqual(sender["from_email"], "first@test.com")
+        self.assertEqual((draft["type"], draft["list_id"]), ("generate_drafts", 2))
+        self.assertEqual(plan("set the sender to team@test.com")["actions"][0]["from_email"],
+                         "team@test.com")
+        self.assertEqual(plan("How do I set the sender?", goal)["actions"], [])
+        scoped = plan("set the sender and create drafts for Clients")
+        self.assertEqual(scoped["actions"][-1]["list_id"], 2)
+        self.assertEqual(plan("don't change the sender")["actions"], [])
+        self.assertFalse(plan("use my sending domain missing.test")["actions"])
+        snap["campaigns"][0]["from_email"] = "existing@test.com"
+        self.assertEqual([a["type"] for a in plan("get it ready")["actions"]],
+                         ["generate_drafts"])
+        snap["campaigns"].append({"id": 8, "name": "Cold Leads"})
+        self.assertIn("Which campaign", plan("set my sender")["reply"])
+
     def test_extended_actions_validate(self):
         r = self._respond({"reply": "ok", "actions": [
             {"type": "set_campaign_from", "campaign_id": 7,

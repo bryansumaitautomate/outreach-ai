@@ -949,6 +949,8 @@ body[data-ui="new"] .w-note {
 body[data-ui="new"] .w-note .ic { flex: none; margin-top: 1px; }
 body[data-ui="new"] .w-note.ok { background: var(--w-ok-soft); border-color: var(--w-ok-border); color: var(--w-ok-ink); }
 body[data-ui="new"] .w-note.warn { background: var(--w-warn-soft); border-color: var(--w-warn-border); color: var(--w-warn-ink); }
+/* Inline warning text (e.g. a campaign whose timezone differs from this device). */
+body[data-ui="new"] .w-warn { color: var(--w-warn); font-weight: 600; }
 body[data-ui="new"] .w-note.bad { background: var(--w-bad-soft); border-color: var(--w-bad-border); color: var(--w-bad-ink); }
 /* A notice with an action button on the right (e.g. "Set sender"). */
 body[data-ui="new"] .w-note-cta { align-items: center; }
