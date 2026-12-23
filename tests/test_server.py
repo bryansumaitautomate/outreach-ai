@@ -1674,6 +1674,33 @@ class AssistantApiTest(ServerTestBase):
         self.assertEqual(self.get(f"{path}/{chat['id']}")[1], chat)
         self.assertEqual(self.get(f"/api/messages?campaign_id={cid}")[1]["messages"], [])
 
+    def test_nova_vague_set_sender_resolves_ready_domain(self):
+        # "set my sending domain" with no address named: Nova resolves the
+        # member's ready sender itself, even when the model emits no action.
+        import sqlite3 as _sq
+        from unittest.mock import patch
+        cid = self.post("/api/campaigns", {"name": "Warm"})[1]["id"]
+        db = _sq.connect(self.db_path)
+        try:
+            db.execute(
+                "INSERT INTO sending_domains (owner_email, domain, role, "
+                "verified_at, from_email, from_name) VALUES (?,?,?,?,?,?)",
+                ("member@example.com", "aiyige.online", "sending",
+                 "2026-01-01", "hi@aiyige.online", "Aii"))
+            db.commit()
+        finally:
+            db.close()
+        path = "/api/assistant/threads"
+        result = {"reply": "Sure!", "intent": "Setting it.", "steps": [],
+                  "actions": []}   # model fumbles — no concrete sender action
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", return_value=result):
+            status, chat, _, _ = self.post(path, {"workspace": "member@example.com",
+                                                  "text": "set my sending domain"})
+        self.assertEqual(status, 200, chat)
+        camp = self.get(f"/api/campaigns/{cid}")[1]
+        self.assertEqual(camp["from_email"], "hi@aiyige.online")
+
     def test_nova_first_step_and_drafts_through_chat(self):
         from unittest.mock import patch
         cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]

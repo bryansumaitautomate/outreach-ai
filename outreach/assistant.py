@@ -149,8 +149,11 @@ _SYSTEM = (
     "     — the From address MUST be on the member's own sending domain. Use an "
     "address from the snapshot \"senders\" list, or build <localpart>@<domain> for a "
     "domain in \"domains\" that is verified or connected (e.g. hello@theirdomain.com). "
-    "If they have no verified/connected domain, don't guess — tell them to connect one "
-    "under Sending domains (navigate to #/domain) instead.\n"
+    "For a VAGUE request (\"set my sending domain\", \"set the sender\", just a domain "
+    "name) with no exact address, pick the first ready address from \"senders\" (or the "
+    "one matching the domain they named) and set it — do NOT ask them to type an "
+    "address. Only when \"senders\" is empty, don't guess — tell them to connect a "
+    "domain under Sending domains (navigate to #/domain) instead.\n"
     '  {"type":"set_campaign_status","campaign_id":<int>,"campaign_name":"<name>","status":"active|paused"}\n'
     '  {"type":"approve_and_send","campaign_id":<int>,"campaign_name":"<name>"}'
     " — approves the pending drafts and sends them live.\n"
@@ -270,6 +273,24 @@ def _sending_identities(conn):
     except Exception:
         pass
     return senders, domains
+
+
+def _resolve_sender(senders, hint=""):
+    """Pick a ready From address for a vague sender request. ``hint`` may be
+    empty, a bare domain, or a whole sentence that mentions a domain/address.
+    Prefer a sender whose address or domain is named in the hint; otherwise the
+    member's first ready sender (verified mailboxes rank ahead of domain
+    defaults). Returns the sender dict, or None when nothing is ready."""
+    senders = [s for s in (senders or []) if "@" in (s.get("email") or "")]
+    if not senders:
+        return None
+    h = (hint or "").strip().lower()
+    if h:
+        for s in senders:
+            em = s["email"].lower()
+            if em in h or em.split("@")[-1] in h:   # full address or its domain
+                return s
+    return senders[0]
 
 
 # --- conversation compaction ------------------------------------------------
@@ -543,10 +564,21 @@ def _valid_action(a, snapshot: dict):
             return base
         if t == "set_campaign_from":
             email = str(a.get("from_email") or "").strip()
+            name = str(a.get("from_name") or "").strip()
+            if "@" not in email or len(email) > 200:
+                # Vague instruction ("set my sending domain", a bare domain, or
+                # nothing): resolve to one of the member's ready senders so the
+                # AI handles it without the user naming an exact address.
+                chosen = _resolve_sender(snapshot.get("senders") or [], email)
+                if not chosen:
+                    return None
+                email = chosen["email"]
+                if not name:
+                    name = chosen.get("name") or ""
             if "@" not in email or len(email) > 200:
                 return None
             base["from_email"] = email
-            base["from_name"] = str(a.get("from_name") or "").strip()[:120]
+            base["from_name"] = name[:120]
             return base
         # set_campaign_status
         status = str(a.get("status") or "").strip().lower()
@@ -587,6 +619,13 @@ _SETUP_ACTIONS = {"create_first_step", "add_followup", "configure_campaign",
 _CREATE_STEP = re.compile(
     r"\b(?:create|add|write|make|build|set\s?up|setup|generate|draft)\b.{0,40}?"
     r"\b(?:first\s+(?:step|sequence|email|message)|step\s*(?:1|one)|sequence)\b", re.I)
+
+# "set my sending domain", "set the sender", "use my sending domain",
+# "change the from address" — vague requests to set a campaign's From that weak
+# models fail to turn into a set_campaign_from with a concrete address.
+_SET_SENDER = re.compile(
+    r"\b(?:set|change|use|pick|choose|update)\b[^.?!]{0,30}?"
+    r"\b(?:sender|sending\s+domains?|from\s+(?:address|email|name))\b", re.I)
 
 
 def _step_target(snapshot):
@@ -718,6 +757,22 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
         if repair:
             actions, reply = repair.get("actions", []), repair.get("reply", "")
             intent, steps = "", []
+    # Vague "set my sending domain / set the sender" that the model didn't turn
+    # into a concrete set_campaign_from: resolve the member's ready sender
+    # ourselves instead of bouncing them or asking for an exact address.
+    if (messages and _SET_SENDER.search(messages[-1]["content"])
+            and not any(a["type"] == "set_campaign_from" for a in actions)):
+        target = _step_target(snapshot)
+        chosen = _resolve_sender(snapshot.get("senders") or [],
+                                 messages[-1]["content"])
+        if target and chosen:
+            act = _valid_action({"type": "set_campaign_from",
+                                 "campaign_id": target["id"],
+                                 "from_email": chosen["email"],
+                                 "from_name": chosen.get("name") or ""}, snapshot)
+            if act:
+                actions = [a for a in actions if a["type"] != "navigate"] + [act]
+                intent, steps = "", []
     if not reply and not actions:
         reply = "Sorry — I didn't catch that. Could you rephrase?"
     return {"persona": PERSONA, "intent": intent, "steps": steps,
