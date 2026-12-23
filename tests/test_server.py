@@ -1548,6 +1548,25 @@ class AssistantApiTest(ServerTestBase):
     """Nova chat endpoint: gated on an AI key, validates input, and executes the
     assistant's own write actions server-side. The model is never called here."""
 
+    def test_nova_domain_setup_and_verification(self):
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        data = {"workspace": "member@example.com"}
+        with patch("outreach.drafter.is_enabled", return_value=True), patch(
+                "outreach.drafter.complete_json", return_value={"actions": [
+                    {"type": "add_domain", "domain": "example.com"}]}):
+            status, chat, _, _ = self.post(path, dict(data, text="Add my domain example.com"))
+        self.assertEqual(status, 200, chat)
+        self.assertIn("not verified", chat["messages"][-1]["content"])
+        with patch("outreach.drafter.is_enabled", return_value=True), patch(
+                "outreach.drafter.complete_json", return_value={"actions": [
+                    {"type": "verify_domain", "domain": "example.com"}]}), patch(
+                "outreach.dns_checks.verify_domain", return_value={"connected": False}):
+            status, chat, _, _ = self.post(path, dict(data, text="Check my domain"))
+        self.assertEqual(status, 200, chat)
+        self.assertIn("DNS is not verified", chat["messages"][-1]["content"])
+        self.assertEqual(self.get("/api/senders")[1]["senders"], [])
+
     def test_nova_memory_chat_controls_and_recall(self):
         from unittest.mock import patch
         path = "/api/assistant/threads"

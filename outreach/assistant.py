@@ -41,7 +41,7 @@ ACTION_TYPES = (
     "show_drafts", "set_campaign_from", "set_campaign_status",
     "approve_and_send",
     # misc
-    "find_people", "suppress_address", "navigate",
+    "find_people", "suppress_address", "navigate", "add_domain", "verify_domain",
 )
 
 # Actions that are destructive or send email reach the user as an explicit
@@ -73,6 +73,14 @@ _SYSTEM = (
     "drafts. Ask for missing decisions here. Never invent sender addresses. "
     "When setup needs a sender use the sole ready address or ask which of several. "
     "If none are ready, drafts are still possible.\n"
+    "SETUP GUIDANCE: Use setup_status to explain missing steps, one question at a time. "
+    "You can save a sending domain and check its DNS in chat. Saving is not verification. "
+    "For provider connections, mailbox passwords and AI keys, explain the secure settings "
+    "form and offer its link; never ask users to paste secrets into chat. DNS records must "
+    "be published at their DNS host; never claim you published them. Drafts can be prepared "
+    "while sending setup is incomplete. Never claim everything is ready without verification.\n"
+    '  {"type":"add_domain","domain":"example.com"} — save a domain the user owns.\n'
+    '  {"type":"verify_domain","domain":"example.com"} — check DNS for a saved domain.\n'
     "HOW YOU ACT:\n"
     "- You can perform only the actions below, "
     "and you carry them out yourself — the user does not click buttons.\n"
@@ -211,6 +219,10 @@ def _snapshot(conn) -> dict:
         "company_list": companies,
         "people": people,
         "people_truncated": m.get("contacts", 0) > len(people),
+        "setup_status": {"sender_ready": bool(senders),
+                         "domain_saved": bool(domains),
+                         "contacts_added": bool(m.get("contacts", 0)),
+                         "campaign_created": bool(camps)},
         "senders": senders,     # ready-to-use From addresses
         "domains": domains,     # the member's sending domains
     }
@@ -236,7 +248,7 @@ def _sending_identities(conn):
         pass
     try:
         rows = conn.execute(
-            "SELECT domain, verified_at, provider, from_email, from_name "
+            "SELECT domain, verified_at, provider, provider_status, from_email, from_name "
             "FROM sending_domains WHERE owner_email=? OR owner_email IS NULL "
             "ORDER BY domain", (owner,)).fetchall()
         for r in rows:
@@ -246,9 +258,12 @@ def _sending_identities(conn):
                 continue
             domains.append({"domain": dom, "verified": bool(d.get("verified_at")),
                             "connected": bool(d.get("provider")),
+                            "provider_verified":
+                                d.get("provider_status") == "verified",
                             "default_from": d.get("from_email") or ""})
             em = (d.get("from_email") or "").strip()
-            if em and em.lower() not in seen:
+            if (em and (d.get("verified_at") or d.get("provider_status") == "verified")
+                    and em.lower() not in seen):
                 seen.add(em.lower())
                 senders.append({"email": em, "name": d.get("from_name") or "",
                                 "via": "domain"})
@@ -386,6 +401,16 @@ def _valid_action(a, snapshot: dict):
     lists = snapshot.get("lists", [])
     people = snapshot.get("people", [])
     companies = snapshot.get("company_list", [])
+
+    if t in ("add_domain", "verify_domain"):
+        from . import domainhealth
+        value = a.get("domain")
+        if not isinstance(value, str) or not domainhealth.validate_domain(value)[0]:
+            return None
+        domain = domainhealth.normalize_domain(value)
+        if t == "verify_domain" and not _find(snapshot.get("domains", []), "domain", domain):
+            return None
+        return {"type": t, "domain": domain}
 
     # ---- lists ----
     if t == "create_list":

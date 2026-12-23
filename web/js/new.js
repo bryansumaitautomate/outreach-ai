@@ -243,7 +243,6 @@
       <span class="nova-mascot-bubble" aria-hidden="true">Click me!</span>
       ${NovaFur.html(112)}
       <span class="nova-mascot-name">Nova</span>
-      <span class="nova-mascot-sub">Your AI assistant — ask me anything</span>
     </a>`;
 
   const NEW_NAV = NOVA_MASCOT + `
@@ -1843,15 +1842,41 @@ function senderEmailValue() {
   if (sel && sel.value && sel.value !== "__custom__") return sel.value.trim();
   return em ? em.value.trim() : "";
 }
-// Is a campaign's From address actually able to send (verified mailbox, or on a
-// verified/connected sending domain)? Drives the warning banner.
+// Is a campaign's From address actually able to put mail ON THE WIRE? That
+// needs a real transport: a verified mailbox (SMTP), or a sending domain
+// CONNECTED to an email provider (Resend/Postmark) the provider has verified.
+// A domain that is only DNS-verified proves ownership but has no transport, so
+// the worker can only simulate from it — this must NOT read as ready.
 function fromReady(senders, domains, fromEmail) {
   const e = (fromEmail || "").trim().toLowerCase();
   if (!e) return false;
-  if ((senders || []).some((s) => (s.email || "").toLowerCase() === e)) return true;
+  // A verified mailbox sender can always send over SMTP.
+  if ((senders || []).some((s) =>
+        (s.email || "").toLowerCase() === e && s.via === "mailbox")) return true;
   const dom = e.split("@")[1] || "";
   return (domains || []).some((d) =>
-    (d.domain || "").toLowerCase() === dom && (d.verified || d.connected));
+    (d.domain || "").toLowerCase() === dom && d.connected && d.provider_verified);
+}
+// DNS-verified (ownership proven) but no email provider connected yet: the
+// From looks legitimate but has no way to actually send — worker simulates.
+function fromNeedsProvider(domains, fromEmail) {
+  const dom = ((fromEmail || "").trim().toLowerCase().split("@")[1]) || "";
+  return (domains || []).some((d) =>
+    (d.domain || "").toLowerCase() === dom && d.verified &&
+    !(d.connected && d.provider_verified));
+}
+// Plain-language description of where a ready From address actually sends from,
+// e.g. "verified mailbox" or "sending domain aiyige.online".
+function fromVia(senders, domains, fromEmail) {
+  const e = (fromEmail || "").trim().toLowerCase();
+  const s = (senders || []).find((x) => (x.email || "").toLowerCase() === e);
+  if (s && s.via === "mailbox") return "verified mailbox";
+  const dom = e.split("@")[1] || "";
+  const d = (domains || []).find((x) =>
+    (x.domain || "").toLowerCase() === dom && (x.verified || x.connected));
+  if (d) return `sending domain ${esc(d.domain)}`;
+  if (s && s.via === "domain") return `sending domain ${esc(dom)}`;
+  return dom ? `sending domain ${esc(dom)}` : "";
 }
 function senderBanner(c, senders, domains) {
   if (!c.from_email) {
@@ -1860,11 +1885,24 @@ function senderBanner(c, senders, domains) {
       <button class="btn sm" id="cgSetFrom">Set sender</button></div>`;
   }
   if (!fromReady(senders, domains, c.from_email)) {
+    // Special-case the most confusing state: domain ownership is verified, but
+    // no email provider is connected, so the worker can only simulate.
+    if (fromNeedsProvider(domains, c.from_email)) {
+      const dom = (c.from_email.split("@")[1] || "");
+      return `<div class="w-note warn w-note-cta" style="margin-bottom:18px">${wic("send")}
+        <div><strong>Not actually sending yet.</strong> <code>${esc(c.from_email)}</code> — <strong>${esc(dom)}</strong> is DNS-verified but has no email provider connected, so the worker only <em>simulates</em> these sends (no email reaches inboxes). Connect a provider (Resend/Postmark) to send for real.</div>
+        <a class="btn sm" href="#/domain">Connect provider</a></div>`;
+    }
     return `<div class="w-note warn w-note-cta" style="margin-bottom:18px">${wic("send")}
       <div><strong>This From address can’t send yet.</strong> <code>${esc(c.from_email)}</code> You can create drafts. Sending will be simulated until you choose a verified address.</div>
       <button class="btn sm" id="cgSetFrom">Change</button></div>`;
   }
-  return "";
+  // Ready to send — show the sending identity plainly so it's visible at a
+  // glance without opening Edit.
+  const via = fromVia(senders, domains, c.from_email);
+  return `<div class="w-note ok w-note-cta" style="margin-bottom:18px">${wic("send")}
+      <div><strong>Sends from</strong> ${esc(c.from_name ? c.from_name + " · " : "")}<code>${esc(c.from_email)}</code>${via ? ` <span class="w-faint">via ${via}</span>` : ""}</div>
+      <button class="btn sm" id="cgSetFrom">Change</button></div>`;
 }
 
 function openNewCampaign(senders, domains) {
@@ -1964,11 +2002,12 @@ NV.campaign = async (el, id) => {
       return `<tr><td><div class="ct-name">${avatarFor(lead)}<span class="w-li-main">${esc(name)}</span>${steps}</div></td>
         <td>${esc(lead.company_name || "—")}</td>
         <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
-        <td>${msgChip(best.status)}</td></tr>`;
+        <td>${msgChip(best.status)}</td>
+        <td class="w-cell-actions"><button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
     }).join("");
     return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
       <div class="w-panel w-panel-body flush"><table class="w-table" id="cgPeople">
-        <thead><tr><th>Contact</th><th>Company</th><th>Email</th><th>Status</th></tr></thead>
+        <thead><tr><th>Contact</th><th>Company</th><th>Email</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table></div>
       <div class="w-pager" id="cgPeoplePager" hidden></div></div>`;
   })();
@@ -2034,15 +2073,19 @@ NV.campaign = async (el, id) => {
     const list = $("#cgAudience");
     const audience = lists.find(l => String(l.id) === list?.value);
     const who = audience ? "the list “" + audience.name + "”" : "all eligible contacts";
-    const request = pending ? "Show pending drafts for " :
-      (c.steps?.length ? "Generate drafts for " : "Create step 1 and generate drafts for ");
-    const prompt = request + "“" + c.name + "”." + (pending ? "" : " Use " + who + ".");
+    // A running/started campaign doesn't need a canned "generate drafts"
+    // prompt — just open Nova with an empty box so the user asks their own
+    // thing. Only pre-fill as onboarding help for a draft with no drafts yet.
+    const prefill = (c.status !== "active" && !total)
+      ? (c.steps?.length ? "Generate drafts for " : "Create step 1 and generate drafts for ")
+        + "“" + c.name + "”. Use " + who + "."
+      : "";
     if (!$("#novaWPanel") || $("#novaWPanel").hidden) $("#novaFab")?.click();
     const field = $("#novaWText");
     if (!field) { location.hash = "#/assistant"; return; }
-    if (!field.value.trim() || field.value === field.dataset.prefill) {
-      field.dataset.prefill = prompt;
-      field.value = prompt;
+    if (prefill && (!field.value.trim() || field.value === field.dataset.prefill)) {
+      field.dataset.prefill = prefill;
+      field.value = prefill;
       field.dispatchEvent(new Event("input"));
     }
     field.focus();
@@ -2120,7 +2163,20 @@ NV.campaign = async (el, id) => {
 
   // Paginate the "People in this campaign" table.
   const peopleTable = $("#cgPeople");
-  if (peopleTable) pageTableRows(peopleTable.querySelector("tbody"), 25, $("#cgPeoplePager"));
+  if (peopleTable) {
+    pageTableRows(peopleTable.querySelector("tbody"), 25, $("#cgPeoplePager"));
+    // Edit (and delete, via the form's own Delete button) a contact without
+    // leaving the campaign. Fetch the full record first so unseen fields
+    // (e.g. title) aren't blanked on save.
+    peopleTable.addEventListener("click", async (ev) => {
+      const b = ev.target.closest("[data-edit-contact]");
+      if (!b) return;
+      try {
+        const full = await api(`/api/contacts/${b.dataset.editContact}`);
+        openContactForm(full.contact || full);
+      } catch (e) { toast(e.message, "bad"); }
+    });
+  }
 
   // Activate / pause the campaign. Active campaigns are the only ones the
   // sending worker will send approved emails for.
@@ -2191,7 +2247,7 @@ NV.campaign = async (el, id) => {
     const reqBody = { use_ai: useAi };
     if (audSel && audSel.value) reqBody.list_id = parseInt(audSel.value, 10);
     try {
-      const r = await api(`/api/campaigns/${id}/review`, { body: reqBody });
+      const r = await api(`/api/campaigns/${id}/review`, { body: reqBody, timeout: useAi ? 90000 : 30000 });
       clearInterval(tick); fill.style.width = "100%";
       const made = r.drafted || 0;
       const totalItems = (r.items || []).length;

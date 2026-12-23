@@ -1,5 +1,5 @@
 {
-  "name": "Outreach — sending worker",
+  "name": "Outreach \u2014 sending worker",
   "nodes": [
     {
       "parameters": {
@@ -23,12 +23,36 @@
     },
     {
       "parameters": {
+        "url": "https://outreach-ai.vercel.app/api/meta",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "responseFormat": "json",
+              "neverError": false
+            }
+          }
+        }
+      },
+      "id": "c3333333-3333-4333-8333-333333333333",
+      "name": "Check app connection",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        490,
+        320
+      ],
+      "notes": "Read-only check. If this fails, inspect the URL, DNS, TLS, and hosting availability before running the worker. This does not verify the worker token.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
         "method": "POST",
         "url": "https://outreach-ai.vercel.app/api/worker/run",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
-          "timeout": 60000,
+          "timeout": 120000,
           "response": {
             "response": {
               "fullResponse": false,
@@ -42,18 +66,31 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        520,
+        750,
         320
       ],
       "credentials": {
         "httpHeaderAuth": {
           "name": "Outreach Worker Token"
         }
-      }
+      },
+      "notes": "Runs real approved work. After a timeout, check campaign outcomes and server logs before rerunning; the server may have sent mail even if the response was lost.",
+      "notesInFlow": true
     }
   ],
   "connections": {
     "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Check app connection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check app connection": {
       "main": [
         [
           {

@@ -42,10 +42,9 @@ gate is never bypassed.
   (also accepts `Authorization: Bearer <token>` or `?token=<token>`)
 - **Response:** JSON summary of the pass, e.g.
   `{ "sent": 3, "held": {...}, "polled": 1, ... }`
-- It is already enabled on production (the `OUTREACH_WORKER_TOKEN` env var is set
-  in Vercel). The token value lives in **Vercel → Project → Settings →
-  Environment Variables → `OUTREACH_WORKER_TOKEN`**. Copy it from there; never
-  paste it into code or commit it.
+- Enable it by setting `OUTREACH_WORKER_TOKEN` in **Vercel → Project → Settings →
+  Environment Variables**, then redeploy. Use the same value in your n8n credential;
+  never paste it into code or commit it. Configuration must be checked on the actual deployment.
 
 ## Setup (once)
 
@@ -82,3 +81,22 @@ gate is never bypassed.
   that falls inside the window sends it.
 - Self-hosting n8n? The endpoint is public (token-gated), so n8n Cloud or a
   local n8n both work — no network path into Vercel is needed.
+
+## Connection aborted / server offline
+
+The workflow first calls the read-only `/api/meta` endpoint with a 15-second
+limit. If **Check app connection** fails, confirm both nodes use your deployed
+app URL, then check DNS, TLS, deployment protection and Vercel logs. Test from
+the n8n host: a successful browser request alone does not prove n8n connectivity.
+
+If that check succeeds but **Run worker pass** fails, inspect the HTTP status
+and elapsed time. 403 means the worker credential was rejected; 404 means the
+endpoint is disabled or the URL is wrong. A connection abort without an HTTP
+status may be a proxy reset or hosting execution limit. The worker node now
+allows 120 seconds, but this cannot extend the hosting platform's own limit.
+Inspect Vercel function logs; reduce `OUTREACH_WORKER_BATCH` from its default 25
+(e.g. to 5) if sending exceeds that limit. Inbox polling can also take time.
+
+Do not automatically retry an aborted send request: some messages may already
+have been delivered. Check campaign outcomes and logs first. The imported
+workflow remains inactive until you explicitly enable it.

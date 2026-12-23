@@ -893,6 +893,25 @@ def _run_nova_action(conn, a):
     return a short human note of what happened. Covers both the plain writes and
     (once the user has confirmed them) the destructive / outbound actions."""
     t = a.get("type")
+    if t == "add_domain":
+        domain_create(conn, {}, {"domain": a["domain"]})
+        return (f"Saved sending domain {a['domain']}. It is not verified yet. "
+                "Connect your email provider under Sending domains, publish its DNS "
+                "records at your DNS host, then ask me to verify the domain. "
+                "Keep API keys and passwords in the secure settings form.")
+    if t == "verify_domain":
+        row = conn.execute(
+            "SELECT id FROM sending_domains WHERE domain=? AND "
+            "(owner_email=? OR owner_email IS NULL)",
+            (a["domain"], models.current_actor())).fetchone()
+        if row is None:
+            raise ApiError(404, "domain not found")
+        _, result = domain_verify(conn, {}, {}, row["id"])
+        if result.get("connected"):
+            return f"DNS verified for {a['domain']}. Connect a sending provider or verified mailbox before sending."
+        return (f"DNS is not verified for {a['domain']}. Check the SPF, DKIM and "
+                "DMARC records from your provider at your DNS host, allow time for "
+                "DNS propagation, then ask me to check again. No email was sent.")
     if t == "create_list":
         list_create(conn, {}, {"name": a["name"]})
         return f"Created the list \u201c{a['name']}\u201d."

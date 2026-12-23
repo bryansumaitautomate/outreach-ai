@@ -470,6 +470,7 @@ body[data-ui="new"] .w-table th {
 }
 body[data-ui="new"] .w-table td { padding: 14px 20px; border-bottom: 1px solid var(--w-line-2); vertical-align: top; }
 body[data-ui="new"] .w-table tr:last-child td { border-bottom: 0; }
+body[data-ui="new"] .w-table td.w-cell-actions { text-align: right; white-space: nowrap; }
 body[data-ui="new"] .w-table tbody tr { transition: background .1s ease; }
 body[data-ui="new"] .w-table tbody tr:hover { background: var(--w-subtle); }
 body[data-ui="new"] .w-table a.w-link { font-weight: 600; }

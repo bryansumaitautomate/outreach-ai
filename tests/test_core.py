@@ -731,6 +731,15 @@ class AssistantTest(unittest.TestCase):
                      "lists": [],
                      "company_list": [{"id": 3, "name": "Acme"}]}
 
+    def test_domain_actions_validate_ownership_and_input(self):
+        snap = dict(self.snap, domains=[{"domain": "example.com"}])
+        validate = self.a._valid_action
+        self.assertEqual(validate({"type": "add_domain", "domain": "Example.COM"}, snap),
+                         {"type": "add_domain", "domain": "example.com"})
+        self.assertIsNone(validate({"type": "add_domain", "domain": "https://example.com"}, snap))
+        self.assertIsNone(validate({"type": "verify_domain", "domain": "other.com"}, snap))
+        self.assertIsNotNone(validate({"type": "verify_domain", "domain": "example.com"}, snap))
+
     def _client(self, obj):
         text = self.json.dumps(obj) if not isinstance(obj, str) else obj
         return lambda system, prompt: text

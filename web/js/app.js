@@ -33,7 +33,7 @@ async function api(path, opts = {}) {
   const ctl = (typeof AbortController !== "undefined") ? new AbortController() : null;
   const ms = opts.timeout || 30000;
   const timer = ctl ? setTimeout(() => ctl.abort(), ms) : null;
-  let res;
+  let res, data = {};
   try {
     res = await fetch(path, {
       headers: opts.body ? {"Content-Type": "application/json"} : {},
@@ -41,15 +41,18 @@ async function api(path, opts = {}) {
       body: opts.body ? JSON.stringify(opts.body) : undefined,
       signal: ctl ? ctl.signal : undefined,
     });
+    const raw = await res.text();
+    try { data = raw ? JSON.parse(raw) : {}; } catch {
+      throw new Error(`Server returned an invalid response (${res.status}). Reload to check whether your change completed.`);
+    }
   } catch (e) {
     if (ctl && e && e.name === "AbortError")
-      throw new Error("The request timed out. Check your connection and try again.");
-    throw new Error("Network error — could not reach the server. Try again.");
+      throw new Error("The request timed out. Reload the campaign to check whether it completed before trying again.");
+    if (res && e && e.message.startsWith("Server returned")) throw e;
+    throw new Error("Connection interrupted. Reload the campaign to check whether your change completed before trying again.");
   } finally {
     if (timer) clearTimeout(timer);
   }
-  let data = {};
-  try { data = await res.json(); } catch { /* non-JSON */ }
   if (!res.ok) {
     // Session expired/absent: bounce to the login view. Auth endpoints
     // themselves report their own errors instead.
