@@ -100,13 +100,20 @@ _SYSTEM = (
     "  Contacts:\n"
     '  {"type":"create_contact","first_name":"<name>","last_name":"<name>","email":"<addr>","company_id":<int or omit>}\n'
     '  {"type":"delete_contact","contact_id":<int>,"contact_name":"<name>"}\n'
-    "  Campaigns:\n"
+    "  Campaigns (for ALL of these, if you created the campaign in THIS same reply "
+    "its id does not exist yet — omit campaign_id and pass only campaign_name, and "
+    "put create_campaign first):\n"
     '  {"type":"create_campaign","name":"<campaign name>"}\n'
     '  {"type":"rename_campaign","campaign_id":<int>,"name":"<new name>"}\n'
     '  {"type":"delete_campaign","campaign_id":<int>,"campaign_name":"<name>"}\n'
     '  {"type":"generate_drafts","campaign_id":<int>,"campaign_name":"<name>"}\n'
-    '  {"type":"set_campaign_from","campaign_id":<int>,"from_email":"<addr>","from_name":"<name>"}\n'
-    '  {"type":"set_campaign_status","campaign_id":<int>,"status":"active|paused"}\n'
+    '  {"type":"set_campaign_from","campaign_id":<int>,"campaign_name":"<name>","from_email":"<addr>","from_name":"<name>"}\n'
+    "     — the From address MUST be on the member's own sending domain. Use an "
+    "address from the snapshot \"senders\" list, or build <localpart>@<domain> for a "
+    "domain in \"domains\" that is verified or connected (e.g. hello@theirdomain.com). "
+    "If they have no verified/connected domain, don't guess — tell them to connect one "
+    "under Sending domains (navigate to #/domain) instead.\n"
+    '  {"type":"set_campaign_status","campaign_id":<int>,"campaign_name":"<name>","status":"active|paused"}\n'
     '  {"type":"approve_and_send","campaign_id":<int>,"campaign_name":"<name>"}'
     " — approves the pending drafts and sends them live.\n"
     "  Other:\n"
@@ -139,6 +146,7 @@ def _snapshot(conn) -> dict:
     for c in models.list_campaigns(conn)[:25]:
         camps.append({"id": c["id"], "name": c.get("name") or "",
                       "status": c.get("status") or "draft",
+                      "from_email": c.get("from_email") or "",
                       "drafts": c.get("message_count") or 0})
     lists = [{"id": l["id"], "name": l.get("name") or "",
               "contacts": l.get("member_count") or 0}
@@ -157,6 +165,7 @@ def _snapshot(conn) -> dict:
             "email": ct.get("email") or "",
             "company": ct.get("company_name") or "",
         })
+    senders, domains = _sending_identities(conn)
     return {
         "contacts": m.get("contacts", 0),
         "companies": m.get("companies", 0),
@@ -169,7 +178,50 @@ def _snapshot(conn) -> dict:
         "company_list": companies,
         "people": people,
         "people_truncated": m.get("contacts", 0) > len(people),
+        "senders": senders,     # ready-to-use From addresses
+        "domains": domains,     # the member's sending domains
     }
+
+
+def _sending_identities(conn):
+    """What Nova needs to set a campaign's From on the member's own domain:
+    ``senders`` are ready From addresses (verified mailboxes + domain defaults);
+    ``domains`` are the member's sending domains (verified / provider-connected).
+    Any address on a verified or provider-connected domain is usable as a From."""
+    owner = models.current_actor()
+    senders, domains, seen = [], [], set()
+    try:
+        from . import mailboxes
+        for mb in (mailboxes.list_for(conn, owner) if owner else []):
+            em = (mb.get("from_email") or "").strip()
+            if (em and mb.get("status") == "active" and mb.get("smtp_verified_at")
+                    and em.lower() not in seen):
+                seen.add(em.lower())
+                senders.append({"email": em, "name": mb.get("from_name") or "",
+                                "via": "mailbox"})
+    except Exception:
+        pass
+    try:
+        rows = conn.execute(
+            "SELECT domain, verified_at, provider, from_email, from_name "
+            "FROM sending_domains WHERE owner_email=? OR owner_email IS NULL "
+            "ORDER BY domain", (owner,)).fetchall()
+        for r in rows:
+            d = dict(r)
+            dom = d.get("domain") or ""
+            if not dom:
+                continue
+            domains.append({"domain": dom, "verified": bool(d.get("verified_at")),
+                            "connected": bool(d.get("provider")),
+                            "default_from": d.get("from_email") or ""})
+            em = (d.get("from_email") or "").strip()
+            if em and em.lower() not in seen:
+                seen.add(em.lower())
+                senders.append({"email": em, "name": d.get("from_name") or "",
+                                "via": "domain"})
+    except Exception:
+        pass
+    return senders, domains
 
 
 def _history(messages: list) -> str:
@@ -288,13 +340,16 @@ def _valid_action(a, snapshot: dict):
         return {"type": t, "campaign_id": cid, "name": name[:120]}
     if t in ("delete_campaign", "generate_drafts", "set_campaign_from",
              "set_campaign_status", "approve_and_send"):
+        # Reference by id (from snapshot) OR by name — the latter lets these act
+        # on a campaign created earlier in the SAME turn (resolved at execution).
         cid = a.get("campaign_id")
-        if not isinstance(cid, int):
+        match = _find(camps, "id", cid) if isinstance(cid, int) else None
+        cname = str(a.get("campaign_name") or "").strip()
+        if not match and not cname:
             return None
-        match = _find(camps, "id", cid)
-        if not match:
-            return None
-        base = {"type": t, "campaign_id": cid, "campaign_name": match["name"]}
+        base = {"type": t, "campaign_name": (match["name"] if match else cname)[:120]}
+        if match:
+            base["campaign_id"] = cid
         if t in ("delete_campaign", "generate_drafts", "approve_and_send"):
             return base
         if t == "set_campaign_from":

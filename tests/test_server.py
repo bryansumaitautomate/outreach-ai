@@ -1543,6 +1543,34 @@ class AssistantApiTest(ServerTestBase):
         members = self.get(f"/api/contacts?list_id={lid}")[1]["contacts"]
         self.assertEqual([c["email"] for c in members], ["dana@acme.com"])
 
+    def test_create_campaign_then_configure_same_turn(self):
+        # Regression: "activate it / set the From" did nothing when the campaign
+        # was created in the same turn (its id wasn't in the snapshot). Now these
+        # resolve the campaign by name and actually apply.
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        actions = [
+            {"type": "create_campaign", "name": "Warm Leads Outreach"},
+            {"type": "set_campaign_from", "campaign_name": "Warm Leads Outreach",
+             "from_email": "hi@acme.com", "from_name": "Me"},
+            {"type": "set_campaign_status", "campaign_name": "Warm Leads Outreach",
+             "status": "active"},
+        ]
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.assistant.respond", return_value={
+                    "reply": "Done.", "actions": actions, "dropped": 0}):
+            status, chat, _, _ = self.post(
+                path, {"workspace": "member@example.com",
+                       "text": "make Warm Leads Outreach, use my domain, activate"})
+            self.assertEqual(status, 200, chat)
+        content = chat["messages"][1]["content"]
+        self.assertIn("Set the sender", content)
+        self.assertIn("Activated", content)
+        camp = next(c for c in self.get("/api/campaigns")[1]["campaigns"]
+                    if c["name"] == "Warm Leads Outreach")
+        self.assertEqual(camp["status"], "active")
+        self.assertEqual(camp["from_email"], "hi@acme.com")
+
     def test_dropped_action_is_surfaced(self):
         from unittest.mock import patch
         path = "/api/assistant/threads"

@@ -864,6 +864,23 @@ def _resolve_list(conn, a):
     return None
 
 
+def _resolve_campaign(conn, a):
+    """Find the target campaign by id, else by name (newest match) — so an action
+    can target a campaign created earlier in the same turn. Returns row or None."""
+    cid = a.get("campaign_id")
+    if isinstance(cid, int):
+        found = models.get_campaign(conn, cid)
+        if found:
+            return found
+    name = (a.get("campaign_name") or "").strip().lower()
+    if name:
+        matches = [c for c in models.list_campaigns(conn)
+                   if (c.get("name") or "").strip().lower() == name]
+        if matches:
+            return max(matches, key=lambda c: c["id"])
+    return None
+
+
 def _run_nova_action(conn, a):
     """Carry out ONE Nova action server-side, in the acting member's scope, and
     return a short human note of what happened. Covers both the plain writes and
@@ -904,9 +921,6 @@ def _run_nova_action(conn, a):
     if t == "remove_from_list":
         models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
         return f"Removed that contact from \u201c{a['list_name']}\u201d."
-    if t == "remove_from_list":
-        models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
-        return f"Removed that contact from \u201c{a['list_name']}\u201d."
     if t == "create_contact":
         contact_create(conn, {}, {k: a[k] for k in
                                   ("first_name", "last_name", "email", "company_id")
@@ -923,44 +937,50 @@ def _run_nova_action(conn, a):
     if t == "rename_campaign":
         campaign_update(conn, {}, {"name": a["name"]}, a["campaign_id"])
         return f"Renamed the campaign to \u201c{a['name']}\u201d."
+    if t in ("delete_campaign", "generate_drafts", "set_campaign_from",
+             "set_campaign_status", "approve_and_send"):
+        camp = _resolve_campaign(conn, a)
+        if not camp:
+            return (f"I couldn't find a campaign called "
+                    f"\u201c{a.get('campaign_name') or ''}\u201d \u2014 nothing changed.")
+        cid, cname = camp["id"], camp.get("name") or a.get("campaign_name") or ""
     if t == "delete_campaign":
-        models.delete_campaign(conn, a["campaign_id"])
-        return f"Deleted the campaign \u201c{a['campaign_name']}\u201d."
+        models.delete_campaign(conn, cid)
+        return f"Deleted the campaign \u201c{cname}\u201d."
     if t == "generate_drafts":
-        _, r = campaign_review(conn, {}, {}, a["campaign_id"])
+        _, r = campaign_review(conn, {}, {}, cid)
         made = r.get("drafted", 0)
         return (f"Drafted {made} email{'s' if made != 1 else ''} for "
-                f"\u201c{a['campaign_name']}\u201d \u2014 waiting for your "
+                f"\u201c{cname}\u201d \u2014 waiting for your "
                 f"approval in Review." if made else
-                f"\u201c{a['campaign_name']}\u201d already has drafts for everyone "
+                f"\u201c{cname}\u201d already has drafts for everyone "
                 f"eligible \u2014 they're in Review.")
     if t == "set_campaign_from":
-        campaign_update(conn, {}, {"from_email": a["from_email"],
-                                   "from_name": a.get("from_name", "")},
-                        a["campaign_id"])
-        return (f"Set the sender for \u201c{a['campaign_name']}\u201d to "
-                f"{a['from_email']}.")
+        _, r = campaign_update(conn, {}, {"from_email": a["from_email"],
+                                          "from_name": a.get("from_name", "")}, cid)
+        warn = r.get("sender_warning") if isinstance(r, dict) else None
+        return (f"Set the sender for \u201c{cname}\u201d to {a['from_email']}."
+                + (f" Heads up: {warn}" if warn else ""))
     if t == "set_campaign_status":
-        campaign_update(conn, {}, {"status": a["status"]}, a["campaign_id"])
-        return ((f"Activated \u201c{a['campaign_name']}\u201d \u2014 approved emails "
+        campaign_update(conn, {}, {"status": a["status"]}, cid)
+        return ((f"Activated \u201c{cname}\u201d \u2014 approved emails "
                  f"will send on the next worker run.") if a["status"] == "active"
-                else f"Paused \u201c{a['campaign_name']}\u201d.")
+                else f"Paused \u201c{cname}\u201d.")
     if t == "approve_and_send":
         # Approve every pending draft at its current revision/recipient, then send
         # live. The user confirmed this action, which stands in for per-item review.
-        cid = a["campaign_id"]
         msgs = models.list_messages(conn, campaign_id=cid, limit=100000)
         items = [{"id": m["id"], "expected_revision": m["revision"],
                   "expected_recipient": (m.get("email") or "").strip().lower()}
                  for m in msgs if m["status"] == "pending_approval"]
         if not items:
-            return (f"\u201c{a['campaign_name']}\u201d has no pending drafts to send "
+            return (f"\u201c{cname}\u201d has no pending drafts to send "
                     f"\u2014 draft some first.")
         _, r = campaign_approve_send(conn, {}, {"live": True, "items": items}, cid)
         held = len(r.get("held_review") or [])
         return (f"Approved and sent {r.get('sent', 0)} email"
                 f"{'s' if r.get('sent', 0) != 1 else ''} for "
-                f"\u201c{a['campaign_name']}\u201d."
+                f"\u201c{cname}\u201d."
                 + (f" {held} were held (changed since drafting)." if held else ""))
     if t == "suppress_address":
         suppressions_create(conn, {}, {"email": a["email"], "reason": "nova"})

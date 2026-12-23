@@ -4164,6 +4164,21 @@ class NovaActionValidationTest(unittest.TestCase):
         self.assertIsNone(self.v({"type": "delete_list", "list_id": 99}))
         self.assertIsNotNone(self.v({"type": "delete_list", "list_id": 3}))
 
+    def test_campaign_action_by_name_only_survives(self):
+        # A campaign created this turn isn't in the snapshot yet.
+        out = self.v({"type": "set_campaign_status",
+                      "campaign_name": "Warm Leads", "status": "active"})
+        self.assertIsNotNone(out)
+        self.assertEqual(out["campaign_name"], "Warm Leads")
+        self.assertNotIn("campaign_id", out)
+        self.assertEqual(out["status"], "active")
+
+    def test_set_campaign_from_needs_email(self):
+        self.assertIsNone(self.v({"type": "set_campaign_from",
+                                  "campaign_name": "X", "from_email": "nope"}))
+        self.assertIsNotNone(self.v({"type": "set_campaign_from",
+                                     "campaign_name": "X", "from_email": "a@b.com"}))
+
 
 if __name__ == "__main__":
     unittest.main()
