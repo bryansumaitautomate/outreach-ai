@@ -1651,6 +1651,10 @@ class AssistantApiTest(ServerTestBase):
         self.assertIn("Drafted 1 email", chat["messages"][-1]["content"])
 
     def test_nova_missing_step_overrides_false_success(self):
+        # No sequence step AND no contacts: Nova must not claim it made drafts.
+        # It now creates a starter step 1 (so the user isn't dead-ended) but
+        # still reports the truth — no drafts, no eligible recipients — and
+        # strips the model's false intent/steps. No draft messages are created.
         from unittest.mock import patch
         cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]
         path = "/api/assistant/threads"
@@ -1663,7 +1667,8 @@ class AssistantApiTest(ServerTestBase):
                                                   "text": "Generate drafts"})
         self.assertEqual(status, 200, chat)
         msg = chat["messages"][-1]
-        self.assertEqual(msg["content"], "No drafts created for “Warm Leads Outreach”. Create step 1 first.")
+        self.assertIn("no eligible recipients", msg["content"])
+        self.assertNotIn("Drafted", msg["content"])
         self.assertFalse(msg["intent"])
         self.assertFalse(msg["steps"])
         self.assertEqual(self.get(f"{path}/{chat['id']}")[1], chat)

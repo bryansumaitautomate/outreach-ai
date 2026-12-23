@@ -1019,13 +1019,30 @@ def _run_nova_action(conn, a):
             return f"Step {number} was already added to “{cname}”."
         return f"Created step {number} for “{cname}” with subject “{a['subject']}”."
     if t == "generate_drafts":
+        made_step = False
         if not models.get_campaign(conn, cid)["steps"]:
-            return f"No drafts created for “{cname}”. Create step 1 first."
+            # Don't dead-end the user: create a sensible starter step 1 so
+            # "create drafts" just works. With AI drafting on, the per-contact
+            # drafts are rewritten anyway; either way the user reviews before
+            # anything sends, and can edit the step afterward.
+            conn.execute(
+                "INSERT INTO sequence_steps (campaign_id,step_number,subject,body,wait_days) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(campaign_id,step_number) DO NOTHING",
+                (cid, 1, "Quick question, {{first_name}}",
+                 "Hi {{first_name}},\n\nI’ll keep this short — I came across "
+                 "{{company}} and wanted to reach out.\n\nWorth a quick chat?"
+                 "\n\n— {{sender_name}}", 0))
+            dbmod.safe_commit(conn)
+            made_step = True
         _, r = campaign_review(conn, {}, {"list_id": a.get("list_id")}, cid)
         if not r["drafted"] and not r["items"]:
-            return f"No drafts created for “{cname}”. No eligible new recipients."
+            return (f"{'Created a starter step 1, but ' if made_step else ''}"
+                    f"no drafts for “{cname}” — no eligible recipients "
+                    f"(add contacts or pick a list).")
         made = r.get("drafted", 0)
-        return (f"Drafted {made} email{'s' if made != 1 else ''} for "
+        verb = ("Created a starter step 1 (edit it anytime) and drafted"
+                if made_step else "Drafted")
+        return (f"{verb} {made} email{'s' if made != 1 else ''} for "
                 f"\u201c{cname}\u201d \u2014 waiting for your "
                 f"approval. Say “show drafts” to review them here." if made else
                 f"\u201c{cname}\u201d already has drafts for everyone "
