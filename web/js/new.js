@@ -1949,14 +1949,37 @@ function scheduleFieldsHtml(pfx, c) {
   const qs = c ? (c.quiet_start || "") : "20:00";
   const qe = c ? (c.quiet_end || "") : "08:00";
   const tz = (c && c.timezone) || browserZone();
+  const here = browserZone();
+  // "Auto-detect, but changeable": the select is pre-filled (detected zone for
+  // a new campaign, stored zone when editing) and a one-click chip applies the
+  // detected device zone whenever it differs — so correcting a UTC campaign is
+  // one tap, not a scroll through the whole IANA list.
+  const detectBtn = here && here !== tz
+    ? `<button type="button" class="btn sm" id="${pfx}_tzhere" style="margin-left:8px">Use my timezone (${esc(here)})</button>`
+    : "";
   return `
     <div class="w-field"><label class="w-label">Timezone</label>
-      <select id="${pfx}_tz">${tzOptions(tz)}</select>
-      <div class="w-hint">Quiet hours below are judged in this zone. Keep it set to where you are, or daytime sends can be held as if it were the middle of the night.</div></div>
+      <div class="w-row" style="gap:0"><select id="${pfx}_tz">${tzOptions(tz)}</select>${detectBtn}</div>
+      <div class="w-hint">Auto-detected from your device; change it if you want. Quiet hours below are judged in this zone, so if it's wrong, daytime sends can be held as if it were the middle of the night.</div></div>
     <div class="w-field" style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px;margin:0">
       <div><label class="w-label">Quiet from</label><select id="${pfx}_qs">${quietOptions(qs)}</select></div>
       <div><label class="w-label">Quiet until</label><select id="${pfx}_qe">${quietOptions(qe)}</select></div>
     </div>`;
+}
+// Wire the "Use my timezone" chip (call once after the dialog mounts). Sets the
+// select to the detected device zone; if that zone isn't already an <option>
+// (rare), add it first so the selection sticks.
+function wireScheduleFields(pfx) {
+  const btn = $(`#${pfx}_tzhere`), sel = $(`#${pfx}_tz`);
+  if (!btn || !sel) return;
+  btn.addEventListener("click", () => {
+    const here = browserZone();
+    if (![...sel.options].some((o) => o.value === here)) {
+      sel.insertBefore(new Option(here, here), sel.firstChild);
+    }
+    sel.value = here;
+    btn.style.display = "none";
+  });
 }
 // Read the scheduling fields back into an API body fragment. A quiet window
 // needs BOTH bounds, so: both set -> send them; both "— none —" -> send
@@ -2008,6 +2031,7 @@ function openNewCampaign(senders, domains) {
     <div class="modal-actions"><button class="btn" id="nc_cancel">Cancel</button>
       <button class="btn primary" id="nc_create">Create campaign</button></div>`);
   wireSenderField(senders, "nc_fromname");
+  wireScheduleFields("nc");
   $("#nc_cancel").addEventListener("click", closeModal);
   $("#nc_create").addEventListener("click", async () => {
     const name = $("#nc_name").value.trim();
@@ -2289,6 +2313,7 @@ NV.campaign = async (el, id) => {
       <div class="modal-actions"><button class="btn" id="ec_cancel">Cancel</button>
         <button class="btn primary" id="ec_save">Save changes</button></div>`);
     wireSenderField(senders, "ec_fromname");
+    wireScheduleFields("ec");
     $("#ec_cancel").addEventListener("click", closeModal);
     $("#ec_save").addEventListener("click", async () => {
       const name = $("#ec_name").value.trim();
