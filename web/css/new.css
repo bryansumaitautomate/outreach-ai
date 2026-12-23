@@ -1395,3 +1395,5 @@ body[data-ui="new"] #toasts { z-index: 1300; }
 @media (max-width: 640px) {
   body[data-ui="new"] .w-note-cta code { display: block; width: fit-content; max-width: 100%; margin: 4px 0; overflow-wrap: anywhere; }
 }
+/* Compact outcome chips inside the campaigns table (no bottom margin, tighter) */
+body[data-ui="new"] .w-table .w-chips { margin: 0; gap: 6px; }

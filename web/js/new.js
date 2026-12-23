@@ -1738,6 +1738,22 @@ function campaignStatusPill(s) {
   return '<span class="w-status neutral">Draft</span>';
 }
 
+// Compact per-campaign outcome chips for the list view. Shows what has
+// actually happened to this campaign's messages — sent / replied / bounced /
+// still needing review — skipping buckets that are zero. (There is no separate
+// "failed" state: a send error just leaves the message to retry next run.)
+function campaignOutcome(stats) {
+  const s = stats || {};
+  const parts = [];
+  const add = (n, cls, lbl) => { if (n) parts.push(`<span class="w-status ${cls}">${n} ${lbl}</span>`); };
+  add(s.sent || 0, "sent", LIVE ? "sent" : "sent (sim)");
+  add(s.replied || 0, "replied", "replied");
+  add(s.bounced || 0, "bounced", "bounced");
+  add((s.pending_approval || 0), "review", "to review");
+  add((s.scheduled || 0) + (s.approved || 0), "scheduled", "queued");
+  return parts.length ? `<div class="w-chips">${parts.join("")}</div>` : `<span class="w-faint">—</span>`;
+}
+
 NV.campaigns = async (el) => {
   const [cR, sndR] = await Promise.all([
     api("/api/campaigns").catch(() => ({ campaigns: [] })),
@@ -1745,6 +1761,7 @@ NV.campaigns = async (el) => {
   ]);
   const camps = cR.campaigns || [];
   const senders = sndR.senders || [];
+  const domains = sndR.domains || [];
 
   const head = `<div class="w-row"><div class="w-grow">${wHead("Campaigns", "Each campaign turns contacts into drafts you review before anything sends.")}</div>
     <button class="btn primary" id="cNew">New campaign</button></div>`;
@@ -1761,10 +1778,11 @@ NV.campaigns = async (el) => {
           <div class="w-li-sub">${esc(c.from_email || "no sender set")}</div></td>
         <td>${campaignStatusPill(c.status)}</td>
         <td>${c.message_count || 0}</td>
+        <td>${campaignOutcome(c.stats)}</td>
         <td style="text-align:right;color:var(--w-accent)">${(c.message_count || 0) === 0 ? "Create drafts →" : "Open →"}</td>
       </tr>`).join("");
     body = `<div class="w-panel w-panel-body flush"><table class="w-table">
-      <thead><tr><th>Campaign</th><th>Status</th><th>Drafts</th><th></th></tr></thead>
+      <thead><tr><th>Campaign</th><th>Status</th><th>Drafts</th><th>Outcome</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
       <div class="w-pager" id="campPager" hidden></div>`;
   }
@@ -1772,7 +1790,7 @@ NV.campaigns = async (el) => {
   el.innerHTML = wrap(head + body);
   wireRowLinks(el);
   pageTableRows(el.querySelector("tbody"), 25, $("#campPager"));
-  const open = () => openNewCampaign(senders);
+  const open = () => openNewCampaign(senders, domains);
   if ($("#cNew")) $("#cNew").addEventListener("click", open);
   if ($("#cNew2")) $("#cNew2").addEventListener("click", open);
 };
@@ -1849,9 +1867,15 @@ function senderBanner(c, senders, domains) {
   return "";
 }
 
-function openNewCampaign(senders) {
+function openNewCampaign(senders, domains) {
   const first = (senders || [])[0];
-  const fromEmail = first ? first.email : ((ME && ME.email) || "");
+  // Prefer a ready sender; otherwise default onto the member's own verified /
+  // connected SENDING DOMAIN — never their personal login address (that can't
+  // send and only confuses "it'll go from my personal email?"). Fall back to
+  // blank so the "set a sender" guidance shows instead of a bad default.
+  const dom = (domains || []).find((d) => d.verified || d.connected);
+  const fromEmail = first ? first.email
+    : (dom ? (dom.default_from || `hello@${dom.domain}`) : "");
   const fromName = (first && first.name) || (ME && ME.display_name) || "";
   openModal("New campaign", `
     <div class="w-field"><label class="w-label">Campaign name</label>

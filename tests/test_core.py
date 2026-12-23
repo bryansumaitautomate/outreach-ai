@@ -1082,6 +1082,20 @@ class ContactListTest(unittest.TestCase):
         self.assertEqual(body["drafted"], 0)
         self.assertEqual(body["items"], [])
 
+    def test_list_campaigns_reports_outcome_stats(self):
+        # list_campaigns exposes a per-status breakdown so the UI can show what
+        # happened to each campaign (sent / bounced / needs review …).
+        camp = models.create_campaign(self.conn, {"name": "c3", "status": "active"})
+        models.set_steps(self.conn, camp, [{"subject": "Hi", "body": "b"}])
+        for cid, status in ((self.c1, "sent"), (self.c2, "bounced")):
+            self.conn.execute(
+                "INSERT INTO messages (campaign_id,contact_id,step_number,subject,body,status) "
+                "VALUES (?,?,?,?,?,?)", (camp, cid, 1, "Hi", "b", status))
+        self.conn.commit()
+        row = next(c for c in models.list_campaigns(self.conn) if c["id"] == camp)
+        self.assertEqual(row["message_count"], 2)
+        self.assertEqual(row["stats"], {"sent": 1, "bounced": 1})
+
 
 class EnrichTest(unittest.TestCase):
     """Website enrichment: SSRF guard, HTML extraction, dedup/suggestions, and

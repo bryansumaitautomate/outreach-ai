@@ -455,6 +455,14 @@ def list_campaigns(conn) -> list[dict]:
         c["message_count"] = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE campaign_id=?", (c["id"],)
         ).fetchone()[0]
+        # Outcome breakdown so the campaigns list can show what happened
+        # (sent / replied / bounced / still-needs-review …) at a glance.
+        stats = {}
+        for r in conn.execute(
+                "SELECT status, COUNT(*) FROM messages WHERE campaign_id=? "
+                "GROUP BY status", (c["id"],)).fetchall():
+            stats[r[0]] = r[1]
+        c["stats"] = stats
     return out
 
 
