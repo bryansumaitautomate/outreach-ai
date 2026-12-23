@@ -115,17 +115,6 @@
       const X = fx | 0, Y = fy | 0, tx = fx - X, ty = fy - Y, i = Y * G + X;
       return (arr[i] * (1 - tx) + arr[i + 1] * tx) * (1 - ty) + (arr[i + G] * (1 - tx) + arr[i + G + 1] * tx) * ty;
     };
-    // Distance from a point to the nearest eye pill (0 inside).
-    const eyeDist = (x, y) => {
-      let best = 1e9;
-      for (const e of EYES) {
-        const r = EYE_W / 2, half = EYE_H / 2 - r;
-        const dy = Math.max(0, Math.abs(y - e.y) - half);
-        best = Math.min(best, Math.hypot(x - e.x, dy) - r);
-      }
-      return Math.max(0, best);
-    };
-
     function render(px) {
       if (cache.has(px)) return cache.get(px);
       if (!field) build();
@@ -152,9 +141,7 @@
         const gy = (sample(field.h, p.x, p.y + 2.5) - sample(field.h, p.x, p.y - 2.5)) / 5;
         const inv = 1 / Math.hypot(gx, gy, 1);
         const nx = -gx * inv, ny = -gy * inv, nz = inv, out = Math.hypot(nx, ny);
-        const ed = eyeDist(p.x, p.y);
-        if (ed < 1.2) continue;                         // the eyes sit in the fur
-        const loft = .42 + .58 * smooth(1, 13, ed);
+        const loft = 1;                                 // even coat; eyes sit on top
 
         // Combing: hairs follow the surface outward, a slow flow field, gravity.
         const flow = 2.3 * Math.sin(.052 * p.x + 1.1 * Math.sin(.047 * p.y)) + 1.3 * Math.sin(.066 * p.y - .031 * p.x);
@@ -171,8 +158,7 @@
         const diff = nx * LX + ny * LY + nz * LZ;
         const wrap = Math.min(1, Math.max(0, (diff + .62) / 1.62));
         const rim = .40 * (1 - smooth(.10, .8, nz)) * smooth(-.2, .8, nx * .66 - ny * .75);
-        const crease = .62 + .38 * smooth(0, 9, ed);    // shadowed around the eyes
-        const lit = (.21 + .47 * wrap * wrap + .2 * wrap + rim + (p.e - .5) * .18) * crease;
+        const lit = (.21 + .47 * wrap * wrap + .2 * wrap + rim + (p.e - .5) * .18);
 
         const grad = g.createLinearGradient(p.x, p.y, tx, ty);
         grad.addColorStop(0, ramp(lit * .56));

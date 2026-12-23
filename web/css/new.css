@@ -266,7 +266,7 @@ body[data-theme="dark"] .nova-mascot-bubble { background: #1b1e3a; color: #c9c0f
   background: radial-gradient(circle at 38% 30%, #a48bff, #5a38d8 62%, #2f178f);
   border-radius: 46% 46% 50% 50% / 40% 40% 60% 60%; transform: scale(.62);
 }
-.nova-face { overflow: visible; filter: drop-shadow(0 1.2px 1px rgba(22,8,80,.5)); }
+.nova-face { overflow: visible; }
 .nova-eyes {
   transform: translate(var(--nova-ex, 0px), var(--nova-ey, 0px));
   transition: transform .22s cubic-bezier(.22,.7,.3,1);
