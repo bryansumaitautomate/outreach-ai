@@ -169,6 +169,8 @@ body[data-ui="new"] textarea:focus-visible {
 }
 
 /* ---- sidebar ---- */
+/* The top bar is 56px here (52px in the legacy view). */
+body[data-ui="new"] .shell { min-height: calc(100dvh - 56px); }
 body[data-ui="new"] .sidenav {
   background: var(--w-panel);
   border-right: 1px solid var(--w-line);
@@ -178,8 +180,8 @@ body[data-ui="new"] .sidenav {
 /* Desktop: pin the sidebar so only the main content scrolls, not the nav. */
 @media (min-width: 761px) {
   body[data-ui="new"] .sidenav {
-    position: sticky; top: 52px; align-self: flex-start;
-    height: calc(100vh - 52px); overflow-y: auto; overflow-x: hidden;
+    position: sticky; top: 56px; align-self: flex-start;
+    height: calc(100vh - 56px); overflow-y: auto; overflow-x: hidden;
   }
 }
 body[data-ui="new"] .nav-item {
@@ -773,6 +775,8 @@ body[data-ui="new"] .main:has(> .nova-shell) { padding: 0; max-width: none; }
 .nova-chat > * { width: 100%; }
 .nova-chat > .btn { width: auto; margin: 16px; }
 .nova-stream {
+  /* positioned, so the hidden status labels inside scroll with it instead of stretching the page */
+  position: relative;
   flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere;
   padding: 32px max(20px, (100% - 720px)/2);
   display: flex; flex-direction: column; gap: 26px;
@@ -1235,7 +1239,7 @@ body[data-ui="new"] .nova-wicon {
 body[data-ui="new"] .nova-wicon:hover { background: var(--w-line-2); color: var(--w-ink); }
 body[data-ui="new"] .nova-wicon .ic { width: 17px; height: 17px; }
 body[data-ui="new"] .nova-wstream {
-  flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+  position: relative; flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
   background: var(--w-bg);
 }
 @media (prefers-reduced-motion: reduce) {
