@@ -846,6 +846,24 @@ def enrich_key_delete(conn, params, body):
     return 200, {"ok": True, "configured": False}
 
 
+def _resolve_list(conn, a):
+    """Find the target list by id, else by name. Resolving by name lets an
+    add_to_list land on a list created earlier in the same turn (whose id wasn't
+    in the snapshot). Returns the list row or None."""
+    lid = a.get("list_id")
+    if isinstance(lid, int):
+        found = models.get_contact_list(conn, lid)
+        if found:
+            return found
+    name = (a.get("list_name") or "").strip().lower()
+    if name:
+        matches = [l for l in models.list_contact_lists(conn)
+                   if (l.get("name") or "").strip().lower() == name]
+        if matches:
+            return max(matches, key=lambda l: l["id"])   # newest with that name
+    return None
+
+
 def _run_nova_action(conn, a):
     """Carry out ONE Nova action server-side, in the acting member's scope, and
     return a short human note of what happened. Covers both the plain writes and
@@ -861,6 +879,11 @@ def _run_nova_action(conn, a):
         models.delete_contact_list(conn, a["list_id"])
         return f"Deleted the list \u201c{a['list_name']}\u201d."
     if t == "add_to_list":
+        lst = _resolve_list(conn, a)
+        if not lst:
+            return (f"I couldn't find a list called \u201c{a.get('list_name') or ''}\u201d "
+                    f"to add contacts to \u2014 nothing was added.")
+        lid, name = lst["id"], lst.get("name") or a.get("list_name") or ""
         if a.get("all"):
             ids = [c["id"] for c in models.list_contacts(conn, limit=100000)]
         elif a.get("company_id"):
@@ -868,11 +891,19 @@ def _run_nova_action(conn, a):
                 conn, company_id=a["company_id"], limit=100000)]
         else:
             ids = a.get("contact_ids") or []
-        added = models.add_contacts_to_list(conn, a["list_id"], ids) if ids else 0
-        return (f"Added {added} contact{'s' if added != 1 else ''} to "
-                f"\u201c{a['list_name']}\u201d." if added else
-                f"No new contacts to add to \u201c{a['list_name']}\u201d "
-                f"(they were already on it, or none matched).")
+        added = models.add_contacts_to_list(conn, lid, ids) if ids else 0
+        total = len(models.contact_ids_in_list(conn, lid))   # verified read-back
+        if added:
+            return (f"Added {added} contact{'s' if added != 1 else ''} to "
+                    f"\u201c{name}\u201d \u2014 it now has {total}.")
+        if not ids:
+            return (f"No contacts matched, so \u201c{name}\u201d is unchanged "
+                    f"(it has {total}).")
+        return (f"Those contacts were already on \u201c{name}\u201d \u2014 "
+                f"it still has {total}.")
+    if t == "remove_from_list":
+        models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
+        return f"Removed that contact from \u201c{a['list_name']}\u201d."
     if t == "remove_from_list":
         models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
         return f"Removed that contact from \u201c{a['list_name']}\u201d."
@@ -1010,6 +1041,12 @@ def assistant_threads(conn, user_id, method, thread_id, body):
     # Nova carries out its actions itself (it asks in chat before anything
     # destructive/outbound). Only navigation comes back as a UI link.
     notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
+    if result.get("dropped"):
+        # Some step the model planned didn't validate (bad/invented id). Say so,
+        # so Nova's own wording can't claim an action that never happened.
+        notes.append("I couldn't carry out one of the steps I planned (it "
+                     "referenced something I couldn't find) \u2014 tell me the "
+                     "exact name and I'll redo it.")
     reply = result.get("reply") or "…"
     if notes:
         reply = (reply + "\n\n" + "\n".join("\u2022 " + n for n in notes)).strip()

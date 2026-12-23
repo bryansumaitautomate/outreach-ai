@@ -1516,6 +1516,43 @@ class AssistantApiTest(ServerTestBase):
             self.assertEqual(chat["messages"][1]["actions"], [])
             self.assertIn("Deleted the list", chat["messages"][1]["content"])
 
+    def test_create_list_then_add_contacts_same_turn(self):
+        # Regression: Nova made the list but "added" no contacts because the
+        # add_to_list referenced the brand-new list's id (absent from the
+        # snapshot) and was dropped. Now it resolves the list by name and the
+        # contact actually lands — and the note reports the verified count.
+        from unittest.mock import patch
+        self.post("/api/contacts", {"first_name": "Dana", "email": "dana@acme.com"})
+        path = "/api/assistant/threads"
+        actions = [{"type": "create_list", "name": "Leads"},
+                   {"type": "add_to_list", "list_name": "Leads", "all": True}]
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.assistant.respond", return_value={
+                    "reply": "On it.", "actions": actions, "dropped": 0}):
+            status, chat, _, _ = self.post(
+                path, {"workspace": "member@example.com",
+                       "text": "make a Leads folder and add everyone"})
+            self.assertEqual(status, 200, chat)
+        content = chat["messages"][1]["content"]
+        self.assertIn("Created the list", content)
+        self.assertIn("Added 1 contact", content)
+        self.assertIn("now has 1", content)
+        # And the membership really persisted.
+        lid = next(l["id"] for l in self.get("/api/lists")[1]["lists"]
+                   if l["name"] == "Leads")
+        members = self.get(f"/api/contacts?list_id={lid}")[1]["contacts"]
+        self.assertEqual([c["email"] for c in members], ["dana@acme.com"])
+
+    def test_dropped_action_is_surfaced(self):
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.assistant.respond", return_value={
+                    "reply": "All set!", "actions": [], "dropped": 1}):
+            _, chat, _, _ = self.post(
+                path, {"workspace": "member@example.com", "text": "do a thing"})
+        self.assertIn("couldn't carry out one of the steps", chat["messages"][1]["content"])
+
     def test_requires_ai_key(self):
         status, body, _, _ = self.post(
             "/api/assistant/chat", {"messages": [{"role": "user", "content": "hi"}]})

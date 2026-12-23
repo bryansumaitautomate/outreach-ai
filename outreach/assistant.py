@@ -78,10 +78,14 @@ _SYSTEM = (
     "action (add_to_list with \"all\":true or \"company_id\"; approve_and_send for a "
     "whole campaign) — one \"yes\" then does all of it, even thousands.\n"
     "- Only use actions from the allowed list, and only with real ids/names from the "
-    "workspace snapshot. Never invent an id.\n\n"
+    "workspace snapshot. Never invent an id.\n"
+    "- The app runs each action and appends the REAL result (with exact counts) to "
+    "your reply. So never state a number you haven't verified — don't say \"added 20 "
+    "contacts\"; say \"adding them to the list\" and let the result line report the "
+    "count. Only claim something is done if you included the action for it.\n\n"
     "ALLOWED ACTIONS (each an object in the \"actions\" array). Use real ids/names "
-    "from the snapshot; never invent an id. You may chain several in one reply "
-    "(e.g. create a list, then add contacts to it):\n"
+    "from the snapshot; never invent an id. You may chain several in one reply, in "
+    "order (e.g. create a list, THEN add contacts to it):\n"
     "  Lists:\n"
     '  {"type":"create_list","name":"<list name>"}\n'
     '  {"type":"rename_list","list_id":<int>,"name":"<new name>"}\n'
@@ -89,6 +93,9 @@ _SYSTEM = (
     '  {"type":"add_to_list","list_id":<int>,"list_name":"<name>","contact_ids":[<ids>]}\n'
     "     — instead of contact_ids you may pass \"all\":true (every contact) or "
     "\"company_id\":<int> (everyone at that company).\n"
+    "     — if you are adding to a list you CREATE in this same reply, its id does "
+    "not exist yet: OMIT list_id and pass only list_name (the exact name you used in "
+    "create_list), and put create_list BEFORE add_to_list.\n"
     '  {"type":"remove_from_list","list_id":<int>,"list_name":"<name>","contact_id":<int>}\n'
     "  Contacts:\n"
     '  {"type":"create_contact","first_name":"<name>","last_name":"<name>","email":"<addr>","company_id":<int or omit>}\n'
@@ -219,11 +226,17 @@ def _valid_action(a, snapshot: dict):
         match = _find(lists, "id", lid) if isinstance(lid, int) else None
         return {"type": t, "list_id": lid, "list_name": match["name"]} if match else None
     if t == "add_to_list":
+        # Accept a list by id (from the snapshot) OR by name — the latter lets
+        # Nova add to a list it created earlier in the SAME turn, whose id isn't
+        # in the snapshot yet. The name is resolved at execution time.
         lid = a.get("list_id")
         match = _find(lists, "id", lid) if isinstance(lid, int) else None
-        if not match:
+        name = str(a.get("list_name") or "").strip()
+        if not match and not name:
             return None
-        out = {"type": t, "list_id": lid, "list_name": match["name"]}
+        out = {"type": t, "list_name": (match["name"] if match else name)[:120]}
+        if match:
+            out["list_id"] = lid
         if a.get("all") is True:
             out["all"] = True
             return out
@@ -334,12 +347,17 @@ def respond(conn, messages: list, client=None, snapshot_fn=None) -> dict:
     intent = str(raw.get("intent") or "").strip()[:200]
     steps = [str(s).strip()[:160] for s in (raw.get("steps") or [])
              if str(s).strip()][:6]
-    actions = []
-    for a in (raw.get("actions") or [])[:6]:
+    actions, dropped = [], 0
+    for a in (raw.get("actions") or [])[:8]:
         cleaned = _valid_action(a, snapshot)
         if cleaned:
             actions.append(cleaned)
+        elif isinstance(a, dict) and a.get("type"):
+            # The model asked for something we couldn't validate (bad/invented id,
+            # etc). Count it so the caller can tell the user instead of letting
+            # Nova's prose claim it was done.
+            dropped += 1
     if not reply and not actions:
         reply = "Sorry — I didn't catch that. Could you rephrase?"
     return {"persona": PERSONA, "intent": intent, "steps": steps,
-            "reply": reply, "actions": actions}
+            "reply": reply, "actions": actions, "dropped": dropped}

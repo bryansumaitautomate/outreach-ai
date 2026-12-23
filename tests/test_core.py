@@ -4131,5 +4131,39 @@ class ProviderSendPathTest(unittest.TestCase):
         self.assertEqual(captured["mid"], 7)
 
 
+class NovaActionValidationTest(unittest.TestCase):
+    """Nova's action validator — IDs are checked against the snapshot, but a list
+    can also be referenced by name so a just-created list works in the same turn."""
+
+    SNAP = {"campaigns": [{"id": 5, "name": "C"}], "lists": [{"id": 3, "name": "L"}],
+            "people": [{"id": 7, "name": "P"}], "company_list": [{"id": 9, "name": "Co"}]}
+
+    def v(self, a):
+        from outreach import assistant
+        return assistant._valid_action(a, self.SNAP)
+
+    def test_add_to_list_by_name_only_survives(self):
+        # A list created earlier in the same turn isn't in the snapshot yet, so
+        # add_to_list must be accepted on list_name alone (no list_id).
+        out = self.v({"type": "add_to_list", "list_name": "Fresh Leads", "all": True})
+        self.assertIsNotNone(out)
+        self.assertEqual(out["list_name"], "Fresh Leads")
+        self.assertNotIn("list_id", out)
+        self.assertTrue(out["all"])
+
+    def test_add_to_list_by_known_id(self):
+        out = self.v({"type": "add_to_list", "list_id": 3, "contact_ids": [7, 8]})
+        self.assertEqual(out["list_id"], 3)
+        self.assertEqual(out["list_name"], "L")
+        self.assertEqual(out["contact_ids"], [7, 8])
+
+    def test_add_to_list_with_neither_id_nor_name_rejected(self):
+        self.assertIsNone(self.v({"type": "add_to_list", "all": True}))
+
+    def test_delete_list_still_needs_known_id(self):
+        self.assertIsNone(self.v({"type": "delete_list", "list_id": 99}))
+        self.assertIsNotNone(self.v({"type": "delete_list", "list_id": 3}))
+
+
 if __name__ == "__main__":
     unittest.main()
