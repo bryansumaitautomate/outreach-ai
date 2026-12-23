@@ -721,6 +721,200 @@ NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
    sends email and never bypasses review — drafts land in the Review queue.
    Only navigation actions reach the UI, as links.
    ===================================================================== */
+function wireNovaVoice(input) {
+  if (!input) return;
+  const mic = document.createElement("button");
+  mic.type = "button";
+  mic.className = "nova-mic";
+  mic.title = "Record voice";
+  mic.setAttribute("aria-label", mic.title);
+  mic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>';
+  input.after(mic);
+  mic.onclick = () => {
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
+      return toast("Recording needs a supported browser on HTTPS or localhost.", "bad");
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const dialog = document.createElement("dialog");
+    dialog.className = "nova-voice";
+    dialog.setAttribute("aria-label", "Voice recorder");
+    dialog.innerHTML = `<h3>Voice recorder</h3>
+      <p class="w-hint">Audio stays in this browser until you download it or close this recorder.</p>
+      ${Speech ? '<label><input type="checkbox" checked> Transcribe with browser speech recognition</label><p class="w-hint">Your browser may send audio to its speech service. Only text you send goes to Nova.</p>' : '<p class="w-hint">This browser supports recording only. Use keyboard dictation for text.</p>'}
+      <div class="w-row"><button class="btn primary" data-record>Start recording</button>
+        <span data-time>0:00</span></div>
+      <p role="status"></p>
+      <audio controls hidden></audio><a class="w-link" hidden>Download recording</a>
+      <textarea rows="4" hidden aria-label="Voice transcript" maxlength="4000"></textarea>
+      <div class="modal-actions"><button class="btn" data-close>Close</button>
+        <button class="btn primary" data-use hidden>Insert text</button></div>`;
+    document.body.appendChild(dialog);
+    const find = s => dialog.querySelector(s);
+    const record = find("[data-record]"), audio = find("audio"), download = find("a");
+    const transcript = find("textarea"), use = find("[data-use]"), status = find("[role=status]");
+    let stream, recorder, recognition, timer, url;
+    const chunks = [];
+    const endTracks = () => stream?.getTracks().forEach(t => t.stop());
+    function stop() {
+      clearInterval(timer);
+      if (recorder?.state === "recording") recorder.stop();
+      recognition?.stop();
+      endTracks();
+    }
+    const close = () => dialog.close();
+    dialog.onclose = () => {
+      stop();
+      if (url) URL.revokeObjectURL(url);
+      window.removeEventListener("hashchange", close);
+      window.removeEventListener("pagehide", close);
+      dialog.remove();
+    };
+    window.addEventListener("hashchange", close);
+    window.addEventListener("pagehide", close);
+    find("[data-close]").onclick = close;
+    use.onclick = () => {
+      const text = [input.value.trim(), transcript.value.trim()].filter(Boolean).join(" ");
+      if (text.length > 4000) { status.textContent = "Shorten the transcript to fit 4,000 characters."; return; }
+      input.value = text;
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+      close(); input.focus();
+    };
+    record.onclick = async () => {
+      if (recorder?.state === "recording") { stop(); return; }
+      record.disabled = true;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({audio: true});
+        if (!dialog.open) { endTracks(); return; }
+        recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+        recorder.onstop = () => {
+          clearInterval(timer); endTracks();
+          if (!dialog.open) return;
+          record.hidden = true;
+          if (!chunks.length) { status.textContent = "No audio captured. Reopen the recorder to retry."; return; }
+          const type = recorder.mimeType || chunks[0].type;
+          url = URL.createObjectURL(new Blob(chunks, {type}));
+          audio.src = download.href = url;
+          download.download = "nova-voice." + (type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm");
+          audio.hidden = download.hidden = false;
+          if (recognition) transcript.hidden = use.hidden = false;
+        };
+        recorder.start();
+        record.disabled = false;
+        record.textContent = "Stop recording";
+        const start = Date.now();
+        timer = setInterval(() => {
+          const seconds = Math.floor((Date.now() - start) / 1000);
+          find("[data-time]").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+        }, 500);
+        const check = find("input");
+        if (check) check.disabled = true;
+        if (check?.checked) {
+          try {
+            recognition = new Speech();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            recognition.lang = navigator.language;
+            recognition.onresult = e => {
+              if (transcript.dataset.edited) return;
+              transcript.value = Array.from(e.results, r => r[0].transcript).join(" ");
+              transcript.hidden = false;
+            };
+            transcript.oninput = () => { transcript.dataset.edited = "yes"; };
+            recognition.onerror = () => { status.textContent = "Speech recognition stopped. Your recording is separate."; };
+            recognition.start();
+          } catch { status.textContent = "Transcription unavailable. Recording audio only."; }
+        }
+      } catch {
+        endTracks(); record.disabled = false;
+        status.textContent = "Could not start recording. Check microphone access and try again.";
+      }
+    };
+    dialog.showModal();
+  };
+}
+
+function novaProfileOptions(ai) {
+  const profiles = ai.profiles?.length ? ai.profiles : [ai];
+  return profiles.map(p => `<option value="${p.id || ""}" ${p.active ? "selected" : ""}>${esc(p.provider)} · ${esc(p.model)} · …${esc(p.hint)}</option>`).join("");
+}
+function novaUsage(u) {
+  return `${u?.requests || 0} requests · ${Number(u?.tokens || 0).toLocaleString()} tokens${u?.unreported ? " (partial)" : ""}`;
+}
+async function refreshNovaModels() {
+  const bars = $$(".nova-models");
+  if (!bars.length) return;
+  try {
+    const ai = await api("/api/ai/key");
+    const settings = document.getElementById("aiSetupPanel");
+    const active = ai.profiles?.find(p => p.active);
+    if (settings && active && settings.dataset.profile !== String(active.id)) {
+      settings.outerHTML = aiSetupPanelHtml(ai);
+      const panel = document.getElementById("aiSetupPanel");
+      wireAiSetup(panel, ai, () => NV.settings(document.getElementById("main")));
+    }
+    for (const bar of bars) {
+      if (!ai.configured) { bar.hidden = true; continue; }
+      bar.hidden = false;
+      const counts = ai.usage?.find(u => u.provider === ai.provider && u.model === ai.model);
+      bar.innerHTML = `<select aria-label="Active AI profile">${novaProfileOptions(ai)}</select>
+        <span title="All-time usage for this provider and model. Partial totals exclude missing token counts.">${novaUsage(counts)}</span>`;
+      const picker = bar.querySelector("select");
+      picker.disabled = (ai.profiles?.length || 0) < 2;
+      picker.onchange = async () => {
+        picker.disabled = true;
+        try {
+          await api("/api/ai/key", {method: "PUT", body: {profile_id: Number(picker.value)}});
+          toast("Model switched for Nova and drafting", "ok");
+        } catch (err) { toast(err.message, "bad"); }
+        await refreshNovaModels();
+      };
+    }
+  } catch { bars.forEach(bar => bar.hidden = true); }
+}
+
+async function openNovaMemory() {
+  const path = "/api/assistant/memory";
+  try {
+    const memory = await api(path);
+    if (memory.workspace !== ME.workspace) return toast("Workspace changed. Reload to continue.", "bad");
+    openModal("Nova memory", `
+      <p class="w-hint">Only you can manage these notes in this workspace. They go to your AI provider with each chat. Keep passwords and keys out.</p>
+      <p class="w-hint">In chat, say “Remember that I prefer short emails” or “Show my memories”. Removing a note leaves existing conversations intact.</p>
+      <form id="novaMemoryForm">
+        <div id="novaNotes"></div>
+        <button type="button" class="btn sm" id="novaAddNote">＋ Add note</button>
+        <div class="modal-actions"><button type="button" class="btn" id="novaCancel">Cancel</button>
+          <button class="btn primary" type="submit">Save changes</button></div>
+      </form>`);
+    const form = $("#novaMemoryForm"), list = $("#novaNotes"), add = $("#novaAddNote");
+    function addNote(value) {
+      const row = document.createElement("div");
+      row.className = "nova-note";
+      row.innerHTML = '<textarea maxlength="300" rows="2" aria-label="Memory" required placeholder="Use short subject lines"></textarea><button type="button" class="btn sm danger">Remove</button>';
+      row.querySelector("textarea").value = value;
+      row.querySelector("button").onclick = () => { row.remove(); add.disabled = false; };
+      list.appendChild(row);
+      add.disabled = list.children.length >= 20;
+      return row.querySelector("textarea");
+    }
+    memory.notes.forEach(addNote);
+    if (!memory.notes.length) addNote("").focus();
+    add.onclick = () => addNote("").focus();
+    $("#novaCancel").onclick = closeModal;
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const notes = Array.from(list.querySelectorAll("textarea"), el => el.value.trim());
+      e.submitter.disabled = true;
+      try {
+        await api(path, { method: "PUT", body: { ...memory, notes } });
+        if (form.isConnected) closeModal();
+        toast("Memory updated");
+      } catch (err) { toast(err.message, "bad"); }
+      finally { e.submitter.disabled = false; }
+    };
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 NV.assistant = async (el) => {
   const path = "/api/assistant/threads";
   const workspace = ME.workspace;
@@ -743,6 +937,7 @@ NV.assistant = async (el) => {
       <header class="nova-bar">
         <button class="btn sm" id="novaToggle" aria-controls="novaHistory">History</button>
         <strong id="novaTitle">Nova</strong>
+        <button type="button" class="btn sm" id="novaMemory">Memory</button>
         <details class="nova-options" hidden>
           <summary class="btn sm" aria-label="Chat options">•••</summary>
           <div>
@@ -752,6 +947,7 @@ NV.assistant = async (el) => {
         </details>
         <button class="btn sm" id="novaPlus" aria-label="New chat">＋</button>
       </header>
+      <div class="nova-models" hidden></div>
       <div class="nova-stream" id="novaStream" role="log" aria-label="Conversation">Loading chats…</div>
       ${AI_DRAFTING ? `<form class="nova-input" id="novaForm" autocomplete="off">
         <textarea rows="1" maxlength="4000" id="novaText" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
@@ -759,13 +955,14 @@ NV.assistant = async (el) => {
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
         </button>
       </form>
-      <p class="nova-foot">Shift + Enter for a new line · Nova acts on its own, but asks before deleting or sending.</p>`
+      <p class="nova-foot">Review your message before sending. Shift + Enter adds a line.</p>`
       : '<a class="btn primary" href="#/settings">Connect your AI key to chat with Nova</a>'}
     </div></section>`;
 
   const shell = $(".nova-shell", el);
   const find = sel => $(sel, shell);
   const stream = find("#novaStream"), input = find("#novaText");
+  wireNovaVoice(input);
   const search = find("#novaSearch"), toggle = find("#novaToggle");
   const scroll = () => { stream.scrollTop = stream.scrollHeight; };
   const compact = () => window.matchMedia?.("(max-width: 940px)").matches;
@@ -773,6 +970,8 @@ NV.assistant = async (el) => {
     find("#novaHistory").hidden = !open;
     toggle.setAttribute("aria-expanded", String(open));
   }
+  refreshNovaModels();
+  find("#novaMemory").onclick = openNovaMemory;
   historyOpen(!compact());
   toggle.onclick = () => historyOpen(find("#novaHistory").hidden);
   const options = find(".nova-options");
@@ -931,7 +1130,7 @@ NV.assistant = async (el) => {
       paintAll();
       toast(e.message, "bad");
     } finally {
-      lock(false);
+      lock(false); refreshNovaModels();
       if (shell.isConnected) input.focus();
     }
   }
@@ -1007,19 +1206,22 @@ function aiSetupPanelHtml(ai) {
   const modelOpts = (typeof aiModelOptions === "function") ? aiModelOptions(aiProv, aiModel) : `<option value="${esc(aiModel)}">${esc(aiModel)}</option>`;
   const inList = (typeof AI_MODELS !== "undefined" && (AI_MODELS[aiProv] || []).includes(aiModel));
   return `
-    <div class="w-panel">
-      <div class="w-panel-head"><h2>AI drafting &amp; model</h2>
-        <span class="w-faint">Your key powers Nova and AI email drafts</span></div>
+    <div class="w-panel" id="aiSetupPanel" data-profile="${ai.profiles?.find(p => p.active)?.id || ""}">
+      <div class="w-panel-head"><h2>AI profiles</h2>
+        <a class="btn sm" href="#/assistant">${wic("spark")} Chat with Nova</a></div>
       <div class="w-panel-body">
-        <p class="w-muted" style="margin:0 0 14px">
-          Bring your own API key (a free provider works). It powers Nova and
-          first-draft emails. Drafts still go through review — AI never sends.</p>
+        <p class="w-muted" style="margin:0 0 14px">Nova and AI drafts share the active profile. Add a profile to keep another model or key.</p>
         ${!ai.available ? `
           <div class="w-note warn">${wic("send")}<div>Key storage isn’t configured on this server yet.
             Ask the operator to set an encryption key (<code>OUTREACH_CRED_KEY</code>).</div></div>`
         : `
-          ${ai.configured ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>Configured —
-            <strong>${esc(provLabel(aiProv))}</strong>, key ending <code>…${esc(ai.hint || "")}</code>, model <code>${esc(aiModel)}</code>.</div></div>` : ""}
+          ${ai.profiles?.length > 1 ? `<div class="w-field"><label class="w-label" for="ai_profile">Active profile</label>
+            <select id="ai_profile">${novaProfileOptions(ai)}</select></div>` : ""}
+          ${ai.usage?.length ? `<details class="nova-usage"><summary>Usage · ${ai.usage.reduce((sum,u) => sum + Number(u.requests), 0)} requests</summary>
+            ${ai.usage.map(u => `<p>${esc(u.provider)} · ${esc(u.model)}<br>${novaUsage(u)}</p>`).join("")}
+            <p>All-time model requests including retries. Token totals include only reported counts.</p></details>` : ""}
+          ${ai.configured && !(ai.profiles?.length > 1) ? `<div class="w-note ok" style="margin-bottom:14px">${wic("check")}<div>
+            <strong>${esc(aiProv)}</strong> · ${esc(aiModel)} · …${esc(ai.hint || "")}</div></div>` : ""}
           <div class="w-grid2">
             <div class="w-field"><label class="w-label" for="ai_provider">Provider</label>
               <select id="ai_provider">${provOpts}</select></div>
@@ -1031,11 +1233,12 @@ function aiSetupPanelHtml(ai) {
                 <button type="button" class="w-link" id="ai_load_models">↻ Load available models</button>
                 <span class="w-faint" id="ai_models_msg"></span></div></div>
           </div>
-          <div class="w-field"><label class="w-label" for="ai_key">${ai.configured ? "Replace API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
-            <input type="password" id="ai_key" autocomplete="new-password" placeholder="${ai.configured ? "leave blank to keep the current key" : "sk-… your provider key"}">
+          <div class="w-field"><label class="w-label" for="ai_key">${ai.configured ? "API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
+            <input type="password" id="ai_key" autocomplete="new-password" placeholder="${ai.configured ? "Leave blank to reuse this key" : "sk-… your provider key"}">
             <p class="w-hint" id="ai_hint"></p></div>
-          <div class="w-row">
-            <button class="btn primary" id="ai_save">${ai.configured ? "Save changes" : "Save key"}</button>
+          <div class="w-row" style="flex-wrap:wrap">
+            ${ai.configured ? `<button class="btn primary" id="ai_add">Add profile</button>` : ""}
+            <button class="btn ${ai.configured ? "" : "primary"}" id="ai_save">${ai.configured ? "Update active" : "Save key"}</button>
             ${ai.configured ? `<button class="btn danger" id="ai_remove">Remove key</button>` : ""}
           </div>`}
       </div>
@@ -1087,8 +1290,13 @@ function wireAiSetup(el, ai, rerender) {
     } catch (e) { if (msg) msg.textContent = e.message; }
   }
   if ($("#ai_load_models")) $("#ai_load_models").addEventListener("click", () => loadModels(false));
-  if (ai.configured) loadModels(true);
-  if ($("#ai_save")) $("#ai_save").addEventListener("click", async () => {
+  if ($("#ai_profile")) $("#ai_profile").onchange = async e => {
+    try {
+      await api("/api/ai/key", {method: "PUT", body: {profile_id: Number(e.target.value)}});
+      refreshNovaModels(); rerender();
+    } catch (err) { toast(err.message, "bad"); rerender(); }
+  };
+  async function saveProfile(add) {
     const key = ($("#ai_key") && $("#ai_key").value.trim()) || "";
     const model = chosenModel();
     const provider = ($("#ai_provider") && $("#ai_provider").value) || "anthropic";
@@ -1096,18 +1304,20 @@ function wireAiSetup(el, ai, rerender) {
     if ($("#ai_model_select") && $("#ai_model_select").value === "__custom__" && !model)
       return toast("Type a model id, or pick one from the list", "bad");
     try {
-      await api("/api/ai/key", { method: "PUT", body: { api_key: key || undefined, model: model || undefined, provider } });
+      await api("/api/ai/key", { method: "PUT", body: { add, api_key: key || undefined, model: model || undefined, provider } });
       if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI settings saved", "ok"); rerender();
+      toast("AI settings saved", "ok"); refreshNovaModels(); rerender();
     } catch (e) { toast(e.message, "bad"); }
-  });
+  }
+  if ($("#ai_save")) $("#ai_save").onclick = () => saveProfile(false);
+  if ($("#ai_add")) $("#ai_add").onclick = () => saveProfile(true);
   if ($("#ai_remove")) $("#ai_remove").addEventListener("click", async () => {
-    if (!(await confirmDialog("Remove your saved AI key? AI drafting and Nova turn off for your account; your campaigns and template drafts are unaffected.",
+    if (!(await confirmDialog("Remove the active profile and its saved key? Another saved profile will become active if available.",
       { title: "Remove AI key", confirmLabel: "Remove", danger: true }))) return;
     try {
       await api("/api/ai/key", { method: "DELETE" });
       if (typeof refreshAiStatus === "function") await refreshAiStatus();
-      toast("AI key removed", "ok"); rerender();
+      toast("AI key removed", "ok"); refreshNovaModels(); rerender();
     } catch (e) { toast(e.message, "bad"); }
   });
 }
@@ -1130,7 +1340,9 @@ NV.settings = async (el) => {
     `<option value="${p}"${p === enrProv ? " selected" : ""}>${esc(enrLabel(p))}</option>`).join("");
   const enrKeyUrl = (enrMeta[enrProv] && enrMeta[enrProv].key_url) || "https://hunter.io/api-keys";
   el.innerHTML = wrap(`
-    ${wHead("Settings", "Your workspace preferences.")}
+    ${wHead("Settings", "Manage AI models, appearance and workspace tools.")}
+
+    ${aiSetupPanelHtml(ai)}
 
     <div class="w-panel">
       <div class="w-panel-head"><h2>Appearance</h2></div>
@@ -1141,22 +1353,9 @@ NV.settings = async (el) => {
           <button data-theme-set="dark">Dark</button>
           <button data-theme-set="system">System</button>
         </div>
-        <p class="w-hint" style="margin-bottom:0">Choose light or dark, or follow your device. Remembered for your account.</p>
+        <p class="w-hint" style="margin-bottom:0">System follows your device’s appearance.</p>
       </div>
     </div>
-
-    <div class="w-panel">
-      <div class="w-panel-head"><h2>Nova &amp; AI</h2>
-        <span class="w-faint">Your flagship AI assistant and drafting key</span></div>
-      <div class="w-panel-body" style="padding-bottom:4px">
-        <a class="w-tool" href="#/assistant" style="margin-bottom:12px">${wic("spark", "w-tool-ic")}
-          <span class="w-tool-txt"><span class="w-tool-t">Chat with Nova</span>
-            <span class="w-tool-s">Your AI assistant — it runs actions itself and asks before anything destructive</span></span>
-          <span class="w-tool-go">${wic("chevron", "w-tool-arrow")}</span></a>
-      </div>
-    </div>
-
-    ${aiSetupPanelHtml(ai)}
 
     <div class="w-panel">
       <div class="w-panel-head"><h2>People enrichment</h2></div>
@@ -1173,8 +1372,8 @@ NV.settings = async (el) => {
             <strong>${esc(enrLabel(enrProv))}</strong>, key ending <code>…${esc(enr.hint || "")}</code>.</div></div>` : ""}
           <div class="w-field"><label class="w-label" for="enr_provider">Provider</label>
             <select id="enr_provider">${enrOpts}</select></div>
-          <div class="w-field"><label class="w-label" for="enr_key">${enr.configured ? "Replace API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
-            <input type="password" id="enr_key" autocomplete="new-password" placeholder="${enr.configured ? "leave blank to keep the current key" : "your provider API key"}">
+          <div class="w-field"><label class="w-label" for="enr_key">${enr.configured ? "API key <span class=\"w-faint\">optional</span>" : "API key"}</label>
+            <input type="password" id="enr_key" autocomplete="new-password" placeholder="${enr.configured ? "Leave blank to reuse this key" : "your provider API key"}">
             <p class="w-hint" id="enr_hint">Get a key from <a href="${esc(enrKeyUrl)}" target="_blank" rel="noopener noreferrer">${esc(enrLabel(enrProv))} ↗</a> — a free tier is available. Only the company domain and your key are sent; never your own details.</p></div>
           <div class="w-note warn" style="margin-bottom:14px">${wic("review")}<div>You’re responsible for a lawful basis to contact enriched people (e.g. GDPR / CAN-SPAM) and for honoring opt-outs. Suppressed addresses are never emailed.</div></div>
           <div class="w-row">
@@ -1639,12 +1838,12 @@ function fromReady(senders, domains, fromEmail) {
 function senderBanner(c, senders, domains) {
   if (!c.from_email) {
     return `<div class="w-note bad w-note-cta" style="margin-bottom:18px">${wic("send")}
-      <div><strong>No From address set.</strong> Choose who this campaign sends as before you activate it.</div>
+      <div><strong>No From address set.</strong> You can draft now. Choose a sender before sending.</div>
       <button class="btn sm" id="cgSetFrom">Set sender</button></div>`;
   }
   if (!fromReady(senders, domains, c.from_email)) {
     return `<div class="w-note warn w-note-cta" style="margin-bottom:18px">${wic("send")}
-      <div><strong>This From address can’t send yet.</strong> <code>${esc(c.from_email)}</code> isn’t a verified mailbox or on a connected sending domain, so approvals will <strong>simulate</strong> instead of sending.</div>
+      <div><strong>This From address can’t send yet.</strong> <code>${esc(c.from_email)}</code> You can create drafts. Sending will be simulated until you choose a verified address.</div>
       <button class="btn sm" id="cgSetFrom">Change</button></div>`;
   }
   return "";
@@ -1767,22 +1966,22 @@ NV.campaign = async (el, id) => {
       <div class="w-grow">
         <div class="w-li-main">${isActive ? "Active — sending is on" : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off")}</div>
         <div class="w-li-sub">${isActive
-          ? `Approved emails send automatically, paced, each time the sending worker runs.${approved ? ` <strong>${approved}</strong> approved and waiting to go out.` : ""} Set up a schedule (cron / n8n) so the worker runs on its own.`
-          : "Approved emails won’t send until you activate this campaign. Activating lets the sending worker send approved, due emails automatically — you still approve every email in Review first."}</div>
+          ? `The worker sends approved emails on schedule.${approved ? ` <strong>${approved}</strong> approved and waiting to go out.` : ""}`
+          : "Activate to schedule approved emails. Unapproved drafts stay in Review."}</div>
       </div>
       <button class="btn ${isActive ? "" : "primary"}" id="cgActToggle">${isActive ? "Pause" : "Activate campaign"}</button>
     </div></div>`;
 
   el.innerHTML = wrap(`
-    <div class="w-row"><div class="w-grow">${wHead(c.name, esc(c.from_name ? c.from_name + " · " : "") + esc(c.from_email || "no sender set"))}</div>
+    <div class="w-row cg-head"><div class="w-grow">${wHead(c.name, esc(c.from_name ? c.from_name + " · " : "") + esc(c.from_email || "no sender set"))}</div>
       ${campaignStatusPill(c.status)}
+      ${AI_DRAFTING ? `<button class="btn primary sm" id="cgNova">${wic("spark")} Ask Nova</button>` : ""}
       <button class="btn sm" id="cgEdit">Edit</button>
       <button class="btn sm danger" id="cgDelete">Delete</button></div>
-    ${modeNote()}
-    ${senderBanner(c, senders, domains)}
+    ${senderBanner(c, senders, domains) || modeNote()}
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
-    ${activation}
+    ${total || isActive ? activation : ""}
 
     <div class="w-sec"><h2>Sequence</h2>
       <div class="w-panel"><div class="w-panel-body" id="cgSeq"></div></div></div>
@@ -1801,9 +2000,29 @@ NV.campaign = async (el, id) => {
         <div class="w-progress" id="cgBar" hidden style="margin-top:12px"><span></span></div>
       </div></div>
     </div>
+    ${!total && !isActive ? `<div class="w-sec">${activation}</div>` : ""}
     ${recipients}
     ${results}
   `);
+
+  const askNova = $("#cgNova");
+  if (askNova) askNova.onclick = () => {
+    const list = $("#cgAudience");
+    const audience = lists.find(l => String(l.id) === list?.value);
+    const who = audience ? "the list “" + audience.name + "”" : "all eligible contacts";
+    const request = pending ? "Show pending drafts for " :
+      (c.steps?.length ? "Generate drafts for " : "Create step 1 and generate drafts for ");
+    const prompt = request + "“" + c.name + "”." + (pending ? "" : " Use " + who + ".");
+    if (!$("#novaWPanel") || $("#novaWPanel").hidden) $("#novaFab")?.click();
+    const field = $("#novaWText");
+    if (!field) { location.hash = "#/assistant"; return; }
+    if (!field.value.trim() || field.value === field.dataset.prefill) {
+      field.dataset.prefill = prompt;
+      field.value = prompt;
+      field.dispatchEvent(new Event("input"));
+    }
+    field.focus();
+  };
 
   // --- Sequence editor: step 1 (initial) + follow-ups (wait_days). Enables
   // the autonomous follow-up bot: once saved, the worker drafts each follow-up
@@ -1869,6 +2088,11 @@ NV.campaign = async (el, id) => {
     });
   };
   renderSeq();
+  const markUnsaved = () => { $("#cgSeq").dataset.unsaved = "true"; };
+  $("#cgSeq").addEventListener("input", markUnsaved);
+  $("#cgSeq").addEventListener("click", e => {
+    if (e.target.closest("#seqAdd,[data-seqrm]")) markUnsaved();
+  }, true);
 
   // Paginate the "People in this campaign" table.
   const peopleTable = $("#cgPeople");
@@ -1929,6 +2153,11 @@ NV.campaign = async (el, id) => {
   });
 
   $("#cgGen").addEventListener("click", async () => {
+    if (!c.steps?.length || $("#cgSeq").dataset.unsaved) {
+      toast("Save your sequence first, or ask Nova to set it up.", "bad");
+      $("#seqSave").focus();
+      return;
+    }
     const btn = $("#cgGen"); btn.disabled = true;
     const bar = $("#cgBar"); const fill = bar.querySelector("span");
     bar.hidden = false; let p = 8; fill.style.width = p + "%";
@@ -3193,9 +3422,11 @@ function wireDnsHostGuide(prefix, domain) {
       + `<section class="nova-widget-panel" id="novaWPanel" hidden aria-label="Nova chat">`
       + `<header class="nova-whead">` + bot(40, "nova-whead-bot")
       + `<span class="nova-whead-txt"><strong>Nova</strong><span>Your AI assistant</span></span>`
+      + `<button class="btn sm" id="novaWMemory" type="button">Memory</button>`
       + `<a class="nova-wicon" href="#/assistant" id="novaWFull" title="Open full assistant" aria-label="Open full assistant">`
       + `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></a>`
       + `<button class="nova-wicon" id="novaWClose" type="button" aria-label="Close">` + wic("x") + `</button></header>`
+      + `<div class="nova-models" hidden></div>`
       + `<div class="nova-wstream" id="novaWStream"></div>`
       + `<form class="nova-winput" id="novaWForm" autocomplete="off">`
       + `<textarea id="novaWText" rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>`
@@ -3203,20 +3434,43 @@ function wireDnsHostGuide(prefix, domain) {
     document.body.appendChild(w);
     furPaint(w); window.NovaFur.wire();
 
+    const mobileNova = document.createElement("button");
+    mobileNova.id = "novaMobile";
+    mobileNova.className = "btn sm";
+    mobileNova.type = "button";
+    mobileNova.innerHTML = wic("spark") + " Nova";
+    mobileNova.setAttribute("aria-controls", "novaWPanel");
+    mobileNova.setAttribute("aria-expanded", "false");
+    mobileNova.onclick = () => toggle();
+    document.querySelector(".topbar .brand")?.after(mobileNova);
     const $w = (s) => w.querySelector(s);
     const stream = $w("#novaWStream"), input = $w("#novaWText");
+    wireNovaVoice(input);
     const intro = `<div class="nova-wintro">` + bot(72)
-      + `<p>Hi! I'm <strong>Nova</strong>. Ask me to find contacts, build a list or campaign, draft emails — I'll do it. I'll check before anything destructive.</p></div>`;
+      + `<p>What would you like to do?</p><div class="nova-prompts">`
+      + `<button class="btn sm" data-quick>Summarize campaigns</button><button class="btn sm" data-quick>Show my memories</button>`
+      + `<button class="btn sm" data-quick>Show usage</button></div></div>`;
+
+    stream.addEventListener("click", e => {
+      const prompt = e.target.closest("[data-quick]");
+      if (prompt && !busy) {
+        if (input.value.trim()) { toast("Finish your message first."); input.focus(); }
+        else send(prompt.textContent);
+      }
+    });
 
     function toggle(openIt) {
       const panel = $w("#novaWPanel");
       const willOpen = (openIt == null) ? panel.hidden : openIt;
       panel.hidden = !willOpen;
       w.classList.toggle("open", willOpen);
-      if (willOpen) { if (!loaded) load(); setTimeout(() => input.focus(), 60); }
+      mobileNova.setAttribute("aria-expanded", String(willOpen));
+      $w("#novaFab").setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) { refreshNovaModels(); if (!loaded) load(); setTimeout(() => input.focus(), 60); }
     }
     $w("#novaFab").addEventListener("click", () => toggle());
     $w("#novaWClose").addEventListener("click", () => toggle(false));
+    $w("#novaWMemory").onclick = () => { toggle(false); openNovaMemory(); };
     $w("#novaWFull").addEventListener("click", () => toggle(false));
     $w("#novaWForm").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -3233,12 +3487,19 @@ function wireDnsHostGuide(prefix, domain) {
       }
     });
     // Hide the launcher on the full assistant page (it would be redundant).
-    const syncRoute = () => w.classList.toggle("hidden",
-      (location.hash || "").indexOf("#/assistant") === 0);
+    const syncRoute = () => {
+      const full = location.hash.startsWith("#/assistant");
+      if (full) toggle(false);
+      mobileNova.hidden = full;
+      w.classList.toggle("hidden", full);
+    };
     window.addEventListener("hashchange", syncRoute);
     syncRoute();
 
-    function lock(v) { busy = v; input.disabled = v; $w(".nova-wsend").disabled = v; }
+    function lock(v) {
+      busy = v; input.disabled = v;
+      $w(".nova-wsend").disabled = $w(".nova-mic").disabled = v;
+    }
 
     function paint() {
       stream.innerHTML = (messages.length ? "" : intro) + messages.map((m) => {
@@ -3288,15 +3549,21 @@ function wireDnsHostGuide(prefix, domain) {
         + `<span></span><span></span><span></span></div></div></div>`);
       stream.scrollTop = stream.scrollHeight;
       try {
+        const campaign = /^#\/campaign\/(\d+)$/.exec(location.hash);
         const chat = await api(thread ? "/api/assistant/threads/" + thread : "/api/assistant/threads",
-          { body: { workspace: ME.workspace, length: messages.length - 1, text }, timeout: 90000 });
+          { body: { workspace: ME.workspace, length: messages.length - 1, text, open_campaign_id: campaign ? Number(campaign[1]) : undefined }, timeout: 90000 });
         thread = chat.id;
         messages = chat.messages || [];
+        if (messages.at(-1)?.campaign_changed && /^#\/campaign(s|\/\d+)$/.test(location.hash)
+            && document.getElementById("modal").hidden) {
+          if ($("#cgSeq")?.dataset.unsaved) toast("Nova updated the campaign. Your unsaved edits are still open.");
+          else navigate();
+        }
         if (typeof refreshReviewBadge === "function") refreshReviewBadge();
       } catch (e) {
         messages.pop(); input.value = text; toast(e.message, "bad");
       } finally {
-        lock(false); paint();
+        lock(false); paint(); refreshNovaModels();
         if (w.classList.contains("open")) input.focus();
       }
     }

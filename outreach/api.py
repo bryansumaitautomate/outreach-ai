@@ -11,6 +11,7 @@ loopback-only) but a correctness/UX guard.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import config, csv_io, db as dbmod, models, timezones
@@ -773,7 +774,7 @@ def message_update(conn, params, body, message_id: int):
 def ai_key_get(conn, params, body):
     """Display-safe status of the acting member's AI key — never the plaintext."""
     from . import drafter
-    return 200, drafter.key_status(conn, models.current_actor())
+    return 200, drafter.profiles_status(conn, models.current_actor())
 
 
 def ai_key_set(conn, params, body):
@@ -786,18 +787,21 @@ def ai_key_set(conn, params, body):
     model = opt_str(body, "model")
     provider = opt_str(body, "provider")
     try:
-        drafter.set_key(conn, models.current_actor(), key,
-                        model=model or None, provider=provider or None)
+        if "profile_id" in body:
+            drafter.select_profile(conn, models.current_actor(), opt_int(body, "profile_id", lo=1, hi=2**53))
+        else:
+            drafter.set_key(conn, models.current_actor(), key, model=model, provider=provider,
+                            add=body.get("add") is True)
     except drafter.DraftError as e:
         raise ApiError(400, str(e))
-    return 200, drafter.key_status(conn, models.current_actor())
+    return 200, drafter.profiles_status(conn, models.current_actor())
 
 
 def ai_key_delete(conn, params, body):
     """Remove the acting member's stored AI key."""
     from . import drafter
     drafter.clear_key(conn, models.current_actor())
-    return 200, {"ok": True, "configured": False}
+    return 200, dict(drafter.profiles_status(conn, models.current_actor()), ok=True)
 
 
 def ai_models(conn, params, body):
@@ -808,7 +812,10 @@ def ai_models(conn, params, body):
     owner = models.current_actor()
     saved_key, _model, saved_provider = drafter._key_and_model(conn, owner)
     provider = opt_str(body, "provider") or saved_provider
-    key = (opt_str(body, "api_key") or "").strip() or saved_key
+    key = opt_str(body, "api_key")
+    if provider not in drafter._PROVIDERS or (not key and saved_key and provider != saved_provider):
+        raise ApiError(400, "enter an API key for this provider")
+    key = key or saved_key
     if not key:
         raise ApiError(400, "enter or save an API key to load its models")
     try:
@@ -937,8 +944,8 @@ def _run_nova_action(conn, a):
     if t == "rename_campaign":
         campaign_update(conn, {}, {"name": a["name"]}, a["campaign_id"])
         return f"Renamed the campaign to \u201c{a['name']}\u201d."
-    if t in ("delete_campaign", "generate_drafts", "set_campaign_from",
-             "set_campaign_status", "approve_and_send"):
+    if t in ("delete_campaign", "create_first_step", "add_followup", "configure_campaign",
+             "generate_drafts", "show_drafts", "set_campaign_from", "set_campaign_status", "approve_and_send"):
         camp = _resolve_campaign(conn, a)
         if not camp:
             return (f"I couldn't find a campaign called "
@@ -947,14 +954,52 @@ def _run_nova_action(conn, a):
     if t == "delete_campaign":
         models.delete_campaign(conn, cid)
         return f"Deleted the campaign \u201c{cname}\u201d."
+    if t == "show_drafts":
+        start = (a["page"] - 1) * 3
+        rows = conn.execute(
+            "SELECT ct.email,m.subject,m.body FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
+            "WHERE m.campaign_id=? AND m.status='pending_approval' ORDER BY m.id LIMIT 4 OFFSET ?",
+            (cid, start)).fetchall()
+        if not rows:
+            return f"No pending drafts on page {a['page']} for “{cname}”."
+        lines = [f"“{cname}” · From {camp.get('from_email') or 'not set'} · pending approval"]
+        lines.extend(f"To {r['email']}\n{r['subject']}\n{r['body']}" for r in rows[:3])
+        if len(rows) > 3:
+            lines.append(f"Ask for draft page {a['page'] + 1} to see more.")
+        return "\n\n".join(lines)
+    if t == "configure_campaign":
+        campaign_update(conn, {}, a["settings"], cid)
+        summary = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in a["settings"].items())
+        return f"Updated “{cname}” ({summary})."
+    if t in ("create_first_step", "add_followup"):
+        number = a.get("step_number", 1)
+        count = len(models.get_campaign(conn, cid)["steps"])
+        if number <= count:
+            return f"Step {number} already exists for “{cname}”. I left it unchanged."
+        if number != count + 1:
+            return f"Create step {count + 1} first for “{cname}”."
+        _validate_steps([a])
+        # Append only. A concurrent edit must never replace an existing step.
+        inserted = conn.execute(
+            "INSERT INTO sequence_steps (campaign_id,step_number,subject,body,wait_days) "
+            "VALUES (?,?,?,?,?) ON CONFLICT(campaign_id,step_number) DO NOTHING",
+            (cid, number, a["subject"], a["body"], a.get("wait_days", 0)))
+        dbmod.safe_commit(conn)
+        if not inserted.rowcount:
+            return f"Step {number} was already added to “{cname}”."
+        return f"Created step {number} for “{cname}” with subject “{a['subject']}”."
     if t == "generate_drafts":
-        _, r = campaign_review(conn, {}, {}, cid)
+        if not models.get_campaign(conn, cid)["steps"]:
+            return f"No drafts created for “{cname}”. Create step 1 first."
+        _, r = campaign_review(conn, {}, {"list_id": a.get("list_id")}, cid)
+        if not r["drafted"] and not r["items"]:
+            return f"No drafts created for “{cname}”. No eligible new recipients."
         made = r.get("drafted", 0)
         return (f"Drafted {made} email{'s' if made != 1 else ''} for "
                 f"\u201c{cname}\u201d \u2014 waiting for your "
-                f"approval in Review." if made else
+                f"approval. Say “show drafts” to review them here." if made else
                 f"\u201c{cname}\u201d already has drafts for everyone "
-                f"eligible \u2014 they're in Review.")
+                f"eligible. Say “show drafts” to review them here.")
     if t == "set_campaign_from":
         _, r = campaign_update(conn, {}, {"from_email": a["from_email"],
                                           "from_name": a.get("from_name", "")}, cid)
@@ -1014,6 +1059,112 @@ def _execute_nova_actions(conn, actions):
     return notes, nav
 
 
+def assistant_memory(conn, user_id, method, body):
+    """One bounded, versioned notebook per signed-in member and active workspace."""
+    scope = (user_id, models.current_actor())
+    if method == "GET":
+        row = conn.execute("SELECT notes,revision FROM nova_memory "
+                           "WHERE user_id=? AND workspace=?", scope).fetchone()
+        return {"workspace": scope[1], "notes": json.loads(row["notes"]) if row else [],
+                "revision": row["revision"] if row else 0}
+    if method != "PUT":
+        raise ApiError(405, "Unsupported memory operation")
+    if body.get("workspace") != scope[1]:
+        raise ApiError(409, "Workspace changed. Reload before saving.")
+    revision, notes = body.get("revision"), body.get("notes")
+    if type(revision) is not int or not 0 <= revision < 2147483647:
+        raise ApiError(400, "Invalid memory revision")
+    if not isinstance(notes, list) or len(notes) > 20:
+        raise ApiError(400, "You can save up to 20 memories. Remove one to make room.")
+    if any(not isinstance(n, str) or not 1 <= len(n.strip()) <= 300 or "\x00" in n
+           for n in notes):
+        raise ApiError(400, "Each memory must be 1–300 characters.")
+    notes = list(dict.fromkeys(n.strip() for n in notes))
+    data = json.dumps(notes)
+    if revision:
+        changed = conn.execute("UPDATE nova_memory SET notes=?,revision=revision+1 "
+                               "WHERE user_id=? AND workspace=? AND revision=?",
+                               (data, *scope, revision))
+    else:
+        changed = conn.execute("INSERT INTO nova_memory(user_id,workspace,notes,revision) "
+                               "VALUES(?,?,?,1) ON CONFLICT(user_id,workspace) DO NOTHING",
+                               (*scope, data))
+    conn.commit()
+    if not changed.rowcount:
+        raise ApiError(409, "Memory changed. Reopen Memory to see the latest notes.")
+    return {"workspace": scope[1], "notes": notes, "revision": revision + 1}
+
+
+# Only the member's message can change memory, never a proposed model action.
+def _memory_command(conn, user_id, text, memory, messages):
+    notes = memory["notes"].copy()
+    revision = memory["revision"]
+    show = re.fullmatch(r"(?:show|list|view) (?:my )?memor(?:y|ies)|what do you remember(?: about me)?\??",
+                        text, re.I)
+    save = re.fullmatch(r"(?:please +)?(?:remember that |remember[:,] *|save to memory:? |remember (?!when |what |how |me\b))(.+)",
+                        text, re.I | re.S) if not text.endswith("?") else None
+    edit = re.fullmatch(r"(?:edit|update|change) memory #?(\d{1,3})(?: to |: *)(.+)", text, re.I | re.S)
+    forget = re.fullmatch(r"(?:forget|remove|delete) memory #?(\d{1,3})", text, re.I)
+    if not (show or save or edit or forget):
+        return None
+    if show:
+        return "Show my memories", "Saved memories", True
+    if save:
+        note = save[1].strip()
+        if note in notes:
+            return "Save a memory", "That note is already saved.", False
+        notes.append(note)
+        label, reply = "Save a memory", "Saved for future chats in this workspace."
+    else:
+        index = int((edit or forget)[1]) - 1
+        # Numbers only refer to a list the member just saw in this chat.
+        if not messages or messages[-1].get("memory_revision") != revision or not 0 <= index < len(notes):
+            return "Manage memory", "Check the current numbers, then ask again.", True
+        if edit:
+            notes[index] = edit[2].strip()
+            label, reply = "Edit a memory", "Memory updated."
+        else:
+            notes.pop(index)
+            label, reply = "Forget a memory", "Memory removed."
+    assistant_memory(conn, user_id, "PUT", dict(memory, notes=notes))
+    return label, reply + " Say “show my memories” to review them.", False
+
+
+def _profile_command(conn, text):
+    """Resolve model switches locally, without sending key details to a model."""
+    from . import drafter
+    switch = re.fullmatch(r"(?:switch to|use model|switch model to) (.+)", text, re.I)
+    usage = re.fullmatch(r"(?:show |check )?(?:my )?(?:ai |model )?usage[?.]?", text, re.I)
+    listing = re.fullmatch(r"(?:show|list) (?:my )?(?:saved )?(?:ai )?models[?.]?", text, re.I)
+    if not (switch or usage or listing):
+        return None
+    owner = models.current_actor()
+    state = drafter.profiles_status(conn, owner)
+    if usage:
+        rows = state["usage"]
+        return "\n".join(
+            f"{r['provider']} · {r['model']} — {r['requests']} requests, "
+            f"{r['tokens']} reported tokens ({r['unreported']} requests without token data)"
+            for r in rows) or "No model requests recorded yet."
+    profiles = state["profiles"]
+    if not profiles and state["configured"]:
+        profiles = [dict(state, active=True, id=0)]
+    if not profiles:
+        return "No saved models. Add your first key in AI settings."
+    if switch:
+        name = switch[1].strip().lower()
+        matches = [p for p in profiles if name in (p["model"].lower(), p["provider"],
+                                                   f"profile {p['id']}")]
+        if len(matches) == 1:
+            selected = matches[0]
+            if not selected["active"]:
+                drafter.select_profile(conn, owner, selected["id"])
+            return f"Now using {selected['provider']} · {selected['model']} for Nova and drafting."
+    return "Choose a saved model by saying “switch to profile” followed by its number.\n" + "\n".join(
+        f"Profile {p['id']} · {p['provider']} · {p['model']}" + (" (active)" if p["active"] else "")
+        for p in profiles)
+
+
 def assistant_threads(conn, user_id, method, thread_id, body):
     """Keep Nova conversations private even between members of one workspace."""
     from time import monotonic
@@ -1053,27 +1204,46 @@ def assistant_threads(conn, user_id, method, thread_id, body):
         raise ApiError(409, "Workspace changed. Reload before continuing.")
 
     text = req_str(body, "text", max_key="nova_text")
+    memory = assistant_memory(conn, user_id, "GET", {})
+    command = _memory_command(conn, user_id, text, memory, messages)
+    profile_reply = _profile_command(conn, text) if not command else None
+    if command:
+        text, reply, show_memory = command  # Keep note contents out of history and summaries.
     if not thread_id:
         title = " ".join(text.split())[:72]
     messages.append({"role": "user", "content": text})
     start = monotonic()
-    _, result = assistant_chat(conn, {}, {"messages": messages})
+    if command:
+        result = {"reply": reply}
+    elif profile_reply:
+        result = {"reply": profile_reply}
+    else:
+        _, result = assistant_chat(conn, {}, {
+            "messages": messages, "open_campaign_id": body.get("open_campaign_id")},
+            memory=memory["notes"])
     # Nova carries out its actions itself (it asks in chat before anything
     # destructive/outbound). Only navigation comes back as a UI link.
     notes, nav_actions = _execute_nova_actions(conn, result.get("actions") or [])
     if result.get("dropped"):
         # Some step the model planned didn't validate (bad/invented id). Say so,
         # so Nova's own wording can't claim an action that never happened.
-        notes.append("I couldn't carry out one of the steps I planned (it "
-                     "referenced something I couldn't find) \u2014 tell me the "
-                     "exact name and I'll redo it.")
+        notes.append("I couldn't carry out one of the steps I planned because "
+                     "its details were missing or invalid.")
+    # The model wrote its prose before execution. Only server results can
+    # describe writes, including partial success in a multi-action turn.
     reply = result.get("reply") or "…"
     if notes:
-        reply = (reply + "\n\n" + "\n".join("\u2022 " + n for n in notes)).strip()
+        reply = notes[0] if len(notes) == 1 else "\n".join("• " + n for n in notes)
     messages.append({"role": "assistant", "content": reply,
-                     "intent": result.get("intent"), "steps": result.get("steps") or [],
+                     "intent": None if notes else result.get("intent"),
+                     "steps": [] if notes else result.get("steps") or [],
                      "actions": nav_actions,
                      "secs": max(1, round(monotonic() - start))})
+    if command and show_memory:
+        messages[-1]["memory_revision"] = memory["revision"]
+    if any(a["type"] in ("create_first_step", "add_followup", "configure_campaign", "generate_drafts", "set_campaign_from", "create_campaign")
+           for a in result.get("actions", [])):
+        messages[-1]["campaign_changed"] = True
     # Long chat? Fold the older turns into a summary so the conversation can
     # go on indefinitely without Nova losing the thread.
     from . import assistant as _assistant
@@ -1092,10 +1262,16 @@ def assistant_threads(conn, user_id, method, thread_id, body):
         if not changed.rowcount:
             raise ApiError(409, "Chat changed. Reopen it to continue.")
     conn.commit()
+    if command and show_memory:
+        # Display the list for this response only, never persist it in a thread.
+        lines = [f"{i}. {n}" for i, n in enumerate(memory["notes"], 1)]
+        messages[-1]["content"] += ("\n" + "\n".join(lines) +
+            "\nSay “edit memory 1 to …” or “forget memory 1”." if lines else
+            "\nNothing saved yet. Say “Remember that …” to add a note.")
     return {"id": thread_id, "title": title, "messages": messages}
 
 
-def assistant_chat(conn, params, body):
+def assistant_chat(conn, params, body, *, memory=None):
     """Nova, the workspace assistant: BYOK chat that returns a reply plus
     validated actions. The threads endpoint carries out the write actions itself
     (api._execute_nova_actions) — no confirm step. Live sending still goes through
@@ -1121,6 +1297,10 @@ def assistant_chat(conn, params, body):
     if not drafter.is_enabled(conn):
         raise ApiError(400, "add your AI key in AI setup to chat with the assistant")
     try:
+        if type(body.get("open_campaign_id")) is int:
+            clean[-1]["open_campaign_id"] = body["open_campaign_id"]
+        if memory:
+            return 200, assistant.respond(conn, clean, memory=memory)
         return 200, assistant.respond(conn, clean)
     except drafter.DraftError as e:
         raise ApiError(502, str(e))

@@ -584,6 +584,8 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             ai_key, ai_model, ai_provider = drafter._key_and_model(
                 conn, current_actor())
             ai_on = bool(ai_key)
+            if ai_on:
+                ai_client = drafter._tracked_client(conn, ai_key, ai_model, ai_provider)
 
     sup_emails, sup_domains = suppression_sets(conn)
     created, skipped, ai_written, ai_failed = 0, [], 0, 0

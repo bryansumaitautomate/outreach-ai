@@ -1287,3 +1287,111 @@ body[data-ui="new"] .topbar .nav-toggle, body[data-ui="new"] .topbar .brand { fl
 @media (max-width: 400px) {
   body[data-ui="new"] .topbar .user-chip { display: none; }
 }
+
+#novaNotes { display: grid; gap: 10px; max-height: 38vh; overflow: auto; margin: 14px 0; }
+.nova-note { display: flex; gap: 8px; align-items: center; }
+.nova-note textarea { flex: 1; min-width: 0; resize: vertical; }
+
+.nova-models { display: flex; align-items: center; gap: 8px; flex: none; padding: 6px 12px; border-bottom: 1px solid var(--w-line); }
+.nova-models[hidden], .nova-voice [hidden] { display: none !important; }
+.nova-models select { min-width: 0; flex: 1; max-width: 340px; font-size: 12px; padding: 5px; text-overflow: ellipsis; }
+.nova-models span { font-size: 11px; color: var(--w-ink-2); margin-left: auto; max-width: 50%; }
+.nova-usage { margin: 12px 0; font-size: 13px; overflow-wrap: anywhere; }
+.nova-usage summary { cursor: pointer; color: var(--w-accent); }
+.nova-winput textarea { min-width: 0; }
+.nova-mic { flex: none; display: grid; place-items: center; width: 36px; height: 38px; border: 0; background: transparent; color: var(--w-accent); cursor: pointer; border-radius: 50%; }
+.nova-mic:hover { background: var(--w-accent-soft); }
+.nova-mic svg { width: 20px; height: 20px; }
+.nova-voice { width: min(420px, 94vw); border: 1px solid var(--w-line); color: var(--w-ink); background: var(--w-panel); border-radius: 18px; padding: 22px; font-size: 14px; }
+.nova-voice::backdrop { background: #10132d80; }
+.nova-voice h3 { margin: 0 0 12px; }
+.nova-voice audio, .nova-voice textarea { width: 100%; margin: 12px 0; }
+.nova-voice input[type=checkbox] { width: auto; }
+.nova-voice .w-row { margin-top: 14px; }
+
+/* Shared workspace spacing and controls */
+body[data-ui="new"] .main:has(> .w-wrap) { padding: 0; min-width: 0; }
+body[data-ui="new"] .w-wrap { padding-bottom: 108px; }
+body[data-ui="new"] .w-panel-head { flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; }
+body[data-ui="new"] :is(.w-field,.w-panel-body,.w-note > div,.w-grid2 > *) { min-width: 0; overflow-wrap: anywhere; }
+body[data-ui="new"] .w-grid2 { row-gap: 0; }
+body[data-ui="new"] .w-field :is(input,select,textarea) { max-width: 100%; }
+body[data-ui="new"] .w-panel-head .w-faint { font-size: 13px; color: var(--w-ink-2); }
+body[data-ui="new"] :is(.w-link,button,a,summary):focus-visible { outline: 2px solid var(--w-accent); outline-offset: 2px; }
+body[data-ui="new"] .cg-head { margin-bottom: 16px; }
+body[data-ui="new"] .cg-head .w-head { margin: 0; overflow-wrap: anywhere; }
+body[data-ui="new"] .cg-head .btn { justify-content: center; }
+body[data-ui="new"] .cg-head #cgDelete { background: transparent; color: var(--w-bad); border-color: var(--w-bad-border); }
+body[data-ui="new"] .cg-head #cgDelete:hover { background: var(--w-bad-soft); }
+body[data-ui="new"] .w-actbar .w-li-main { font-weight: 650; }
+body[data-ui="new"] .w-actbar .w-li-sub { margin-top: 4px; color: var(--w-ink-2); font-size: 13px; }
+body[data-ui="new"] div.w-steps { padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
+body[data-ui="new"] :is(ol,ul).w-steps { display: block; }
+body[data-ui="new"] .w-step { justify-content: center; }
+body[data-ui="new"] .w-step.on { background: var(--w-accent-soft); color: var(--w-accent); }
+body[data-ui="new"] .w-step.todo .lbl { color: var(--w-ink-2); }
+body[data-ui="new"] .nova-widget.open .nova-fab,
+body[data-ui="new"]:has(#modal:not([hidden])) .nova-widget { display: none; }
+body[data-ui="new"] .nova-widget-panel { bottom: 0; height: min(650px, calc(100dvh - 88px)); }
+body[data-ui="new"] .nova-prompts .btn { min-height: 38px; color: var(--w-accent); border-color: var(--w-line); }
+body[data-ui="new"] .nova-prompts .btn:hover { background: var(--w-accent-soft); }
+body[data-ui="new"] .nova-prompts { margin-top: 16px; }
+body[data-ui="new"] .nova-models select { min-height: 34px; padding: 5px 9px; font-size: 13px; }
+body[data-ui="new"] .nova-models select:disabled { opacity: 1; color: var(--w-ink-2); }
+body[data-ui="new"] .nova-models span { font-variant-numeric: tabular-nums; }
+body[data-ui="new"] .nova-usage { padding: 12px; border-radius: 8px; background: var(--w-bg); }
+body[data-ui="new"] .nova-usage summary { font-weight: 600; }
+body[data-ui="new"] .nova-usage p { margin-bottom: 0; }
+body[data-ui="new"] #aiSetupPanel .w-row .btn { justify-content: center; }
+body[data-ui="new"] #ai_remove { background: transparent; border-color: var(--w-bad-border); color: var(--w-bad); }
+body[data-ui="new"] #ai_remove:hover { background: var(--w-bad-soft); }
+@media (max-width: 640px) {
+  body[data-ui="new"] .w-panel-body:not(.flush), body[data-ui="new"] .w-panel-head { padding: 15px; }
+  body[data-ui="new"] .w-row { gap: 9px; }
+  body[data-ui="new"] .w-row > .btn { justify-content: center; }
+  body[data-ui="new"] .w-actbar { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: start; }
+  body[data-ui="new"] .w-actbar > .btn { grid-column: 1/-1; justify-content: center; }
+  body[data-ui="new"] .w-step { padding: 10px 4px; flex-direction: column; gap: 5px; justify-content: start; text-align: center; }
+  body[data-ui="new"] .w-step .lbl { font-size: 12px; line-height: 1.3; }
+  body[data-ui="new"] .w-note-cta { display: grid; grid-template-columns: auto 1fr; align-items: start; }
+  body[data-ui="new"] .w-note-cta > .btn { grid-column: 2; margin: 0; justify-self: start; }
+  body[data-ui="new"] :is(.w-wrap,.nova-shell,.nova-widget,.modal) .btn { min-height: 38px; }
+  body[data-ui="new"] :is(.w-field,.nova-input,.nova-winput,.nova-voice,.nova-note) :is(input,textarea,select) { font-size: 16px; }
+  body[data-ui="new"] .nova-widget { right: 10px; bottom: max(10px, env(safe-area-inset-bottom)); }
+  body[data-ui="new"] .nova-widget-panel { right: -10px; bottom: calc(-1 * max(10px, env(safe-area-inset-bottom))); width: 100vw; height: min(740px, 94dvh); border-radius: 20px 20px 0 0; padding-bottom: env(safe-area-inset-bottom); }
+  body[data-ui="new"]:has(.nova-widget.open:not(.hidden)) { overflow: hidden; }
+  body[data-ui="new"] .nova-whead { gap: 5px; padding: 10px 8px; }
+  body[data-ui="new"] .nova-wicon { width: 38px; height: 38px; }
+  body[data-ui="new"] .nova-foot { display: none; }
+  body[data-ui="new"] .nova-input { margin-bottom: max(10px,env(safe-area-inset-bottom)); }
+  body[data-ui="new"] .nova-bar strong { min-width: 0; }
+  body[data-ui="new"] .nova-whead-txt span { display: none; }
+  body[data-ui="new"] .nova-wintro { padding: 10px; }
+  body[data-ui="new"] .nova-mic { width: 40px; height: 40px; }
+}
+body[data-ui="new"] #ai_load_models { border: 0; color: var(--w-accent); background: none; padding: 4px 0; font: inherit; font-size: 13px; cursor: pointer; }
+body[data-ui="new"] #ai_load_models:hover { text-decoration: underline; }
+#novaMobile, body[data-ui="new"] #novaMobile { display: none; }
+body[data-ui="new"].auth-only .nova-widget { display: none; }
+body[data-ui="new"] #toasts { z-index: 1300; }
+@media (max-width: 640px) {
+  body[data-ui="new"]:not(.auth-only) #novaMobile:not([hidden]) {
+    display: inline-flex; gap: 5px; align-items: center; min-height: 38px;
+    color: var(--w-accent); background: var(--w-accent-soft); border: 0;
+  }
+  body[data-ui="new"] .topbar:has(#novaMobile:not([hidden])) .brand,
+  body[data-ui="new"] .nova-widget .nova-fab { display: none; }
+  body[data-ui="new"] .topbar #modeChipText { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  body[data-ui="new"] .topbar .sim-chip::after { content: "Simulation"; }
+  body[data-ui="new"] .topbar .sim-chip.live::after { content: "Live"; }
+  body[data-ui="new"] .nova-widget-panel { height: min(740px, calc(100dvh - 56px)); }
+}
+@media (max-width: 360px) {
+  body[data-ui="new"] .topbar { gap: 5px; padding-inline: 6px; }
+  body[data-ui="new"] .topbar .sim-chip svg { display: none; }
+  body[data-ui="new"] .cg-head { gap: 6px; }
+  body[data-ui="new"] .cg-head .btn { padding-inline: 8px; }
+}
+@media (max-width: 640px) {
+  body[data-ui="new"] .w-note-cta code { display: block; width: fit-content; max-width: 100%; margin: 4px 0; overflow-wrap: anywhere; }
+}

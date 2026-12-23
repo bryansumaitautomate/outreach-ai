@@ -514,6 +514,10 @@ class Handler(BaseHTTPRequestHandler):
             # active workspace. Falls back to the member's own if access lapsed.
             models.set_actor(auth.active_workspace_for(self.conn, user))
 
+        if path == "/api/assistant/memory":
+            self._json(200, api.assistant_memory(self.conn, user["id"], self.command, body))
+            return
+
         chat = re.fullmatch(r"/api/assistant/threads(?:/([1-9][0-9]{0,17}))?", path)
         if chat:
             thread_id = int(chat[1]) if chat[1] else None

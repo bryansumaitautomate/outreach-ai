@@ -871,6 +871,27 @@ class WorkspacesApiTest(ServerTestBase):
             "display_name": "Second"})
         self.assertEqual(status, 200)
 
+    def test_memory_is_private_and_versioned_across_workspaces(self):
+        path = "/api/assistant/memory"
+        owner = "member@example.com"
+        self._register_second()
+        self.post("/api/workspace/members", {"email": "second@example.com"})
+        data = {"workspace": owner, "notes": ["Private"], "revision": 0}
+        self.assertEqual(self.request("PUT", path, data)[0], 200)
+        self.assertEqual(self.request("PUT", path, data)[0], 409)
+        self.assertEqual(self.request("PUT", path, dict(data, notes=["a"*301]))[0], 400)
+        _, _, headers, _ = self.post("/api/auth/login", {
+            "email": "second@example.com", "password": "another-pass-123"})
+        self.cookie = self._cookie_from(headers)
+        self.assertEqual(self.request("PUT", path, data)[0], 409)
+        own = dict(data, workspace="second@example.com", notes=["Own"])
+        self.assertEqual(self.request("PUT", path, own)[0], 200)
+        self.assertEqual(self.post("/api/workspace/switch", {"workspace": owner})[0], 200)
+        self.assertEqual(self.get(path)[1]["notes"], [])
+        self.assertEqual(self.request("PUT", path, dict(data, notes=["Shared context"]))[0], 200)
+        self.post("/api/workspace/switch", {"workspace": own["workspace"]})
+        self.assertEqual(self.get(path)[1]["notes"], ["Own"])
+
     def test_add_switch_share_and_access_control(self):
         owner_email = "member@example.com"
         owner_cookie = self.cookie
@@ -1358,6 +1379,50 @@ class AIDraftEndpointTest(ServerTestBase):
         finally:
             drafter._make_client = saved
 
+    def test_saved_profiles_switch_and_meter_chat(self):
+        from unittest.mock import patch
+        from outreach import secrets
+        if not secrets.available():
+            self.skipTest("cryptography not installed")
+        key_path = "/api/ai/key"
+        chat_path = "/api/assistant/threads"
+        def ask(text):
+            status, chat, _, _ = self.post(chat_path, {"workspace": "member@example.com", "text": text})
+            self.assertEqual(status, 200, chat)
+            return chat["messages"][-1]["content"]
+        a = {"api_key": "sk-first-test-1111", "provider": "anthropic", "model": "a"}
+        b = {"api_key": "sk-second-test-2222", "provider": "openai", "model": "b", "add": True}
+        self.assertEqual(self.request("PUT", key_path, a)[0], 200)
+        self.assertEqual(self.post("/api/ai/models", {"provider": "openai"})[0], 400)
+        self.assertEqual(self.request("PUT", key_path, {"provider": "openai"})[0], 400)
+        status, state, _, _ = self.request("PUT", key_path, b)
+        self.assertEqual(status, 200, state)
+        self.assertEqual(len(state["profiles"]), 2)
+        self.assertNotIn("sk-first", json.dumps(state))
+        self.assertNotIn("sk-second", json.dumps(state))
+        self.assertNotIn("secret_ref", json.dumps(state))
+        self.assertIn("openai", ask("list models"))
+        with patch("outreach.drafter.urllib.request.urlopen") as send:
+            response = send.return_value.__enter__.return_value
+            response.read.return_value = json.dumps({
+                "choices": [{"message": {"content": '{"reply":"hello"}'}}],
+                "usage": {"total_tokens": 42}}).encode()
+            self.assertEqual(ask("hello"), "hello")
+            self.assertEqual(send.call_args.args[0].get_header("Authorization"), "Bearer " + b["api_key"])
+            self.assertIn("anthropic", ask("switch to a"))
+            response.read.return_value = json.dumps({
+                "content": [{"type": "text", "text": '{"reply":"hi"}'}],
+                "usage": {"input_tokens": 20, "output_tokens": 3}}).encode()
+            self.assertEqual(ask("hello"), "hi")
+            self.assertEqual(send.call_args.args[0].get_header("X-api-key"), a["api_key"])
+            self.assertIn("23 reported tokens", ask("show usage"))
+            self.assertEqual(send.call_count, 2)
+        state = self.get(key_path)[1]
+        self.assertEqual({u["model"]: u["tokens"] for u in state["usage"]}, {"a": 23, "b": 42})
+        self.assertEqual(self.request("PUT", key_path, {"profile_id": 9999})[0], 400)
+        self.assertEqual(self.request("DELETE", key_path)[1]["model"], "b")
+        self.assertFalse(self.request("DELETE", key_path)[1]["configured"])
+
     def test_key_status_never_returns_plaintext(self):
         from outreach import secrets
         if not secrets.available():
@@ -1482,6 +1547,180 @@ class MailboxEndpointTest(ServerTestBase):
 class AssistantApiTest(ServerTestBase):
     """Nova chat endpoint: gated on an AI key, validates input, and executes the
     assistant's own write actions server-side. The model is never called here."""
+
+    def test_nova_memory_chat_controls_and_recall(self):
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        data = {"workspace": "member@example.com"}
+        note = "Use a conversational tone"
+        status, chat, _, _ = self.post(path, dict(data, text="Remember that " + note))
+        self.assertEqual(status, 200, chat)
+        self.assertNotIn(note, json.dumps(chat))
+        self.post(path, dict(data, text="Remember that " + note))
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", return_value={"reply": "OK"}) as model:
+            def ask():
+                status, chat, _, _ = self.post(path, dict(data, text="Hello"))
+                self.assertEqual(status, 200, chat)
+                return model.call_args.args[2]
+            self.assertIn(note, ask())
+            chat = self.post(path, dict(data, text="Show my memories"))[1]
+            url = f"{path}/{chat['id']}"
+            self.assertIn("1. " + note, chat["messages"][-1]["content"])
+            self.assertNotIn(note, json.dumps(self.get(url)[1]))
+            self.assertEqual(self.post(url, dict(data, length=2, text="Edit memory 1 to Keep it short"))[0], 200)
+            prompt = ask()
+            self.assertIn("Keep it short", prompt)
+            self.assertNotIn(note, prompt)
+            self.post(url, dict(data, length=4, text="Show my memories"))
+            self.post(url, dict(data, length=6, text="Forget memory 1"))
+            self.assertNotIn("saved_notes", ask())
+
+    def test_nova_configure_it_recovers_from_link_only(self):
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]
+        self.post("/api/contacts", {"email": "al@x.io", "first_name": "Al"})
+        data = {"workspace": "member@example.com"}
+        nav = {"reply": "I've opened Campaigns", "actions": [{"type": "navigate", "href": "#/campaigns"}]}
+        actions = [{"type": "configure_campaign", "daily_limit": 12, "timezone": "Asia/Manila",
+                    "quiet_start": "19:00", "quiet_end": "08:00"},
+                   {"type": "create_first_step", "subject": "Hi {{first_name}}", "body": "Coffee?"},
+                   {"type": "add_followup", "step_number": 2, "wait_days": 3,
+                    "subject": "Checking back", "body": "Any thoughts?"},
+                   {"type": "generate_drafts"}]
+        plan = {"actions": [dict(a, campaign_id=cid) for a in actions]}
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", side_effect=[
+                    {"reply": "Should I configure step 1?"}, nav, plan, nav,
+                    {"actions": [{"type": "approve_and_send", "campaign_id": cid}]}]) as model:
+            chat = self.post(path, dict(data, text="Draft for Warm Leads Outreach, 12/day with a follow-up"))[1]
+            url = f"{path}/{chat['id']}"
+            status, chat, _, _ = self.post(url, dict(data, text="configure it", length=2))
+            self.assertEqual(status, 200, chat)
+            self.assertIn("Draft for Warm Leads Outreach", model.call_args.args[2])
+            msg = chat["messages"][-1]
+            self.assertEqual(msg["actions"], [])
+            self.assertIn("Drafted 1 email", msg["content"])
+            self.assertNotIn("opened", msg["content"])
+            blocked = self.post(url, dict(data, text="configure it", length=4))[1]
+            self.assertIn("haven't changed", blocked["messages"][-1]["content"])
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", return_value={
+                    "actions": [{"type": "show_drafts", "campaign_id": cid}]}):
+            review = self.post(url, dict(data, text="show drafts", length=6))[1]
+            self.assertIn("Hi Al", review["messages"][-1]["content"])
+            self.assertIn("Coffee?", review["messages"][-1]["content"])
+        campaign = self.get(f"/api/campaigns/{cid}")[1]
+        self.assertEqual((campaign["daily_limit"], campaign["timezone"]), (12, "Asia/Manila"))
+        self.assertEqual([s["wait_days"] for s in campaign["steps"]], [0, 3])
+        msgs = self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
+        self.assertEqual([m["status"] for m in msgs], ["pending_approval"])
+
+    def test_nova_auto_creates_missing_step_before_drafting(self):
+        from unittest.mock import patch
+        cid = self.post("/api/campaigns", {"name": "Warm Leads"})[1]["id"]
+        status, contact, _, _ = self.post("/api/contacts", {"email": "al@x.io", "first_name": "Al"})
+        self.assertEqual(status, 200, contact)
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", side_effect=[
+                    {"actions": [{"type": "generate_drafts", "campaign_id": cid}]},
+                    {"subject": "Hello", "body": "Quick question"}]):
+            status, chat, _, _ = self.post("/api/assistant/threads",
+                {"workspace": "member@example.com", "text": "Generate drafts"})
+        self.assertEqual(status, 200, chat)
+        self.assertIn("Drafted 1 email", chat["messages"][-1]["content"])
+
+    def test_nova_missing_step_overrides_false_success(self):
+        from unittest.mock import patch
+        cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]
+        path = "/api/assistant/threads"
+        result = {"reply": "I've generated drafts!", "intent": "I'll generate drafts.",
+                  "steps": ["Drafts ready"], "actions": [{"type": "generate_drafts",
+                                                          "campaign_id": cid}]}
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", return_value=result):
+            status, chat, _, _ = self.post(path, {"workspace": "member@example.com",
+                                                  "text": "Generate drafts"})
+        self.assertEqual(status, 200, chat)
+        msg = chat["messages"][-1]
+        self.assertEqual(msg["content"], "No drafts created for “Warm Leads Outreach”. Create step 1 first.")
+        self.assertFalse(msg["intent"])
+        self.assertFalse(msg["steps"])
+        self.assertEqual(self.get(f"{path}/{chat['id']}")[1], chat)
+        self.assertEqual(self.get(f"/api/messages?campaign_id={cid}")[1]["messages"], [])
+
+    def test_nova_first_step_and_drafts_through_chat(self):
+        from unittest.mock import patch
+        cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]
+        contact = self.post("/api/contacts", {"first_name": "Dana", "email": "dana@acme.com"})[1]
+        self.post("/api/contacts", {"first_name": "Bo", "email": "bo@acme.com"})
+        lid = self.post("/api/lists", {"name": "Warm"})[1]["id"]
+        self.post(f"/api/lists/{lid}/contacts", {"contact_ids": [contact["id"]]})
+        first = {"type": "create_first_step", "campaign_id": cid,
+                 "subject": "Hello {{first_name}}", "body": "Can we talk?"}
+        draft = {"type": "generate_drafts", "campaign_id": cid, "list_id": lid}
+        data = {"workspace": "member@example.com", "open_campaign_id": cid,
+                "text": "create step 1"}
+        path = "/api/assistant/threads"
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter._key_and_model", return_value=("test", "test", "test")), \
+                patch("outreach.drafter._make_client") as provider:
+            client = provider.return_value
+            client.return_value = json.dumps({"reply": "Drafted 99", "actions": [first, draft]})
+            status, chat, _, _ = self.post(path, data)
+            self.assertEqual(status, 200, chat)
+            system, prompt = client.call_args.args
+            self.assertIn("create_first_step", system)
+            self.assertIn(f'"open_campaign_id": {cid}', prompt)
+            self.assertIn('"step_count": 0', prompt)
+            msg = chat["messages"][-1]
+            self.assertIn("Created step 1", msg["content"])
+            self.assertIn("Drafted 1 email", msg["content"])
+            self.assertNotIn("99", msg["content"])
+            self.assertTrue(msg["campaign_changed"])
+            client.return_value = json.dumps({"actions": [dict(first, subject="Replacement"), draft]})
+            again = self.post(path, data)[1]["messages"][-1]
+            self.assertIn("already exists", again["content"])
+            client.return_value = json.dumps({"actions": [dict(draft, list_id=99999)]})
+            self.assertIn("couldn't", self.post(path, data)[1]["messages"][-1]["content"])
+        steps = self.get(f"/api/campaigns/{cid}")[1]["steps"]
+        self.assertEqual([s["subject"] for s in steps], [first["subject"]])
+        msgs = self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
+        self.assertEqual([(m["subject"], m["status"]) for m in msgs],
+                         [("Hello Dana", "pending_approval")])
+
+    def test_nova_writes_first_sequence_when_model_only_links(self):
+        # The user asks Nova to create the first sequence for a specific list, but
+        # the model just hands back a link (no step action). Nova must write step 1
+        # itself and still draft for the chosen list — not bounce to Campaigns.
+        from unittest.mock import patch
+        path = "/api/assistant/threads"
+        cid = self.post("/api/campaigns", {"name": "Warm Leads Outreach"})[1]["id"]
+        contact = self.post("/api/contacts", {"first_name": "Dana", "email": "dana@acme.com"})[1]
+        self.post("/api/contacts", {"first_name": "Bo", "email": "bo@acme.com"})
+        lid = self.post("/api/lists", {"name": "Warm"})[1]["id"]
+        self.post(f"/api/lists/{lid}/contacts", {"contact_ids": [contact["id"]]})
+        data = {"workspace": "member@example.com", "open_campaign_id": cid,
+                "text": "create the first sequence and draft for the Warm list"}
+        link = {"reply": "I've opened Campaigns so you can add a step.",
+                "actions": [{"type": "navigate", "href": "#/campaigns"},
+                            {"type": "generate_drafts", "campaign_id": cid, "list_id": lid}]}
+        copy = {"subject": "Hi {{first_name}}", "body": "Can we talk?"}
+        with patch("outreach.drafter.is_enabled", return_value=True), \
+                patch("outreach.drafter.complete_json", side_effect=[link, copy]):
+            status, chat, _, _ = self.post(path, data)
+            self.assertEqual(status, 200, chat)
+            msg = chat["messages"][-1]
+            self.assertIn("Created step 1", msg["content"])
+            self.assertIn("Drafted 1 email", msg["content"])  # only the Warm list member
+            self.assertNotIn("opened", msg["content"])
+            self.assertEqual(msg["actions"], [])
+        steps = self.get(f"/api/campaigns/{cid}")[1]["steps"]
+        self.assertEqual([s["subject"] for s in steps], ["Hi {{first_name}}"])
+        msgs = self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
+        self.assertEqual([(m["subject"], m["status"]) for m in msgs],
+                         [("Hi Dana", "pending_approval")])
 
     def test_private_chat_history_and_autonomous_actions(self):
         from unittest.mock import patch
@@ -1643,6 +1882,7 @@ class AssistantApiTest(ServerTestBase):
                     "reply": "All set!", "actions": [], "dropped": 1}):
             _, chat, _, _ = self.post(
                 path, {"workspace": "member@example.com", "text": "do a thing"})
+        self.assertNotIn("All set!", chat["messages"][1]["content"])
         self.assertIn("couldn't carry out one of the steps", chat["messages"][1]["content"])
 
     def test_requires_ai_key(self):

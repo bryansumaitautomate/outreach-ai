@@ -110,56 +110,94 @@ class DraftError(RuntimeError):
 
 # -- Per-member key storage (bring-your-own-key) ---------------------------
 
-def set_key(conn, owner: str, plaintext: str, model: str | None = None,
-            provider: str | None = None) -> None:
-    """Encrypt and store a member's own API key + provider (insert or replace).
-    Never logs or returns the plaintext."""
-    if not owner:
-        raise DraftError("sign in to save an API key")
-    if not secrets.available():
-        raise DraftError("credential encryption is not configured on the "
-                         "server (OUTREACH_CRED_KEY) — AI keys can't be stored")
-    provider = _norm_provider(provider)
-    model = (model or "").strip() or _default_model(provider)
-    plaintext = (plaintext or "").strip()
-    row = conn.execute("SELECT secret_ref,hint FROM ai_keys WHERE owner_email=?",
-                       (owner,)).fetchone()
-    if plaintext:
-        if len(plaintext) < 12:
-            raise DraftError("that does not look like an API key")
-        ref = (row["secret_ref"] if row else None) or secrets.new_ref(_REF_PREFIX)
-        secrets.put(conn, ref, plaintext)
-        hint = plaintext[-4:]
-    else:
-        # No new key given: allowed only to change provider/model on an
-        # existing key — keep the stored ciphertext and hint.
-        if not row:
-            raise DraftError("enter your API key")
-        ref, hint = row["secret_ref"], row["hint"]
+def _activate(conn, owner, profile):
     now = models._now_iso()
     conn.execute(
-        "INSERT INTO ai_keys (owner_email,secret_ref,provider,model,hint,"
-        "created_at,updated_at) VALUES (?,?,?,?,?,?,?) "
-        "ON CONFLICT(owner_email) DO UPDATE SET secret_ref=excluded.secret_ref,"
-        " provider=excluded.provider, model=excluded.model, hint=excluded.hint, "
-        "updated_at=excluded.updated_at "
-        # Explicit RETURNING so the Postgres shim does not append its default
-        # `RETURNING id` (ai_keys has no id column; its key is owner_email).
-        "RETURNING owner_email",
-        (owner, ref, provider, model, hint, now, now))
-    dbmod.safe_commit(conn)
+        "INSERT INTO ai_keys (owner_email,secret_ref,provider,model,hint,created_at,updated_at) "
+        "VALUES (?,?,?,?,?,?,?) ON CONFLICT(owner_email) DO UPDATE SET "
+        "secret_ref=excluded.secret_ref,provider=excluded.provider,model=excluded.model,"
+        "hint=excluded.hint,updated_at=excluded.updated_at RETURNING owner_email",
+        (owner, profile["secret_ref"], profile["provider"], profile["model"],
+         profile["hint"], now, now)).fetchone()
+
+
+def _save_profile(conn, owner, profile):
+    conn.execute(
+        "INSERT INTO ai_profiles(owner_email,secret_ref,provider,model,hint) "
+        "VALUES(?,?,?,?,?) ON CONFLICT(owner_email,secret_ref) DO UPDATE SET "
+        "provider=excluded.provider,model=excluded.model,hint=excluded.hint",
+        (owner, profile["secret_ref"], _norm_provider(profile["provider"]),
+         profile["model"] or _default_model(_norm_provider(profile["provider"])), profile["hint"]))
+
+
+def set_key(conn, owner: str, plaintext: str, model: str | None = None,
+            provider: str | None = None, *, add=False) -> None:
+    """Edit the active profile, or add an independent encrypted profile."""
+    if not owner or not secrets.available():
+        raise DraftError("sign in and configure server credential encryption to save AI keys")
+    plaintext = (plaintext or "").strip()
+    if provider and provider not in _PROVIDERS:
+        raise DraftError("unknown AI provider")
+    if plaintext and len(plaintext) < 12:
+        raise DraftError("that does not look like an API key")
+    with dbmod.atomic(conn):
+        old = conn.execute("SELECT * FROM ai_keys WHERE owner_email=?", (owner,)).fetchone()
+        provider = provider or (_norm_provider(old["provider"]) if old else "anthropic")
+        if not plaintext:
+            if not old or provider != _norm_provider(old["provider"]):
+                raise DraftError("enter an API key for this provider")
+            if add:
+                plaintext = secrets.get(conn, old["secret_ref"])
+                if not plaintext:
+                    raise DraftError("enter your API key")
+        if old and add:
+            _save_profile(conn, owner, old)  # Preserve pre-profile installations.
+        ref = old["secret_ref"] if old and not add else secrets.new_ref(_REF_PREFIX)
+        if plaintext:
+            secrets.put(conn, ref, plaintext)
+        profile = dict(secret_ref=ref, provider=provider,
+                       model=(model or "").strip() or _default_model(provider),
+                       hint=plaintext[-4:] if plaintext else old["hint"])
+        _save_profile(conn, owner, profile)
+        _activate(conn, owner, profile)
+
+
+def select_profile(conn, owner, profile_id):
+    with dbmod.atomic(conn):
+        row = conn.execute("SELECT * FROM ai_profiles WHERE owner_email=? AND id=?",
+                           (owner, profile_id)).fetchone()
+        if not row:
+            raise DraftError("AI profile not found")
+        _activate(conn, owner, row)
 
 
 def clear_key(conn, owner: str) -> None:
-    """Remove a member's stored key (and its ciphertext)."""
-    if not owner:
-        return
-    row = conn.execute("SELECT secret_ref FROM ai_keys WHERE owner_email=?",
-                       (owner,)).fetchone()
-    if row:
-        secrets.delete(conn, row["secret_ref"])
-    conn.execute("DELETE FROM ai_keys WHERE owner_email=?", (owner,))
-    dbmod.safe_commit(conn)
+    """Delete the active ciphertext and use the next saved profile if present."""
+    with dbmod.atomic(conn):
+        row = conn.execute("SELECT secret_ref FROM ai_keys WHERE owner_email=?", (owner,)).fetchone()
+        if row:
+            conn.execute("DELETE FROM ai_profiles WHERE owner_email=? AND secret_ref=?",
+                         (owner, row["secret_ref"]))
+            secrets.delete(conn, row["secret_ref"])
+            other = conn.execute("SELECT * FROM ai_profiles WHERE owner_email=? ORDER BY id LIMIT 1",
+                                 (owner,)).fetchone()
+            if other:
+                _activate(conn, owner, other)
+            else:
+                conn.execute("DELETE FROM ai_keys WHERE owner_email=?", (owner,))
+
+
+def profiles_status(conn, owner):
+    status = key_status(conn, owner)
+    profiles = conn.execute(
+        "SELECT p.id,p.provider,p.model,p.hint, p.secret_ref=k.secret_ref AS active "
+        "FROM ai_profiles p JOIN ai_keys k ON k.owner_email=p.owner_email "
+        "WHERE p.owner_email=? ORDER BY p.id", (owner,)).fetchall()
+    status["profiles"] = [dict(p) for p in profiles]
+    usage = conn.execute("SELECT provider,model,requests,tokens,unreported FROM ai_usage "
+                         "WHERE owner_email=? ORDER BY requests DESC", (owner,)).fetchall()
+    status["usage"] = [dict(u) for u in usage]
+    return status
 
 
 def key_status(conn, owner: str | None) -> dict:
@@ -229,21 +267,51 @@ def _prompt(contact: dict, company: dict, campaign: dict, step: int) -> str:
     return "Write the outreach email.\n" + "\n".join(lines)
 
 
+def _tracked_client(conn, key, model, provider):
+    owner = models.current_actor()
+    client = _make_client(key, model, provider)
+
+    def call(system, prompt):
+        try:
+            return client(system, prompt)
+        finally:
+            # Includes failed attempts, but never estimate tokens or log prompts.
+            usage = getattr(client, "usage", None)
+            total = None
+            if isinstance(usage, dict):
+                total = usage.get("total_tokens")
+                if total is None:
+                    parts = (usage.get("input_tokens"), usage.get("output_tokens"))
+                    if all(type(n) is int for n in parts):
+                        total = sum(parts)
+            known = type(total) is int and 0 <= total < 2**60
+            if owner:
+                conn.execute(
+                    "INSERT INTO ai_usage(owner_email,provider,model,requests,tokens,unreported) "
+                    "VALUES(?,?,?,1,?,?) ON CONFLICT(owner_email,provider,model) DO UPDATE SET "
+                    "requests=ai_usage.requests+1,tokens=ai_usage.tokens+excluded.tokens,"
+                    "unreported=ai_usage.unreported+excluded.unreported",
+                    (owner, provider, model, total if known else 0, int(not known)))
+                dbmod.safe_commit(conn)
+    return call
+
+
 def _make_client(api_key: str, model: str | None, provider: str = "anthropic"):
     """Build a live client bound to this member's key + model + provider."""
     provider = _norm_provider(provider)
     model = model or _default_model(provider)
 
     def client(system: str, prompt: str) -> str:
+        client.usage = {}
         spec = _OPENAI_COMPAT.get(provider)
         if spec is not None:
-            return _openai_compatible_call(spec[0], system, prompt, api_key, model)
-        return _anthropic_call(system, prompt, api_key, model)
+            return _openai_compatible_call(spec[0], system, prompt, api_key, model, client.usage)
+        return _anthropic_call(system, prompt, api_key, model, client.usage)
     return client
 
 
 def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
-                            model: str) -> str:
+                            model: str, usage=None) -> str:
     """POST to an OpenAI-compatible chat/completions endpoint (OpenRouter and
     friends) via stdlib urllib. Returns the assistant's text."""
     payload = json.dumps({
@@ -265,6 +333,8 @@ def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, ValueError, OSError) as e:
         raise DraftError(f"model request failed: {e}") from e
+    if usage is not None and isinstance(data, dict) and isinstance(data.get("usage"), dict):
+        usage.update(data["usage"])
     try:
         text = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
@@ -277,7 +347,7 @@ def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
     return text
 
 
-def _anthropic_call(system: str, prompt: str, api_key: str, model: str) -> str:
+def _anthropic_call(system: str, prompt: str, api_key: str, model: str, usage=None) -> str:
     """POST to the Anthropic Messages API via stdlib urllib, using the given
     key + model. Returns the assistant's text. Raises DraftError on failure."""
     payload = json.dumps({
@@ -298,6 +368,8 @@ def _anthropic_call(system: str, prompt: str, api_key: str, model: str) -> str:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, ValueError, OSError) as e:
         raise DraftError(f"Anthropic request failed: {e}") from e
+    if usage is not None and isinstance(data, dict) and isinstance(data.get("usage"), dict):
+        usage.update(data["usage"])
     parts = data.get("content") or []
     text = "".join(p.get("text", "") for p in parts
                    if isinstance(p, dict) and p.get("type") == "text")
@@ -362,7 +434,7 @@ def complete_json(conn, system: str, prompt: str, client=None):
         key, model, provider = _key_and_model(conn, models.current_actor())
         if not key:
             raise DraftError("add your AI key in Settings to use this")
-        client = _make_client(key, model, provider)
+        client = _tracked_client(conn, key, model, provider)
     return _extract_json(client(system, prompt))
 
 
@@ -400,6 +472,8 @@ def draft_for_message(conn, message_id: int, client=None) -> dict:
     api_key = model = provider = None
     if client is None:
         api_key, model, provider = _key_and_model(conn, models.current_actor())
+    if client is None and api_key:
+        client = _tracked_client(conn, api_key, model, provider)
     return draft_fields(contact, company, campaign, m.get("step_number") or 1,
                         api_key=api_key, model=model, provider=provider,
                         client=client)
