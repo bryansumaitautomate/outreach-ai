@@ -717,6 +717,17 @@ def campaign_retry(conn, params, body, campaign_id: int):
         raise ApiError(404, "campaign not found")
 
 
+def message_confirm_sent(conn, params, body, message_id: int):
+    """The member checked: an unconfirmed email did reach the mail service."""
+    try:
+        models.confirm_sent(conn, message_id)
+    except KeyError:
+        raise ApiError(404, "message not found")
+    except models.StaleReviewError as e:
+        raise ApiError(409, str(e))
+    return 200, {"ok": True}
+
+
 def campaign_simulate_send(conn, params, body, campaign_id: int):
     """Explicitly a simulation. Sends nothing; flips approved->sent locally."""
     try:
@@ -774,7 +785,10 @@ def messages_list(conn, params, body):
     cid = _id_param(params, "campaign_id")
     msgs = models.list_messages(conn, status=params.get("status", ""), campaign_id=cid)
     if cid and msgs:
-        models.add_send_issues(conn, msgs, (models.get_campaign(conn, cid) or {}).get("owner_email"))
+        campaign = models.get_campaign(conn, cid)
+        if campaign:
+            models.add_send_issues(conn, msgs, campaign["owner_email"])
+            models.add_waiting(conn, msgs, campaign)
     return 200, {"messages": msgs}
 
 

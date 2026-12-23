@@ -2266,6 +2266,135 @@ class LiveSendTest(unittest.TestCase):
                 self.assertNotIn("hunter2", text)
                 self.assertFalse(final)
 
+    def _smtp(self, after_data):
+        """A real local SMTP server; after_data(conn) runs once it has the email."""
+        import socket
+        import threading
+        from outreach import mailer
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+        got = []
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c, c.makefile("rb") as f:
+                    c.sendall(b"220 hi\r\n")
+                    for line in f:
+                        verb = line[:4].upper()
+                        if verb == b"DATA":
+                            c.sendall(b"354 go\r\n")
+                            while f.readline() not in (b".\r\n", b""):
+                                pass
+                            got.append(1)
+                            if not after_data(c):
+                                break
+                        elif verb == b"QUIT":
+                            c.sendall(b"500 no goodbye\r\n")
+                            break
+                        else:
+                            c.sendall(b"250 ok\r\n")
+        threading.Thread(target=serve, daemon=True).start()
+        st = mailer.SmtpSettings(host="127.0.0.1", port=srv.getsockname()[1],
+                                 security="none", from_email="me@a.example", timeout=5)
+        return got, lambda to, s, b, *a, **k: mailer.send(to, s, b, settings=st)
+
+    def test_unconfirmed_smtp_send_is_never_repeated_by_itself(self):
+        camp, mid = self._approved()
+        got, send = self._smtp(lambda c: False)         # takes the email, then vanishes
+        for _ in range(3):
+            r = models.run_send_simulation(self.conn, camp, send_fn=send)
+        self.assertEqual((len(got), r["sent"], r["held"]), (1, 0, {"send_failed": 1}))
+        self.assertEqual(self._issue(camp)["state"], "unconfirmed")
+        self.assertEqual(models.list_campaigns(self.conn)[0]["stats"],
+                         {"approved": 1, "unconfirmed": 1})
+        # "Retry all" leaves it alone; only choosing this email resends it.
+        self.assertEqual(models.retry_failed(self.conn, camp), 0)
+        self.assertEqual(models.retry_failed(self.conn, camp, [mid]), 1)
+        models.run_send_simulation(self.conn, camp, send_fn=send)
+        self.assertEqual(len(got), 2)
+        self.conn.execute("UPDATE campaigns SET owner_email='me@a.example'")
+        self.conn.execute("UPDATE contacts SET owner_email='me@a.example'")
+        self.conn.commit()
+        self.addCleanup(models.set_actor, None)
+        models.set_actor("other@b.example")
+        with self.assertRaises(KeyError):               # not their email
+            models.confirm_sent(self.conn, mid)
+        models.set_actor("me@a.example")
+        models.confirm_sent(self.conn, mid)
+        m = models.get_message(self.conn, mid)
+        self.assertEqual((m["status"], m["send_error"]), ("sent", None))
+        self.assertTrue(m["sent_at"])
+        with self.assertRaises(models.StaleReviewError):
+            models.confirm_sent(self.conn, mid)
+
+    def test_smtp_answers_settle_the_send(self):
+        camp, mid = self._approved()
+        got, refuse = self._smtp(lambda c: c.sendall(b"554 no\r\n") or True)
+        models.run_send_simulation(self.conn, camp, send_fn=refuse)
+        self.assertEqual(self._issue(camp)["state"], "retrying")
+        with self.assertRaises(models.StaleReviewError):
+            models.confirm_sent(self.conn, mid)
+        # Accepted, then a rude goodbye: still sent.
+        got, accept = self._smtp(lambda c: c.sendall(b"250 ok\r\n") or True)
+        self.assertEqual(models.run_send_simulation(self.conn, camp, send_fn=accept)["sent"], 1)
+
+    def test_lost_provider_answers(self):
+        import io
+        import urllib.error
+        from outreach import providers
+
+        def raising(e):
+            def opener(req, timeout=None):
+                raise e
+            return opener
+        gateway = urllib.error.HTTPError("u", 504, "x", {}, io.BytesIO(b"<html>"))
+        answered = urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(
+            b'{"ErrorCode": 300, "Message": "bad"}'))
+        cases = [(providers.postmark_send, TimeoutError("read"), True),
+                 (providers.postmark_send, gateway, True),
+                 (providers.postmark_send, answered, False),
+                 (providers.postmark_send, urllib.error.URLError("dns"), False),
+                 # Resend drops a repeat carrying the same key.
+                 (providers.resend_send, TimeoutError("read"), False)]
+        for send, error, unconfirmed in cases:
+            with self.subTest(f"{send.__name__} {error!r}"):
+                with self.assertRaises(providers.ProviderError) as cm:
+                    send({"api_key": "k", "server_token": "k"}, "a@a.example", None,
+                         "b@b.example", "s", "t", None, message_id=1, _opener=raising(error))
+                self.assertEqual(cm.exception.unconfirmed, unconfirmed)
+
+    def test_waiting_email_says_what_it_waits_for(self):
+        from datetime import datetime, timezone
+        camp, mid = self._approved()
+
+        def waiting(hour, minute=0, day=23, **change):
+            if change:
+                models.update_campaign(self.conn, camp, change)
+            msgs = models.list_messages(self.conn, campaign_id=camp)
+            models.add_send_issues(self.conn, msgs, None)
+            models.add_waiting(self.conn, msgs, models.get_campaign(self.conn, camp),
+                               datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc))
+            return msgs[0].get("waiting", {}).get("text")
+        self.assertIn("isn’t active", waiting(4))
+        # 12:00 UTC is 8 PM in Manila, exactly when quiet hours begin.
+        quiet = "Quiet hours. Sends after 8:00 AM {} (Asia/Manila)."
+        self.assertEqual(waiting(12, status="active", timezone="Asia/Manila",
+                                 quiet_start="20:00", quiet_end="08:00"), quiet.format("tomorrow"))
+        self.assertEqual(waiting(17), quiet.format("today"))        # 1 AM
+        self.assertIn("upcoming sending run", waiting(11, 59))
+        self.assertIn("upcoming sending run", waiting(0))           # 8 AM sharp
+        self.assertIn("limit of 0 is reached", waiting(4, daily_limit=0))
+        models.update_campaign(self.conn, camp, {"daily_limit": 5})
+        models.schedule_message(self.conn, mid, "2026-12-24T09:30:00", 1)
+        self.assertEqual(waiting(4), "Scheduled for 9:30 AM tomorrow (Asia/Manila).")
+        self.assertIn("upcoming sending run", waiting(2, day=24))
+        models.add_suppression(self.conn, email="one@a.example", reason="opt_out")
+        self.assertIsNone(waiting(4))                               # an issue wins
+
     def test_overlapping_passes_email_each_person_once(self):
         """The worker and a manual Send can evaluate the same approved draft;
         only the pass that wins the claim may transmit it."""

@@ -1484,5 +1484,7 @@ body[data-ui="new"] .nova-widget-panel .nova-input { margin: 8px auto 6px; }
 .w-why { margin-top: 4px; max-width: 280px; font-size: 12.5px; line-height: 1.4; color: var(--w-ink-2); white-space: normal; }
 .w-note ul { margin: 6px 0 0; padding-left: 18px; }
 body[data-ui="new"] .nav-count.is-alert { background: var(--w-bad); color: #fff; }
+#cgPeople th { overflow-wrap: normal; word-break: normal; }
+#cgPeople .ct-name .w-li-main { min-width: 7ch; }
 .w-problems { display: grid; gap: 10px; margin-bottom: 12px; }
 body[data-ui="new"] .w-status.warn { background: var(--w-warn-soft); color: var(--w-warn-ink); }

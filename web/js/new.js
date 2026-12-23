@@ -531,7 +531,7 @@ const HELD_REASON = {
   recipient_changed: "recipient address changed since review",
   stale_state: "the draft changed during sending — review again",
   send_error: "failed to send — the reason is on each contact in the campaign",
-  send_failed: "failed too many times — open the campaign and press Retry",
+  send_failed: "sending was stopped after a problem — open the campaign to see what to do",
   no_sender: "no connected mailbox or domain can send it",
   scheduled_future: "scheduled for a later time",
 };
@@ -1375,7 +1375,8 @@ function campaignOutcome(stats) {
   add((s.pending_approval || 0), "review", "to review");
   add(s.failed || 0, "bounced", "failed");
   add(s.retrying || 0, "warn", "retrying");
-  add((s.scheduled || 0) + (s.approved || 0) - (s.failed || 0) - (s.retrying || 0), "scheduled", "queued");
+  add(s.unconfirmed || 0, "warn", "not confirmed");
+  add((s.scheduled || 0) + (s.approved || 0) - (s.failed || 0) - (s.retrying || 0) - (s.unconfirmed || 0), "scheduled", "queued");
   return parts.length ? `<div class="w-chips">${parts.join("")}</div>` : `<span class="w-faint">—</span>`;
 }
 
@@ -1386,6 +1387,7 @@ function campaignProblems(camps) {
     if (c.status === "active" && c.send_problem && waiting)
       return [[c, `${waiting} email${waiting === 1 ? " is" : "s are"} waiting. ${c.send_problem}`]];
     if (s.failed) return [[c, `${s.failed} email${s.failed === 1 ? "" : "s"} failed to send.`]];
+    if (s.unconfirmed) return [[c, `${s.unconfirmed} email${s.unconfirmed === 1 ? "" : "s"} may or may not have been sent. Please check.`]];
     return [];
   });
 }
@@ -1746,10 +1748,15 @@ NV.campaign = async (el, id) => {
   };
   // An approved email that isn't going out says so, with the reason.
   const ISSUE = { failed: ["bounced", "Failed to send"], retrying: ["warn", "Failed, will retry"],
-    blocked: ["bounced", "Won’t send"] };
+    blocked: ["bounced", "Won’t send"], unconfirmed: ["warn", "Not confirmed"] };
   const issueCell = (list) => {
     const m = list.find((x) => x.issue);
-    if (!m) return "";
+    if (!m) {
+      // Approved and fine, just not sent yet: say what it is waiting for.
+      const w = list.find((x) => x.waiting);
+      return w ? `<span class="w-status scheduled">${w.waiting.reason === "scheduled" ? "Scheduled"
+        : w.waiting.reason === "inactive" ? "Approved" : "Waiting"}</span><div class="w-why">${esc(w.waiting.text)}</div>` : "";
+    }
     const [cls, label] = ISSUE[m.issue.state];
     return `<span class="w-status ${cls}">${label}</span><div class="w-why">${esc(m.issue.text)}</div>`;
   };
@@ -1772,7 +1779,8 @@ NV.campaign = async (el, id) => {
         <td>${issueCell(list) || msgChip(best.status)}</td>
         <td class="w-cell-actions">${list.some((x) => x.issue?.state === "failed")
           ? `<button class="btn sm" data-retry="${list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join()}">Retry</button> ` : ""}${list.filter((x) => x.issue?.reapprove).slice(0, 1).map((x) =>
-          `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
+          `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}${list.filter((x) => x.issue?.state === "unconfirmed").slice(0, 1).map((x) =>
+          `<button class="btn sm" data-was-sent="${x.id}">It was sent</button> <button class="btn sm" data-send-again="${x.id}">Send again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
     }).join("");
     return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
       <div class="w-panel w-panel-body flush"><table class="w-table" id="cgPeople">
@@ -1793,8 +1801,11 @@ NV.campaign = async (el, id) => {
 
   const isActive = c.status === "active";
   const inState = (s) => msgs.filter((m) => m.issue?.state === s);
-  const failed = inState("failed"), retrying = inState("retrying"), blocked = inState("blocked");
-  const goingOut = msgs.filter((m) => m.status === "approved" && !["failed", "blocked"].includes(m.issue?.state)).length;
+  const failed = inState("failed"), retrying = inState("retrying"), blocked = inState("blocked"),
+    unconfirmed = inState("unconfirmed");
+  const goingOut = msgs.filter((m) => m.status === "approved" && !["failed", "blocked", "unconfirmed"].includes(m.issue?.state)).length;
+  // One reason holding the whole campaign back, such as quiet hours.
+  const hold = msgs.find((m) => ["quiet_hours", "daily_limit"].includes(m.waiting?.reason))?.waiting.text;
   const reasons = (list) => {
     const n = {};
     list.forEach((m) => { n[m.issue.text] = (n[m.issue.text] || 0) + 1; });
@@ -1809,6 +1820,9 @@ NV.campaign = async (el, id) => {
       <button class="btn sm primary" id="cgRetry">Retry ${failed.length === 1 ? "it" : "all " + failed.length}</button></div>` : "",
     retrying.length ? `<div class="w-note warn" role="status">${wic("send")}
       <div><strong>${retrying.length} email${retrying.length === 1 ? "" : "s"} didn’t go out yet.</strong> ${isActive ? "They are tried again automatically, up to 3 times." : "They are tried again once the campaign is active."}${reasons(retrying)}</div></div>` : "",
+    unconfirmed.length ? `<div class="w-note warn" role="status">${wic("send")}
+      <div><strong>${unconfirmed.length} email${unconfirmed.length === 1 ? "" : "s"} may or may not have been sent.</strong> To avoid emailing someone twice, Outreach won’t try again by itself.${reasons(unconfirmed)}
+        Then choose <strong>It was sent</strong> or <strong>Send again</strong> next to each person below.</div></div>` : "",
     blocked.length ? `<div class="w-note warn" role="status">${wic("send")}
       <div><strong>${blocked.length} approved email${blocked.length === 1 ? "" : "s"} won’t be sent.</strong>${reasons(blocked)}</div></div>` : "",
   ].join("");
@@ -1817,7 +1831,7 @@ NV.campaign = async (el, id) => {
     : isDone ? "Completed — everything has been sent"
     : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off");
   const actSub = isActive
-    ? `The worker sends approved emails on schedule.${goingOut ? ` <strong>${goingOut}</strong> approved and waiting to go out.` : ""}`
+    ? `The worker sends approved emails on schedule.${goingOut ? ` <strong>${goingOut}</strong> approved and waiting to go out.` : ""}${hold ? ` ${esc(hold)}` : ""}`
     : isDone
       ? "This campaign sent every approved email with nothing left in flight, so the worker stopped it automatically. Add contacts or drafts and reactivate to send more."
       : "Activate to schedule approved emails. Unapproved drafts stay in Review.";
@@ -1882,6 +1896,23 @@ NV.campaign = async (el, id) => {
   if ($("#cgRetry")) $("#cgRetry").onclick = (e) => retry(e.currentTarget);
   $$("[data-retry]", el).forEach((b) => {
     b.onclick = () => retry(b, b.dataset.retry.split(",").map(Number));
+  });
+
+  // The mail service never confirmed these, so a person decides.
+  $$("[data-was-sent]", el).forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api(`/api/messages/${b.dataset.wasSent}/confirm-sent`, { body: {} });
+        toast("Marked as sent", "ok"); refreshCampaignAlerts(); navigate();
+      } catch (e) { b.disabled = false; toast(e.message, "bad"); }
+    };
+  });
+  $$("[data-send-again]", el).forEach((b) => {
+    b.onclick = async () => {
+      if (await confirmDialog("This email may already have been delivered. Send it again only if it isn’t in your Sent folder or your mail service’s activity log.",
+        { title: "Send this email again?", confirmLabel: "Send again" })) retry(b, [Number(b.dataset.sendAgain)]);
+    };
   });
 
   // The address changed after approval: show the exact email again, then

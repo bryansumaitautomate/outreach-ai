@@ -24,6 +24,7 @@ Two kinds of provider:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -33,7 +34,13 @@ _UA = "outreach-ai/1.0 (+https://outreach-ai.vercel.app)"
 
 
 class ProviderError(RuntimeError):
-    """A provider API call failed. The message is safe to show the user."""
+    """A provider API call failed. The message is safe to show the user.
+    ``unconfirmed`` means the request was delivered but no usable answer came
+    back, so the provider may have acted on it."""
+
+    def __init__(self, message: str, unconfirmed: bool = False):
+        super().__init__(message)
+        self.unconfirmed = unconfirmed
 
 
 # --------------------------------------------------------------------------
@@ -70,8 +77,11 @@ def _http(method: str, url: str, headers: dict, body=None,
         except ValueError:
             payload = {"message": raw[:300]}
         return int(e.code), payload
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except urllib.error.URLError as e:      # the request never got through
         raise ProviderError(f"could not reach the email provider: {e}") from e
+    except (http.client.HTTPException, OSError, ValueError) as e:
+        raise ProviderError(f"could not reach the email provider: {e}",
+                            unconfirmed=True) from e
 
 
 def _rec(label, rtype, name, value, ttl="Auto", priority=None, status=None) -> dict:
@@ -224,8 +234,13 @@ def resend_send(creds: dict, from_email, from_name, to, subject, text, html,
         # the same key and Resend does not send it a second time (24 h window).
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8"))
         headers["Idempotency-Key"] = f"outreach-{message_id}-{digest.hexdigest()[:32]}"
-    st, p = _http("POST", f"{_RESEND_BASE}/emails", headers,
-                  payload, _opener=_opener)
+    try:
+        st, p = _http("POST", f"{_RESEND_BASE}/emails", headers,
+                      payload, _opener=_opener)
+    except ProviderError as e:
+        if message_id is not None:
+            e.unconfirmed = False       # the key above makes a retry safe
+        raise
     if st >= 400:
         raise ProviderError(_err("Resend", p, st))
     return p.get("id") or ""
@@ -312,7 +327,10 @@ def postmark_send(creds: dict, from_email, from_name, to, subject, text, html,
                   _pm_send_headers(creds.get("server_token", "")), payload,
                   _opener=_opener)
     if st >= 400 or int(p.get("ErrorCode", 0) or 0) != 0:
-        raise ProviderError(_err("Postmark", p, st))
+        # A gateway error without Postmark's own error code settles nothing,
+        # and Postmark has no key that would make a repeat safe.
+        raise ProviderError(_err("Postmark", p, st),
+                            unconfirmed=st in (500, 502, 504) and "ErrorCode" not in p)
     return str(p.get("MessageID") or "")
 
 

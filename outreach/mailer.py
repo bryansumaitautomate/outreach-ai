@@ -26,7 +26,20 @@ from . import config
 
 class MailerError(RuntimeError):
     """A message could not be sent. The dispatch pass treats this as 'held'
-    (the message is NOT marked sent) and records the reason."""
+    (the message is NOT marked sent) and records the reason.
+
+    ``unconfirmed`` means the mail server had been handed the email but its
+    answer never came, so it may have gone out. It must not be resent
+    automatically."""
+
+    def __init__(self, message: str, unconfirmed: bool = False):
+        super().__init__(message)
+        self.unconfirmed = unconfirmed
+
+
+# Stored as the message's send_error; models tells these apart by this text.
+UNCONFIRMED = ("The connection dropped before your mail service confirmed this email, so it may "
+               "have been sent. Check your Sent folder or mail service’s activity log.")
 
 
 @dataclass(frozen=True)
@@ -113,13 +126,22 @@ def send(to_email: str, subject: str, body: str,
     if not st.configured():
         raise MailerError("SMTP is not configured")
     msg = _build(to_email, subject, body, from_email, from_name, message_id, st)
+    s = None
     try:
-        with _connect(st) as s:
-            if st.user:
-                s.login(st.user, st.password)
-            s.send_message(msg)
+        s = _connect(st)
+        if st.user:
+            s.login(st.user, st.password)
+        s.send_message(msg)
     except (smtplib.SMTPException, ssl.SSLError, OSError) as e:
-        raise MailerError(f"SMTP send failed: {e}") from e
+        raise MailerError(f"SMTP send failed: {e}",
+                          unconfirmed=getattr(s, "awaiting_receipt", False)) from e
+    finally:
+        # The email's fate is settled; a failed goodbye must not change it.
+        if s is not None:
+            try:
+                s.quit()
+            except (smtplib.SMTPException, OSError):
+                s.close()
 
 
 def verify_connection(settings: "SmtpSettings | None" = None) -> None:
@@ -142,13 +164,32 @@ def verify_connection(settings: "SmtpSettings | None" = None) -> None:
         raise MailerError(f"SMTP connect/login failed: {e}") from e
 
 
+class _TracksReceipt:
+    """Knows whether the server is still to answer for an email's content:
+    354 means "send it", and the next reply says if it was accepted."""
+    awaiting_receipt = False
+
+    def getreply(self):
+        reply = super().getreply()
+        self.awaiting_receipt = reply[0] == 354
+        return reply
+
+
+class _SMTP(_TracksReceipt, smtplib.SMTP):
+    pass
+
+
+class _SMTP_SSL(_TracksReceipt, smtplib.SMTP_SSL):
+    pass
+
+
 def _connect(st: "SmtpSettings"):
     """Open an SMTP connection honoring the identity's transport security.
     Returns a context-manager SMTP object (not yet authenticated)."""
     if st.security == "ssl":
         ctx = ssl.create_default_context()
-        return smtplib.SMTP_SSL(st.host, st.port, timeout=st.timeout, context=ctx)
-    s = smtplib.SMTP(st.host, st.port, timeout=st.timeout)
+        return _SMTP_SSL(st.host, st.port, timeout=st.timeout, context=ctx)
+    s = _SMTP(st.host, st.port, timeout=st.timeout)
     s.ehlo()
     if st.security != "none":
         s.starttls(context=ssl.create_default_context())
@@ -159,6 +200,8 @@ def _connect(st: "SmtpSettings"):
 def explain(error) -> tuple[str, bool]:
     """(what went wrong in plain words, whether retrying is pointless) for a
     failed send. The raw error stays in the event log only."""
+    if getattr(error, "unconfirmed", False):
+        return UNCONFIRMED, True
     cause = error.__cause__ or error
     raw = str(error)
     low = raw.lower()

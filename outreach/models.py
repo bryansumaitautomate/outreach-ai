@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import db as dbmod
-from . import personalize, scheduler, verify
+from . import mailer, personalize, scheduler, verify
 
 
 def _now_iso() -> str:
@@ -452,19 +452,22 @@ def list_campaigns(conn) -> list[dict]:
         # Outcome breakdown so the campaigns list can show what happened
         # (sent / replied / bounced / still-needs-review …) at a glance.
         stats = {}
-        failed = retrying = 0
+        failed = retrying = unconfirmed = 0
         for r in conn.execute(
                 "SELECT status, COUNT(*), "
                 "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts>=? THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts<? THEN 1 ELSE 0 END) "
+                "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts<? THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN send_error=? THEN 1 ELSE 0 END) "
                 "FROM messages WHERE campaign_id=? GROUP BY status",
-                (MAX_SEND_ATTEMPTS, MAX_SEND_ATTEMPTS, c["id"])).fetchall():
+                (MAX_SEND_ATTEMPTS, MAX_SEND_ATTEMPTS, mailer.UNCONFIRMED, c["id"])).fetchall():
             stats[r[0]] = r[1]
             if r[0] in ("approved", "scheduled"):
-                failed += r[2]
+                failed += r[2] - r[4]
                 retrying += r[3]
-        # Both are also counted under approved/scheduled above.
-        stats.update({k: n for k, n in (("failed", failed), ("retrying", retrying)) if n})
+                unconfirmed += r[4]
+        # All are also counted under approved/scheduled above.
+        stats.update({k: n for k, n in (("failed", failed), ("retrying", retrying),
+                                             ("unconfirmed", unconfirmed)) if n})
         c["stats"] = stats
     return out
 
@@ -1713,7 +1716,6 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
                 campaign.get("from_email"), campaign.get("from_name"),
                 message_id=m["id"])
     except Exception as e:  # mailer/provider errors; stay defensive
-        from . import mailer
         why, final = mailer.explain(e)
         conn.execute(
             "UPDATE messages SET status=?, sent_at=NULL, updated_at=?, send_error=?, "
@@ -1745,19 +1747,83 @@ def add_send_issues(conn, msgs: list[dict], owner: str | None) -> None:
             m["issue"] = {"state": "blocked", "reapprove": True,
                           "text": "The address changed after you approved it. Approve it again to send."}
         elif m.get("send_error"):
-            final = m["send_attempts"] >= MAX_SEND_ATTEMPTS
-            m["issue"] = {"state": "failed" if final else "retrying", "text": m["send_error"]}
+            state = ("unconfirmed" if m["send_error"] == mailer.UNCONFIRMED else
+                     "failed" if m["send_attempts"] >= MAX_SEND_ATTEMPTS else "retrying")
+            m["issue"] = {"state": state, "text": m["send_error"]}
+
+
+def add_waiting(conn, msgs: list[dict], campaign: dict, now: datetime | None = None) -> None:
+    """Give each approved email that is fine but hasn't gone out yet a
+    ``waiting``: the reason, and what it says to the member. Run after
+    add_send_issues. Checks follow the order the send pass applies them."""
+    from . import timezones
+    now = now or datetime.now(timezone.utc)
+    zone = campaign.get("timezone") or timezones.DEFAULT_ZONE
+    local = timezones.to_zone(now, zone)
+
+    def clock(when):
+        days = (when.date() - local.date()).days
+        day = {0: "today", 1: "tomorrow"}.get(days, f"on {when.strftime('%b')} {when.day}")
+        return f"{when.hour % 12 or 12}:{when.minute:02d} {'AM' if when.hour < 12 else 'PM'} {day}"
+
+    qs, qe = campaign["quiet_start"], campaign["quiet_end"]
+    if campaign["status"] != "active":
+        every = ("inactive", "This campaign isn’t active. Activate it to send.")
+    elif campaign.get("send_problem"):
+        every = ("no_sender", "Waiting for a working sender.")
+    elif scheduler.is_within_quiet_hours(local, qs, qe):
+        opens = scheduler.next_send_time(local.replace(tzinfo=None), qs, qe)
+        every = ("quiet_hours", f"Quiet hours. Sends after {clock(opens)} ({zone}).")
+    elif conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE campaign_id=? AND status='sent' "
+            "AND substr(IFNULL(sent_at,''),1,10)=?",
+            (campaign["id"], local.date().isoformat())).fetchone()[0] >= campaign["daily_limit"]:
+        every = ("daily_limit", f"Today’s limit of {campaign['daily_limit']} is reached. "
+                                "Sending continues tomorrow.")
+    else:
+        every = ("next_run", "Goes out in an upcoming sending run.")
+    for m in msgs:
+        if m["status"] not in ("approved", "scheduled") or m.get("issue"):
+            continue
+        reason, text = every
+        if m["status"] == "scheduled" and reason != "inactive":
+            due = scheduler._due(m.get("scheduled_at"), now)
+            if due is None:
+                reason, text = "schedule_invalid", "Its send time isn’t valid. Schedule it again."
+            elif not due:
+                when = timezones.to_zone(datetime.fromisoformat(m["scheduled_at"].strip()), zone)
+                reason, text = "scheduled", f"Scheduled for {clock(when)} ({zone})."
+        m["waiting"] = {"reason": reason, "text": text}
+
+
+def confirm_sent(conn, message_id: int) -> None:
+    """A person checked and the unconfirmed email did go out: record it as sent
+    when it was attempted, so follow-ups and limits count it."""
+    m = get_message(conn, message_id)
+    if not m:
+        raise KeyError(message_id)
+    cur = conn.execute(
+        "UPDATE messages SET status='sent', sent_at=updated_at, updated_at=?, send_error=NULL "
+        "WHERE id=? AND send_error=? AND status IN ('approved','scheduled')",
+        (_now_iso(), message_id, mailer.UNCONFIRMED))
+    dbmod.safe_commit(conn)
+    if cur.rowcount != 1:
+        raise StaleReviewError("This email is no longer waiting to be confirmed.")
+    log_event(conn, "message_sent", entity=f"message:{message_id}",
+              meta={"simulated": False, "confirmed_by_member": True})
 
 
 def retry_failed(conn, campaign_id: int, ids=None) -> int:
     """Let failed emails be tried again. Approval is untouched, so exactly what
-    was approved goes out. Returns how many were released."""
+    was approved goes out. Unconfirmed emails may already have been delivered,
+    so only naming them in ``ids`` releases them. Returns how many were."""
     if not get_campaign(conn, campaign_id):
         raise KeyError(campaign_id)
-    rows = [r[0] for r in conn.execute(
-        "SELECT id FROM messages WHERE campaign_id=? AND send_error IS NOT NULL "
-        "AND status IN ('approved','scheduled')", (campaign_id,)).fetchall()]
-    rows = [i for i in rows if ids is None or i in ids]
+    rows = conn.execute(
+        "SELECT id, send_error FROM messages WHERE campaign_id=? AND send_error IS NOT NULL "
+        "AND status IN ('approved','scheduled')", (campaign_id,)).fetchall()
+    rows = [r[0] for r in rows
+            if (r[1] != mailer.UNCONFIRMED if ids is None else r[0] in ids)]
     for part in dbmod._chunks(rows):
         conn.execute("UPDATE messages SET send_attempts=0, send_error=NULL, updated_at=? "
                      "WHERE status IN ('approved','scheduled') AND id IN ("

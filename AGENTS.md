@@ -34,6 +34,10 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - **Never fake a send:** when hosted with no working sender, hold the mail; don't mark it sent.
 - **Say why:** a failed send keeps its approval and records a plain reason (`mailer.explain`). It stops after
   `models.MAX_SEND_ATTEMPTS` until someone presses Retry. Raw errors go to the event log only.
+  Approved mail that is only waiting says for what (`models.add_waiting`).
+- **Unconfirmed sends:** if the connection drops after the email was handed over, it may have gone out. Never resend
+  it automatically (`mailer.UNCONFIRMED`); a person picks "It was sent" or "Send again". Resend is exempt: it gets an
+  idempotency key, valid for 24 hours.
 - **Isolation:** scope every member-facing query with `models._scope()`. No actor (worker, tests) means unscoped.
 - **Suppression:** opt-outs and bounces always win. Rows with a NULL owner apply to every workspace.
 - **Time zones:** quiet hours use the campaign's own zone.

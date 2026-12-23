@@ -248,6 +248,8 @@ def _snapshot(conn, text="", open_campaign=None) -> dict:
         failing = c["stats"].get("failed", 0) + c["stats"].get("retrying", 0)
         if failing:
             camps[-1]["emails_failing_to_send"] = failing
+        if c["stats"].get("unconfirmed"):
+            camps[-1]["emails_not_confirmed_sent"] = c["stats"]["unconfirmed"]
         if c.get("send_problem") and c.get("status") == "active":
             camps[-1]["sending_problem"] = c["send_problem"]
     all_lists = models.list_contact_lists(conn)
