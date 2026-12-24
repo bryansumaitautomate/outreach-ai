@@ -37,7 +37,7 @@ ACTION_TYPES = (
     # contacts
     "create_contact", "delete_contact",
     # campaigns
-    "create_campaign", "rename_campaign", "delete_campaign",
+    "create_campaign", "rename_campaign", "delete_campaign", "remove_from_campaign",
     "create_first_step", "add_followup", "edit_step", "edit_draft", "edit_contact", "configure_campaign", "generate_drafts",
     "show_drafts", "set_campaign_from", "set_campaign_status",
     "approve_and_send",
@@ -90,6 +90,16 @@ _SYSTEM = (
     "return no write actions. When only one sensible reading exists, or a default is "
     "described here (such as picking a ready sender), act without asking. Never ask "
     "the same question twice.\n"
+    "DO THE WHOLE JOB: people type fast, with typos and half sentences. Work out what "
+    "they mean and do every part in one reply, in order. Fill in ordinary details "
+    "yourself: write the subject and body of each email, choose sensible names and "
+    "waits, pick a ready sender. Never ask the user to spell out something you can "
+    "decide, and never tell them how to phrase a request. '2 sequences, 1 delay' means "
+    "two emails, the second 1 day after the first. Example — 'create a campaign Foo, add "
+    "jo@x.com, 2 steps 1 day apart, then draft': create_campaign Foo; create_first_step; "
+    "add_followup step 2 with wait_days 1; generate_drafts with \"emails\":[\"jo@x.com\"], "
+    "all with \"campaign_name\":\"Foo\". If something essential is truly missing, ask "
+    "ONE short, specific question in \"clarify\".\n"
     "HOW YOU ACT:\n"
     "- You can perform only the actions below, "
     "and you carry them out yourself — the user does not click buttons.\n"
@@ -132,19 +142,23 @@ _SYSTEM = (
     '  {"type":"create_contact","first_name":"<name>","last_name":"<name>","email":"<addr>","company_id":<int or omit>}\n'
     '  {"type":"edit_contact","contact_id":<int>,"first_name":"","last_name":"",'
     '"email":"","title":"","company_name":""} — include only the fields to change.\n'
-    '  {"type":"delete_contact","contact_id":<int>,"contact_name":"<name>"}\n'
+    '  {"type":"delete_contact","contact_id":<int>,"contact_name":"<name>"} '
+    "— erases the person everywhere, with their email history. Only when asked to delete "
+    "the contact itself. To take someone out of a campaign use remove_from_campaign.\n"
     "  Campaigns (for ALL of these, if you created the campaign in THIS same reply "
     "its id does not exist yet — omit campaign_id and pass only campaign_name, and "
     "put create_campaign first):\n"
     '  {"type":"create_campaign","name":"<campaign name>"}\n'
     '  {"type":"rename_campaign","campaign_id":<int>,"name":"<new name>"}\n'
     '  {"type":"delete_campaign","campaign_id":<int>,"campaign_name":"<name>"}\n'
+    '  {"type":"remove_from_campaign","campaign_id":<int>,"contact_id":<int>} '
+    "— stop emailing one person in one campaign; the contact is kept.\n"
     '  {"type":"configure_campaign","campaign_id":<int>,"daily_limit":<1-2000>,'
     '"timezone":"<IANA zone>","quiet_start":"HH:MM","quiet_end":"HH:MM"} '
     "— include only requested settings; quiet hours must be paired.\n"
     '  {"type":"add_followup","campaign_id":<int>,"step_number":<2-10>,'
     '"wait_days":<1-90>,"subject":"<subject>","body":"<email>"} '
-    "— append the next step only.\n"
+    "— append the next step. step_number may be omitted.\n"
     '  {"type":"create_first_step","campaign_id":<int>,"subject":"<subject>","body":"<email>"}\n'
     '  {"type":"edit_step","campaign_id":<int>,"step_number":<1-10>,"subject":"<optional>",'
     '"body":"<optional>","wait_days":<optional 0-90>} '
@@ -175,6 +189,11 @@ _SYSTEM = (
     "substitute a different list. If unsure which list, ask first. To leave people "
     "out, add \"exclude_contact_ids\":[<ids>] or \"exclude_list_ids\":[<ids>]. Keep "
     "the list and exclusions the user already chose when they follow up.\n"
+    "     — for particular people pass \"contact_ids\":[<ids>] and/or \"emails\":[\"<addr>\"] "
+    "instead of a list. An address the user typed that isn't a contact yet is added to "
+    "contacts automatically.\n"
+    '  {"type":"add_to_campaign","campaign_id":<int>,"contact_ids":[<ids>],"emails":["<addr>"]} '
+    "— put particular people into a campaign by drafting its first email to them. No list needed.\n"
     '  {"type":"set_campaign_from","campaign_id":<int>,"campaign_name":"<name>","from_email":"<addr>","from_name":"<name>"}\n'
     "     — the From address MUST be on the member's own sending domain. Use an "
     "address from the snapshot \"senders\" list, or build <localpart>@<domain> for a "
@@ -639,6 +658,14 @@ def _valid_action(a, snapshot: dict):
         return {"type": t, "contact_id": cid, "contact_name": match.get("name") or ""}
 
     # ---- campaigns ----
+    if t == "remove_from_campaign":
+        camp, cid = a.get("campaign_id"), a.get("contact_id")
+        match = _find(camps, "id", camp) if type(camp) is int else None
+        person = _find(people, "id", cid) if type(cid) is int else None
+        if not match or not person:
+            return None
+        return {"type": t, "campaign_id": camp, "campaign_name": match["name"],
+                "contact_id": cid, "contact_name": person.get("name") or ""}
     if t == "create_campaign":
         name = str(a.get("name") or "").strip()
         return {"type": t, "name": name[:120]} if name else None
@@ -680,7 +707,13 @@ def _valid_action(a, snapshot: dict):
             return dict(base, settings=settings)
         if t in ("create_first_step", "add_followup"):
             if t == "add_followup":
+                if a.get("wait_days") is None:
+                    a["wait_days"] = 3
                 for key, lo, hi in (("step_number", 2, 10), ("wait_days", 1, 90)):
+                    if key == "step_number" and a.get(key) is None:
+                        continue        # simply the next one
+                    if isinstance(a.get(key), str) and a[key].strip().isdigit():
+                        a[key] = int(a[key])
                     if type(a.get(key)) is not int or not lo <= a[key] <= hi:
                         return None
                     base[key] = a[key]
@@ -727,6 +760,21 @@ def _valid_action(a, snapshot: dict):
             else:
                 return None
         if t == "generate_drafts":
+            # Naming people narrows the audience, so one that can't be matched
+            # must stop the step, never widen it to everyone.
+            if a.get("contact_ids"):
+                ids = _ints(a["contact_ids"])
+                if not ids or len(ids) != len(a["contact_ids"]) or any(not _find(people, "id", i) for i in ids):
+                    return None
+                base["contact_ids"] = list(dict.fromkeys(ids))
+            if a.get("emails"):
+                wanted = a["emails"] if isinstance(a["emails"], list) else [a["emails"]]
+                known = {(p.get("email") or "").lower() for p in people} | set(
+                    snapshot.get("typed_addresses") or [])
+                wanted = list(dict.fromkeys(str(e).strip().lower() for e in wanted))
+                if len(wanted) > 200 or any("@" not in e or e not in known for e in wanted):
+                    return None
+                base["emails"] = wanted
             for key, known in (("exclude_contact_ids", people), ("exclude_list_ids", lists)):
                 if not a.get(key):
                     continue
@@ -839,7 +887,8 @@ def _audience_question(messages, snapshot, actions):
         if _LEAVE_OUT.search(said[0]) and not (
                 a.get("exclude_contact_ids") or a.get("exclude_list_ids")):
             return "Who exactly should I leave out? Give me their names or a list.", []
-        if a.get("list_id") or a.get("list_name") or not lists:
+        if (a.get("list_id") or a.get("list_name") or a.get("emails") or a.get("contact_ids")
+                or not lists):
             continue
         # The latest message that settles the audience counts, not only this one.
         for text in said:
@@ -883,6 +932,66 @@ def _named(items, text):
             re.search(r"(?<!\w)" + re.escape(i["name"]) + r"(?!\w)", text, re.I)]
 
 
+_ADDRESS = re.compile(r"[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}", re.I)
+
+
+def _addresses(text) -> list:
+    return list(dict.fromkeys(e.lower() for e in _ADDRESS.findall(text)))
+
+
+def _recipients(text, snapshot, actions) -> list:
+    """Addresses in a message that are people to email, not the member's own
+    senders, an address being set as the sender, or one being blocked."""
+    own = {(s.get("email") or "").lower() for s in snapshot.get("senders") or []}
+    own |= {str(a.get("from_email") or a.get("email") or "").lower() for a in actions
+            if a["type"] in ("set_campaign_from", "suppress_address")}
+    domains = {(d.get("domain") or "").lower() for d in snapshot.get("domains") or []}
+    return [e for e in _addresses(text) if e not in own and e.split("@")[1] not in domains]
+
+
+def _draft_last(text, actions):
+    """Drafts copy the campaign's steps, so they must come after the steps and
+    contacts planned in the same reply. 'Add Jo, then draft' is one audience."""
+    names = {a["campaign_id"]: a["campaign_name"] for a in actions
+             if a.get("campaign_id") and a.get("campaign_name")}
+    key = lambda a: (a.get("campaign_name") or names.get(a.get("campaign_id")) or "").lower()
+    chosen = lambda a: bool(a.get("emails") or a.get("contact_ids"))
+    drafts = []
+    for a in [a for a in actions if a["type"] == "generate_drafts"]:
+        same = next((d for d in drafts if key(d) == key(a) and (chosen(d) or chosen(a))), None)
+        if not same:
+            drafts.append(a)
+            continue
+        everyone = not all(chosen(d) or d.get("list_id") or d.get("list_name") for d in (same, a))
+        if everyone and (_ALL.search(text) or _EVERYONE.search(text)):
+            same.pop("emails", None)
+            same.pop("contact_ids", None)
+        elif {same.get("list_id"), a.get("list_id")} - {None} and same.get("list_id") and a.get("list_id") \
+                and same["list_id"] != a["list_id"]:
+            drafts.append(a)
+            continue
+        else:
+            for k in ("emails", "contact_ids"):
+                both = list(dict.fromkeys((same.get(k) or []) + (a.get(k) or [])))
+                if both:
+                    same[k] = both
+            for k in ("list_id", "list_name"):
+                if a.get(k):
+                    same[k] = a[k]
+        for k in ("exclude_contact_ids", "exclude_list_ids"):
+            if a.get(k):
+                same[k] = list(dict.fromkeys((same.get(k) or []) + a[k]))
+    rest = [a for a in actions if a["type"] != "generate_drafts"]
+    setup = ("create_", "add_", "edit_", "configure_", "set_campaign_from")
+    last = max((i for i, a in enumerate(rest) if a["type"].startswith(setup)
+                and a["type"] != "edit_draft"), default=-1)
+    if not drafts:
+        return actions
+    first = next(i for i, a in enumerate(actions) if a["type"] == "generate_drafts")
+    at = max(last + 1, sum(a["type"] != "generate_drafts" for a in actions[:first]))
+    return rest[:at] + drafts + rest[at:]
+
+
 def _bind_audience(text, snapshot, actions):
     """Hold drafts to the list the user meant. Models tend to substitute an old
     list for one created in the same reply, or leave the list out, which would
@@ -893,6 +1002,16 @@ def _bind_audience(text, snapshot, actions):
     for a in actions:
         if a["type"] != "generate_drafts" or _EXCLUDES.search(text):
             continue
+        typed = _recipients(text, snapshot, actions)
+        if (typed and not named and not created and not a.get("list_id") and not a.get("list_name")
+                and not a.get("contact_ids") and not a.get("emails")
+                and not _EVERYONE.search(text) and not _ALL.search(text)):
+            a["emails"] = typed     # they gave addresses; "everyone" was the model's slip
+        if a.get("emails") or a.get("contact_ids"):
+            chosen = [_find(snapshot.get("people", []), "id", i) or {} for i in a.get("contact_ids") or []]
+            if not named or a.get("emails") or _named(chosen, text):
+                continue
+            a.pop("contact_ids")    # a list the user named wins over the model's pick
         current = _find(lists, "id", a.get("list_id")) if a.get("list_id") else None
         if current and _named([current], text) and current["name"] not in created:
             continue
@@ -922,20 +1041,32 @@ def _ambiguity(text, snapshot, actions):
     low = text.lower()
     people = snapshot.get("people", [])
     first = lambda p: ((p.get("name") or "").split() or [""])[0].lower()
+    said = lambda p: ((p.get("email") or "").lower() in low if p.get("email") else False) \
+        or (p.get("name") or "").lower() in low
     for a in actions:
-        if a["type"] not in ("edit_contact", "delete_contact", "edit_draft"):
+        if a["type"] not in ("edit_contact", "delete_contact", "edit_draft", "remove_from_campaign"):
             continue
         target = _find(people, "id", a.get("contact_id"))
         if not target or not first(target):
             continue
         alike = [p for p in people if p is not target and first(p) and
                  (first(p).startswith(first(target)) or first(target).startswith(first(p)))]
-        said = lambda p: ((p.get("email") or "").lower() in low if p.get("email") else False) \
-            or (p.get("name") or "").lower() in low
         if alike and (not said(target) or any(said(p) for p in alike)):
             options = [target, *alike][:4]
             return ("Which contact do you mean: " + " or ".join(
                 f"{p['name']} ({p.get('email') or 'no email'})" for p in options) + "?")
+    for a in actions:       # "add Ann" when there are two Anns
+        if a["type"] != "generate_drafts":
+            continue
+        picked = [p for p in people if p["id"] in (a.get("contact_ids") or [])]
+        for target in picked:
+            if not first(target) or said(target) or not re.search(
+                    r"(?<!\w)" + re.escape(first(target)) + r"(?!\w)", low):
+                continue
+            alike = [p for p in people if p not in picked and first(p) == first(target)]
+            if alike:
+                return "Which contact do you mean: " + " or ".join(
+                    f"{p['name']} ({p.get('email') or 'no email'})" for p in [target, *alike][:4]) + "?"
     return None
 
 
@@ -1053,6 +1184,71 @@ def _repair_setup(conn, snapshot, messages, actions, reply, client):
     return {"reply": "I haven't changed anything. Which campaign and step should I configure?"}
 
 
+def _check(proposed, snapshot, new_lists, new_campaigns, read_only):
+    """(valid actions, rejected ones). Ids the model guessed for a list or
+    campaign it is only now creating are replaced by the new one's name."""
+    actions, bad = [], []
+    lists, camps = snapshot.get("lists", []), snapshot.get("campaigns", [])
+    for a in proposed:
+        if not isinstance(a, dict) or not a.get("type"):
+            continue
+        a = dict(a, type=str(a["type"])[:40])
+        if a["type"] == "add_to_campaign":
+            if not a.get("contact_ids") and not a.get("emails"):
+                bad.append(a)
+                continue
+            a["type"] = "generate_drafts"
+        if (a["type"] in ("prepare_campaign", "generate_drafts") and len(new_lists) == 1
+                and a.get("list_id") is not None and not _find(lists, "id", a["list_id"])):
+            a.update(list_id=None, list_name=new_lists[0])
+        if (len(new_campaigns) == 1 and (a["type"] in _SETUP_ACTIONS or a["type"] in (
+                "prepare_campaign", "set_campaign_status", "approve_and_send"))
+                and not _find(camps, "id", a.get("campaign_id"))):
+            said = str(a.get("campaign_name") or "").strip().lower()
+            a["campaign_id"] = None
+            if not any(c["name"].strip().lower() == said for c in camps):
+                a["campaign_name"] = new_campaigns[0]
+        if a["type"] == "prepare_campaign":
+            if read_only:
+                continue
+            a["type"] = "generate_drafts"
+        if read_only and a["type"] == "set_campaign_from":
+            continue
+        cleaned = _valid_action(a, snapshot)
+        if cleaned:
+            actions.append(cleaned)
+        else:
+            bad.append(a)
+    return actions, bad
+
+
+def _correct(conn, snapshot, messages, proposed, bad, client) -> dict:
+    """One more try after some planned steps were unusable."""
+    try:
+        retry = drafter.complete_json(
+            conn, _SYSTEM + "\nYour previous plan could not be used. These steps were rejected, "
+            "because the type is not allowed, a required field is missing, or an id or address "
+            "is not in the snapshot or the conversation: " + json.dumps(bad)[:3000] +
+            "\nThe whole plan was: " + json.dumps(proposed)[:6000] +
+            "\nNothing has been done yet. Return the COMPLETE corrected plan with every step, "
+            "writing any missing copy yourself. Do not add steps the user did not ask for. Only "
+            "if it is impossible to know what they want, return no actions and one short question "
+            "in \"clarify\".", _prompt(snapshot, messages), client=client)
+    except drafter.DraftError:
+        return {}
+    if not isinstance(retry, dict):
+        return {}
+    steps = retry.get("actions")
+    steps = [a for a in steps if isinstance(a, dict)][:12] if isinstance(steps, list) else []
+    planned = [a.get("type") for a in proposed if isinstance(a, dict)]
+    if any(a.get("type") in CONFIRM_TYPES + ("set_campaign_status",) and a["type"] not in planned
+           for a in steps):
+        return {}       # a correction never adds a send, deletion or activation
+    if not steps:
+        return {"clarify": str(retry.get("clarify") or "").strip()[:400]}
+    return {"actions": steps}
+
+
 def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None) -> dict:
     """Produce Nova's reply + validated proposed actions.
 
@@ -1079,38 +1275,37 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
     intent = str(raw.get("intent") or "").strip()[:200]
     steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
     steps = [s.strip()[:160] for s in steps if isinstance(s, str) and s.strip()][:6]
-    actions, dropped = [], 0
     text = messages[-1]["content"].strip() if messages else ""
     sender_request = bool(_SET_SENDER.search(text))
     prepare = bool(_PREPARE.search(text))
-    proposed = (raw.get("actions") or [])[:8]
+    proposed = (raw.get("actions") or [])[:12]
     read_only = bool(_READ_ONLY.search(text))
 
     activate = bool(_ACTIVATE.search(text)) and not read_only and not _LATER.search(text)
-    created = [str(a.get("name") or "").strip() for a in proposed
-               if isinstance(a, dict) and a.get("type") == "create_list"]
+    snapshot["typed_addresses"] = [e for m in messages if m.get("role") == "user"
+                                   for e in _addresses(str(m.get("content") or ""))]
 
-    for a in proposed:
-        if (isinstance(a, dict) and a.get("type") in ("prepare_campaign", "generate_drafts")
-                and len(created) == 1 and a.get("list_id") is not None
-                and not _find(snapshot.get("lists", []), "id", a["list_id"])):
-            # The model guessed an id for the list it is only now creating.
-            a = dict(a, list_id=None, list_name=created[0])
-        if isinstance(a, dict) and a.get("type") == "prepare_campaign":
-            if read_only:
-                continue
-            prepare = True
-            a = dict(a, type="generate_drafts")
-        if read_only and isinstance(a, dict) and a.get("type") == "set_campaign_from":
-            continue
-        cleaned = _valid_action(a, snapshot)
-        if cleaned:
-            actions.append(cleaned)
-        elif isinstance(a, dict) and a.get("type"):
-            # The model asked for something we couldn't validate (bad/invented id,
-            # etc). Count it so the caller can tell the user instead of letting
-            # Nova's prose claim it was done.
-            dropped += 1
+    def named_new(kind):
+        return [str(a.get("name") or "").strip() for a in proposed
+                if isinstance(a, dict) and a.get("type") == "create_" + kind]
+
+    actions, bad = _check(proposed, snapshot, named_new("list"), named_new("campaign"), read_only)
+    if bad and not str(raw.get("clarify") or "").strip() and messages:
+        # Don't hand a slip back to the user: let the model correct it once.
+        fixed = _correct(conn, snapshot, messages, proposed, bad, client)
+        if fixed.get("clarify"):
+            raw["clarify"] = fixed["clarify"]
+        elif fixed.get("actions"):
+            first, proposed = proposed, fixed["actions"]
+            again, still = _check(proposed, snapshot, named_new("list"), named_new("campaign"), read_only)
+            if len(still) < len(bad) and len(again) >= len(actions):
+                actions, bad = again, still
+            else:
+                proposed = first
+    created = named_new("list")
+    prepare = prepare or not read_only and any(
+        isinstance(a, dict) and a.get("type") == "prepare_campaign" for a in proposed)
+    dropped = len(bad)
     # The model says the request is ambiguous: ask, and change nothing. Sender
     # requests are excluded; those always resolve to a ready sender below.
     clarify = str(raw.get("clarify") or "").strip()[:400]
@@ -1138,7 +1333,8 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
     # Normally we skip recovery when an action was dropped (the caller tells the
     # user). But a clear "create the first step/sequence" request must still
     # recover even if the model fumbled the campaign id into a dropped action.
-    if messages and not (prepare or sender_request) and (not dropped or _CREATE_STEP.search(text)):
+    making = any(a["type"] == "create_campaign" for a in actions)
+    if messages and not (prepare or sender_request or making) and (not dropped or _CREATE_STEP.search(text)):
         repair = _repair_setup(conn, snapshot, messages, actions, reply, client)
         if repair:
             actions, reply = repair.get("actions", []), repair.get("reply", "")
@@ -1191,6 +1387,24 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
             actions = []
             reply = "Which campaign should I set up?"
     _bind_audience(text, snapshot, actions)
+    actions = _draft_last(text, actions)
+    for a in actions:
+        if a["type"] == "generate_drafts" and (a.get("contact_ids") or a.get("emails")):
+            # Only someone the member names now may undo an earlier removal.
+            said = [p["id"] for p in snapshot.get("people", []) if p["id"] in (a.get("contact_ids") or [])
+                    and (_named([p], text) or (p.get("email") or "-").lower() in _addresses(text))]
+            back = said + [e for e in a.get("emails") or [] if e in _addresses(text)]
+            if back:
+                a["bring_back"] = back
+    # A new campaign that is getting drafts also gets a ready sender.
+    new = [a["name"] for a in actions if a["type"] == "create_campaign"]
+    ready = _resolve_sender(snapshot.get("senders"))
+    if (len(new) == 1 and ready and any(a["type"] == "generate_drafts" for a in actions)
+            and not any(a["type"] == "set_campaign_from" for a in actions)):
+        at = next(i for i, a in enumerate(actions) if a["type"] == "generate_drafts")
+        actions.insert(at, {"type": "set_campaign_from", "campaign_name": new[0][:120],
+                            "from_email": ready["email"], "from_name": ready.get("name") or "",
+                            "default_name": True})
     # Activation comes last, once the campaign it switches on is set up.
     if activate:
         actions.sort(key=lambda a: a.get("status") == "active")
@@ -1218,4 +1432,5 @@ def respond(conn, messages: list, client=None, snapshot_fn=None, *, memory=None)
         reply = "Sorry — I didn't catch that. Could you rephrase?"
     return {"persona": PERSONA, "intent": intent, "steps": steps,
             "reply": reply, "actions": actions, "dropped": dropped,
+            "missed": [a["type"].replace("_", " ") for a in bad][:3],
             "setup_note": setup_note, "choices": choices}

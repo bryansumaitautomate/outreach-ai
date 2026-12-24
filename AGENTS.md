@@ -30,6 +30,8 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - **Approval gate:** nothing sends without approval bound to that exact revision and recipient. Editing a draft clears it.
 - **Follow-ups:** approving an email can also approve its later steps, but only ones whose exact text was on screen
   (`models.approve_followups`: person, address and text hash). When due, any mismatch goes to Review instead.
+- **Removing from a campaign** (`models.remove_from_campaign`) stops that person's unsent mail and follow-ups there and
+  keeps the contact. Never offer a contact delete from a campaign. Anything that drafts or sends must skip `campaign_removed`.
 - **Nova's cards:** its deletes, suppressions, sends and mail-releasing activations need a click on a server-written card.
   A typed "yes" never counts, and a card whose scope changed is refused.
 - **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.
@@ -56,6 +58,8 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - Core code stays stdlib-only; optional packages are imported lazily.
 - Escape user data in HTML with `esc()`. Send long lists of requests in small batches.
 - Nova acts when a request has one sensible reading, and asks one question when it is ambiguous.
+  It does the whole request and fills in ordinary details itself. An unusable step gets one automatic correction
+  (`assistant._correct`), never a new send or delete. People named for drafts narrow the audience; never widen it to everyone.
 - Add a test with every behaviour change.
 
 ## Shipping

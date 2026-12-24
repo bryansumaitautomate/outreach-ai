@@ -1799,6 +1799,7 @@ NV.campaign = async (el, id) => {
   const sent = by("sent"), replied = by("replied"), bounced = by("bounced");
   const scheduled = by("scheduled"), approved = by("approved");
   const total = msgs.length;
+  const removed = c.removed || [];
 
   const stepState = total === 0 ? 0 : (pending > 0 || approved > 0 ? 1 : 2);
   const step = (i, label) => {
@@ -1874,9 +1875,10 @@ NV.campaign = async (el, id) => {
     </div></div>`;
   const RANK = { replied: 6, bounced: 5, sent: 4, scheduled: 3, approved: 2, pending_approval: 1 };
   const byContact = {};
-  msgs.forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
+  msgs.filter((m) => !removed.some((p) => p.contact_id === m.contact_id))
+    .forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
   const peopleCount = Object.keys(byContact).length;
-  const recipients = total === 0 ? "" : (() => {
+  const recipients = peopleCount === 0 ? "" : (() => {
     // People whose email isn't going out come first.
     const stuck = (k) => (byContact[k].some((m) => m.issue) ? 0 : 1);
     const rows = Object.keys(byContact).sort((a, b) => stuck(a) - stuck(b)).map((k) => {
@@ -1893,7 +1895,7 @@ NV.campaign = async (el, id) => {
           ? `<button class="btn sm" data-replied="${list.filter((x) => x.status === "sent").sort((a, b) => b.step_number - a.step_number)[0].id}">They replied</button> ` : ""}${list.some((x) => x.issue?.state === "failed")
           ? `<button class="btn sm" data-retry="${list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join()}">Retry</button> ` : ""}${list.filter((x) => x.issue?.reapprove).slice(0, 1).map((x) =>
           `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}${list.filter((x) => x.issue?.state === "unconfirmed").slice(0, 1).map((x) =>
-          `<button class="btn sm" data-was-sent="${x.id}">It was sent</button> <button class="btn sm" data-send-again="${x.id}">Send again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
+          `<button class="btn sm" data-was-sent="${x.id}">It was sent</button> <button class="btn sm" data-send-again="${x.id}">Send again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button> <button class="btn sm" data-remove-person="${lead.contact_id}">Remove</button></td></tr>`;
     }).join("");
     return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
       <div class="w-panel w-panel-body flush"><table class="w-table" id="cgPeople">
@@ -1901,6 +1903,13 @@ NV.campaign = async (el, id) => {
         <tbody>${rows}</tbody></table></div>
       <div class="w-pager" id="cgPeoplePager" hidden></div></div>`;
   })();
+
+  const removedPeople = !removed.length ? "" : `<div class="w-sec"><h2>Removed from this campaign <span class="w-faint">· ${removed.length}</span></h2>
+      <div class="w-panel"><ul class="w-list" id="cgRemoved">${removed.map((p) => `<li class="w-li"><span class="w-grow">
+        <span class="w-li-main">${esc(`${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(unnamed)")}</span>
+        <span class="w-li-sub">${esc(p.email || "")}</span></span>
+        <button class="btn sm" data-add-back="${p.contact_id}">Add back</button></li>`).join("")}</ul></div>
+      <p class="w-hint">They’re still in your contacts and get no more emails from this campaign.</p></div>`;
 
   const results = total === 0 ? "" : `
     <div class="w-sec"><h2>Results</h2>
@@ -1996,6 +2005,7 @@ NV.campaign = async (el, id) => {
     </div>
     ${!total && !isActive ? `<div class="w-sec">${activation}</div>` : ""}
     ${recipients}
+    ${removedPeople}
     ${results}
   `);
 
@@ -2153,18 +2163,40 @@ NV.campaign = async (el, id) => {
   const peopleTable = $("#cgPeople");
   if (peopleTable) {
     pageTableRows(peopleTable.querySelector("tbody"), 25, $("#cgPeoplePager"));
-    // Edit (and delete, via the form's own Delete button) a contact without
-    // leaving the campaign. Fetch the full record first so unseen fields
-    // (e.g. title) aren't blanked on save.
+    const removePerson = async (contactId) => {
+      const m = msgs.find((x) => x.contact_id === contactId) || {};
+      const who = `${m.first_name || ""} ${m.last_name || ""}`.trim() || m.email || "this person";
+      if (!(await confirmDialog(`Remove ${who} from “${c.name}”? They won’t get any more emails from this campaign. They stay in your contacts, and you can add them back.`,
+        { title: "Remove from campaign", confirmLabel: "Remove" }))) return;
+      try {
+        await api(`/api/campaigns/${id}/people/${contactId}`, { method: "DELETE" });
+        closeModal(); toast(`${who} removed from this campaign`, "ok");
+        refreshReviewBadge(); navigate();
+      } catch (e) { toast(e.message, "bad"); }
+    };
+    // Edit a contact without leaving the campaign. Fetch the full record first
+    // so unseen fields (e.g. title) aren't blanked on save. Here the form
+    // offers Remove, not Delete: deleting erases the person everywhere.
     peopleTable.addEventListener("click", async (ev) => {
+      const rm = ev.target.closest("[data-remove-person]");
+      if (rm) return removePerson(Number(rm.dataset.removePerson));
       const b = ev.target.closest("[data-edit-contact]");
       if (!b) return;
       try {
         const full = await api(`/api/contacts/${b.dataset.editContact}`);
-        openContactForm(full.contact || full);
+        openContactForm(full.contact || full, null, () => removePerson(Number(b.dataset.editContact)));
       } catch (e) { toast(e.message, "bad"); }
     });
   }
+
+  $$("[data-add-back]", el).forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      const { restored } = await api(`/api/campaigns/${id}/people/${b.dataset.addBack}/add-back`, { body: {} });
+      toast(restored ? "Added back. Their email is waiting in Review." : "Added back to this campaign", "ok");
+      refreshReviewBadge(); navigate();
+    } catch (e) { b.disabled = false; toast(e.message, "bad"); }
+  }));
 
   // Activate / pause the campaign. Active campaigns are the only ones the
   // sending worker will send approved emails for.
@@ -2827,7 +2859,8 @@ function openAddContact() { openContactForm(); }
 // Add or edit a contact. With a contact, it's edit mode (PUT + a Delete
 // option); without, it's add mode (POST, then land on All contacts). Given a
 // `company`, the new contact is added to it and the page stays where it is.
-function openContactForm(contact, company) {
+// `onRemove` (from a campaign) replaces Delete with Remove from campaign.
+function openContactForm(contact, company, onRemove) {
   const editing = !!(contact && contact.id);
   const c = contact || {};
   const v = (x) => esc(x || "");
@@ -2840,14 +2873,15 @@ function openContactForm(contact, company) {
     <div class="w-field"><label class="w-label">Title</label><input type="text" id="ac_title" placeholder="e.g. Head of Marketing" value="${v(c.title)}"></div>
     ${editing ? historyHtml(c.created_at, "Added", true) : ""}
     <div class="modal-actions">
-      ${editing ? `<button class="btn ghost danger" id="ac_delete" style="margin-right:auto">Delete</button>` : ""}
+      ${editing ? `<button class="btn ghost danger" id="ac_delete" style="margin-right:auto">${onRemove ? "Remove from campaign" : "Delete"}</button>` : ""}
       <button class="btn" id="ac_cancel">Cancel</button>
       <button class="btn primary" id="ac_save">${editing ? "Save changes" : "Add contact"}</button></div>`);
   $("#ac_cancel").addEventListener("click", closeModal);
   if (editing) wireHistory($("#modalBody"), `/api/contacts/${c.id}`);
 
   if (editing) $("#ac_delete").addEventListener("click", async () => {
-    if (!(await confirmDialog(`Delete ${`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "this contact"}? This removes them from all lists and campaigns.`,
+    if (onRemove) return onRemove();
+    if (!(await confirmDialog(`Delete ${`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "this contact"}? This erases them everywhere: contacts, lists and campaigns, with their drafts and email history. This can’t be undone.`,
       { title: "Delete contact", confirmLabel: "Delete", danger: true }))) return;
     try {
       await api(`/api/contacts/${c.id}`, { method: "DELETE" });

@@ -369,6 +369,16 @@ def _m22_followup_approvals(conn: sqlite3.Connection) -> None:
         "PRIMARY KEY (campaign_id, contact_id, step_number))")
 
 
+def _m23_campaign_removed(conn: sqlite3.Connection) -> None:
+    """People taken out of one campaign without deleting the contact."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS campaign_removed ("
+        "campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE, "
+        "contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE, "
+        "stopped TEXT NOT NULL DEFAULT '[]', removed_at TEXT NOT NULL, "
+        "PRIMARY KEY (campaign_id, contact_id))")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -392,6 +402,7 @@ MIGRATIONS = [
     (20, "company_pin", _m20_company_pin),
     (21, "events.entity_index", _m21_events_entity_index),
     (22, "followup_approvals", _m22_followup_approvals),
+    (23, "campaign_removed", _m23_campaign_removed),
 ]
 
 

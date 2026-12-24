@@ -468,6 +468,11 @@ def contact_ids_in_list(conn, list_id: int) -> list[int]:
 # Campaigns & sequence steps
 # --------------------------------------------------------------------------
 
+# Leaves out emails that were stopped by taking the person out of the campaign.
+_NOT_REMOVED = (" AND NOT (messages.status='skipped' AND EXISTS (SELECT 1 FROM campaign_removed g "
+                "WHERE g.campaign_id=messages.campaign_id AND g.contact_id=messages.contact_id))")
+
+
 def list_campaigns(conn) -> list[dict]:
     s, a = _scope()
     rows = conn.execute(
@@ -478,7 +483,7 @@ def list_campaigns(conn) -> list[dict]:
             "SELECT COUNT(*) FROM sequence_steps WHERE campaign_id=?", (c["id"],)
         ).fetchone()[0]
         c["message_count"] = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE campaign_id=?", (c["id"],)
+            "SELECT COUNT(*) FROM messages WHERE campaign_id=?" + _NOT_REMOVED, (c["id"],)
         ).fetchone()[0]
         # Outcome breakdown so the campaigns list can show what happened
         # (sent / replied / bounced / still-needs-review …) at a glance.
@@ -489,7 +494,7 @@ def list_campaigns(conn) -> list[dict]:
                 "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts>=? THEN 1 ELSE 0 END), "
                 "SUM(CASE WHEN send_error IS NOT NULL AND send_attempts<? THEN 1 ELSE 0 END), "
                 "SUM(CASE WHEN send_error=? THEN 1 ELSE 0 END) "
-                "FROM messages WHERE campaign_id=? GROUP BY status",
+                "FROM messages WHERE campaign_id=?" + _NOT_REMOVED + " GROUP BY status",
                 (MAX_SEND_ATTEMPTS, MAX_SEND_ATTEMPTS, mailer.UNCONFIRMED, c["id"])).fetchall():
             stats[r[0]] = r[1]
             if r[0] in ("approved", "scheduled"):
@@ -582,6 +587,88 @@ def delete_campaign(conn, campaign_id: int) -> None:
     s, a = _scope()
     conn.execute("DELETE FROM campaigns WHERE id=?" + s, [campaign_id, *a])
     dbmod.safe_commit(conn)
+
+
+def removed_ids(conn, campaign_id: int) -> set[int]:
+    return {r[0] for r in conn.execute(
+        "SELECT contact_id FROM campaign_removed WHERE campaign_id=?", (campaign_id,)).fetchall()}
+
+
+def removed_people(conn, campaign_id: int) -> list[dict]:
+    s, a = _scope("ct.owner_email")
+    return dbmod.rows_to_list(conn.execute(
+        "SELECT r.contact_id, r.removed_at, ct.first_name, ct.last_name, ct.email "
+        "FROM campaign_removed r JOIN contacts ct ON ct.id=r.contact_id "
+        "WHERE r.campaign_id=?" + s + " ORDER BY r.removed_at DESC, r.contact_id",
+        [campaign_id, *a]).fetchall())
+
+
+def _log_membership(conn, type_: str, campaign: dict, contact: dict) -> None:
+    name = (f"{contact.get('first_name') or ''} {contact.get('last_name') or ''}".strip()
+            or contact.get("email") or "(no name)")
+    log_event(conn, type_, entity=f"campaign:{campaign['id']}", meta={"name": name})
+    log_event(conn, type_, entity=f"contact:{contact['id']}", meta={"name": campaign["name"]})
+
+
+def remove_from_campaign(conn, campaign_id: int, contact_id: int) -> int:
+    """Take one person out of one campaign. Their unsent emails stop and no
+    follow-up is written. The contact, and anything already sent, stay.
+    Returns how many unsent emails were stopped."""
+    campaign, contact = get_campaign(conn, campaign_id), get_contact(conn, contact_id)
+    if not campaign or not contact:
+        raise KeyError(contact_id)
+    now = _now_iso()
+    with dbmod.atomic(conn):
+        rows = conn.execute("SELECT id, status FROM messages WHERE campaign_id=? AND contact_id=?",
+                            (campaign_id, contact_id)).fetchall()
+        if not rows:
+            raise KeyError(contact_id)
+        ids = [r["id"] for r in rows if r["status"] in ("pending_approval", "approved", "scheduled")]
+        new = conn.execute(
+            "INSERT INTO campaign_removed (campaign_id,contact_id,stopped,removed_at) "
+            "VALUES (?,?,?,?) ON CONFLICT (campaign_id, contact_id) DO NOTHING",
+            (campaign_id, contact_id, dbmod.dump_json(ids), now)).rowcount
+        if not new:
+            return 0
+        conn.execute(
+            "UPDATE messages SET status='skipped', scheduled_at=NULL, updated_at=? "
+            "WHERE campaign_id=? AND contact_id=? "
+            "AND status IN ('pending_approval','approved','scheduled')",
+            (now, campaign_id, contact_id))
+        conn.execute("DELETE FROM followup_approvals WHERE campaign_id=? AND contact_id=?",
+                     (campaign_id, contact_id))
+        _log_membership(conn, "campaign_person_removed", campaign, contact)
+    return len(ids)
+
+
+def add_back_to_campaign(conn, campaign_id: int, contact_id: int) -> int:
+    """Undo remove_from_campaign. The emails it stopped return to Review, never
+    pre-approved. One that may already have gone out stays stopped, as does any
+    for a person who has since opted out, replied or bounced."""
+    campaign, contact = get_campaign(conn, campaign_id), get_contact(conn, contact_id)
+    row = conn.execute("SELECT stopped FROM campaign_removed WHERE campaign_id=? AND contact_id=?",
+                       (campaign_id, contact_id)).fetchone()
+    if not campaign or not contact or not row:
+        raise KeyError(contact_id)
+    ids = dbmod.load_json(row["stopped"], [])
+    blocked = scheduler.is_suppressed((contact.get("email") or "").strip().lower(),
+                                      *suppression_sets(conn, campaign.get("owner_email")))
+    restored = 0
+    with dbmod.atomic(conn):
+        conn.execute("DELETE FROM campaign_removed WHERE campaign_id=? AND contact_id=?",
+                     (campaign_id, contact_id))
+        if ids and not blocked:
+            restored = conn.execute(
+                "UPDATE messages SET status='pending_approval', approved_at=NULL, "
+                "approved_recipient=NULL, scheduled_at=NULL, revision=revision+1, updated_at=? "
+                f"WHERE id IN ({','.join('?' * len(ids))}) AND campaign_id=? AND contact_id=? "
+                "AND status='skipped' AND IFNULL(send_error,'')<>? "
+                "AND NOT EXISTS (SELECT 1 FROM messages x WHERE x.campaign_id=messages.campaign_id "
+                "    AND x.contact_id=messages.contact_id AND x.status IN ('replied','bounced'))",
+                [_now_iso(), *ids, campaign_id, contact_id, mailer.UNCONFIRMED]).rowcount
+        _log_membership(conn, "campaign_person_added_back", campaign, contact)
+    reopen_if_unfinished(conn, campaign_id)
+    return max(0, restored)
 
 
 def set_steps(conn, campaign_id: int, steps: list[dict]) -> None:
@@ -769,12 +856,16 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     drafted = {r[0] for r in conn.execute(
         "SELECT contact_id FROM messages WHERE campaign_id=? AND step_number=?",
         (campaign_id, step_number)).fetchall()}
+    removed = removed_ids(conn, campaign_id)
     columns = ("campaign_id,contact_id,step_number,subject,body,token_notes,status,"
                "approved_at,approved_recipient")
     pending: list[tuple] = []
     created, skipped, ai_written, ai_failed = 0, [], 0, 0
     for ct in contacts:
         email = (ct.get("email") or "").strip().lower()
+        if ct["id"] in removed:
+            skipped.append({"contact_id": ct["id"], "reason": "removed"})
+            continue
         if not email:
             skipped.append({"contact_id": ct["id"], "reason": "no_email"})
             continue
@@ -863,6 +954,13 @@ def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
     campaign = get_campaign(conn, campaign_id)
     if not campaign:
         raise KeyError(campaign_id)
+    # A draft written in the same moment its person was removed.
+    conn.execute(
+        "UPDATE messages SET status='skipped', updated_at=? WHERE campaign_id=? "
+        "AND status IN ('pending_approval','approved','scheduled') AND contact_id IN "
+        "(SELECT contact_id FROM campaign_removed WHERE campaign_id=?)",
+        (_now_iso(), campaign_id, campaign_id))
+    dbmod.safe_commit(conn)
     steps = sorted(campaign["steps"], key=lambda s: s["step_number"])
     if len(steps) < 2:
         return {"created": 0, "advanced_steps": 0}
@@ -916,7 +1014,7 @@ def followup_plan(conn, campaign_id: int) -> list[dict]:
     if len(steps) < 2:
         return []
     last: dict[int, tuple[int, str]] = {}
-    stopped = set()
+    stopped = removed_ids(conn, campaign_id)
     for r in conn.execute("SELECT contact_id, step_number, status FROM messages "
                           "WHERE campaign_id=?", (campaign_id,)).fetchall():
         if r["status"] in ("replied", "bounced"):
@@ -1018,6 +1116,8 @@ def next_followups(conn, campaigns: list[dict]) -> dict[int, dict[int, dict]]:
         f"WHERE m.campaign_id IN ({marks}) AND m.status='sent' "
         "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.campaign_id=m.campaign_id "
         "    AND r.contact_id=m.contact_id AND r.status IN ('replied','bounced')) "
+        "AND NOT EXISTS (SELECT 1 FROM campaign_removed g WHERE g.campaign_id=m.campaign_id "
+        "    AND g.contact_id=m.contact_id) "
         "AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.campaign_id=m.campaign_id "
         "    AND d.contact_id=m.contact_id AND d.step_number=n.step_number)",
         [c["id"] for c in campaigns]).fetchall()
@@ -1154,6 +1254,9 @@ def list_messages(conn, status: str = "", campaign_id: int | None = None,
         "JOIN contacts ct ON ct.id = m.contact_id "
         "LEFT JOIN companies co ON co.id = ct.company_id "
         "JOIN campaigns cp ON cp.id = m.campaign_id WHERE 1=1"
+        # Stopped by taking the person out of the campaign, not rejected in Review.
+        " AND NOT (m.status='skipped' AND EXISTS (SELECT 1 FROM campaign_removed g "
+        "WHERE g.campaign_id=m.campaign_id AND g.contact_id=m.contact_id))"
     )
     args: list[Any] = []
     if status:
@@ -1390,6 +1493,8 @@ def restore_message(conn, message_id: int) -> None:
         raise ValueError("message not found")
     if row["status"] != "skipped":
         raise ValueError("only a rejected draft can be restored")
+    if row["contact_id"] in removed_ids(conn, row["campaign_id"]):
+        raise ValueError("this person was removed from the campaign — add them back there first")
     email = (row["email"] or "").strip().lower()
     if email and scheduler.is_suppressed(email, *suppression_sets(conn, row["owner_email"])):
         raise ValueError(f"{email} is on your do-not-email list")
@@ -1890,6 +1995,8 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
         "            AND LOWER(TRIM(ct.email))=?) "
         "AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=messages.campaign_id "
         "            AND c.status=?) "
+        "AND NOT EXISTS (SELECT 1 FROM campaign_removed g WHERE g.campaign_id=messages.campaign_id "
+        "                AND g.contact_id=messages.contact_id) "
         "AND (SELECT COUNT(*) FROM messages x WHERE x.campaign_id=? "
         "     AND x.status='sent' AND substr(IFNULL(x.sent_at,''),1,10)=?) < ?",
         (when_iso, _now_iso(), m["id"], m["status"], m["revision"], recipient,
@@ -1906,7 +2013,9 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
     except Exception as e:  # mailer/provider errors; stay defensive
         why, final = mailer.explain(e)
         conn.execute(
-            "UPDATE messages SET status=?, sent_at=NULL, updated_at=?, send_error=?, "
+            "UPDATE messages SET status=CASE WHEN EXISTS (SELECT 1 FROM campaign_removed g "
+            "    WHERE g.campaign_id=messages.campaign_id AND g.contact_id=messages.contact_id) "
+            "  THEN 'skipped' ELSE ? END, sent_at=NULL, updated_at=?, send_error=?, "
             "send_attempts=CASE WHEN ? THEN ? ELSE send_attempts+1 END "
             "WHERE id=? AND status='sent' AND revision=?",
             (m["status"], _now_iso(), why, final, MAX_SEND_ATTEMPTS, m["id"], m["revision"]))

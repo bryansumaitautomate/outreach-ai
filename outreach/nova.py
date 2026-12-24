@@ -383,8 +383,8 @@ def _reply(result, outcomes, lead=None, nav=()):
     if result.get("setup_note"):
         notes.append(result["setup_note"])
     if result.get("dropped"):
-        notes.append("I couldn't carry out one of the steps I planned because "
-                     "its details were missing or invalid.")
+        parts = " and ".join(dict.fromkeys(result.get("missed") or ["part of it"]))
+        notes.append(f"I couldn't do one part: {parts}. What would you like for that?")
     said = result.get("reply") or "…"
     acted = bool(outcomes or notes)
     if acted and not lead:
@@ -421,6 +421,7 @@ _DOING = {"create_list": "Creating the list {name}", "add_to_list": "Adding cont
           "verify_domain": "Checking DNS for {domain}", "create_first_step": "Writing step 1",
           "add_followup": "Adding a follow-up", "delete_list": "Deleting the list {list_name}",
           "delete_campaign": "Deleting the campaign {campaign_name}",
+          "remove_from_campaign": "Removing {contact_name} from {campaign_name}",
           "delete_contact": "Deleting {contact_name}", "approve_and_send": "Sending emails",
           "set_campaign_status": "Changing the campaign's status"}
 

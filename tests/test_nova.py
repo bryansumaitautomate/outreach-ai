@@ -264,6 +264,162 @@ class NovaTurnTest(NovaTestBase):
         self.assertIn("There are 2 lists called", out)
 
 
+class NovaWholeRequestTest(NovaTestBase):
+    """One message, everything done: Nova fills in the details itself."""
+
+    ASK = ("reate athoehr camapgin called developer for pooling, then add "
+           "lee.business.official@gmail.com to it as well reate 2 sequence 1 delay then draft")
+    LEE = "lee.business.official@gmail.com"
+    NAME = "developer for pooling"
+
+    def setUp(self):
+        super().setUp()
+        for n in ("ann", "ben"):
+            self.post("/api/contacts", {"first_name": n, "email": n + "@x.io"})
+        self.steps = [
+            {"type": "create_campaign", "name": self.NAME},
+            {"type": "create_first_step", "campaign_name": self.NAME, "subject": "Hi", "body": "One"},
+            {"type": "add_followup", "campaign_name": self.NAME, "step_number": 2, "wait_days": 1,
+             "subject": "Re", "body": "Two"}]
+
+    def check(self, chat):
+        camps = [c for c in self.get("/api/campaigns")[1]["campaigns"] if c["name"] == self.NAME]
+        self.assertEqual(len(camps), 1, chat["messages"][-1])
+        camp = self.get(f"/api/campaigns/{camps[0]['id']}")[1]
+        self.assertEqual([(s["subject"], s["wait_days"]) for s in camp["steps"]], [("Hi", 0), ("Re", 1)])
+        mail = self.get(f"/api/messages?campaign_id={camp['id']}")[1]["messages"]
+        self.assertEqual([(m["email"], m["first_name"], m["status"]) for m in mail],
+                         [(self.LEE, "Lee", "pending_approval")])
+        self.assertNotIn("couldn't", chat["messages"][-1]["content"])
+        self.assertEqual(self.sent, [])
+
+    def test_the_whole_request_is_done_in_one_go(self):
+        self.check(self.ok(self.ASK, *self.steps, {
+            "type": "generate_drafts", "campaign_name": self.NAME, "emails": [self.LEE]}))
+
+    def test_added_before_the_steps_exist(self):
+        self.check(self.ok(self.ASK, self.steps[0],
+                           {"type": "add_to_campaign", "campaign_name": self.NAME, "emails": [self.LEE]},
+                           *self.steps[1:], {"type": "generate_drafts", "campaign_name": self.NAME}))
+
+    def test_typed_address_is_used_when_the_plan_says_everyone(self):
+        self.check(self.ok(self.ASK, *self.steps, {
+            "type": "generate_drafts", "campaign_name": self.NAME}))
+
+    def test_guessed_campaign_id_and_text_numbers(self):
+        for s in self.steps[1:]:
+            s["campaign_id"] = 777
+            s.pop("campaign_name")
+        self.steps[2]["wait_days"] = "1"
+        self.steps[2].pop("step_number")
+        self.check(self.ok(self.ASK, *self.steps, {
+            "type": "generate_drafts", "campaign_id": 777, "emails": [self.LEE]}))
+
+    def test_an_unusable_step_is_corrected_without_the_user(self):
+        good = [*self.steps, {"type": "generate_drafts", "campaign_name": self.NAME, "emails": [self.LEE]}]
+        plans = [[self.steps[0], {"type": "add_sequence", "count": 2}, good[-1]], good]
+        self.model = lambda prompt: {"reply": "ok", "actions": plans.pop(0)}
+        self.check(self.ok(self.ASK))
+        self.assertEqual(plans, [])
+
+    def test_a_correction_can_ask_one_question_and_changes_nothing(self):
+        plans = [{"reply": "ok", "actions": [self.steps[0], {"type": "mystery"}]},
+                 {"clarify": "Which people should I add?", "actions": []}]
+        self.model = lambda prompt: plans.pop(0)
+        chat = self.ok("make a campaign and do the thing")
+        self.assertEqual(chat["messages"][-1]["content"], "Which people should I add?")
+        self.assertEqual(self.get("/api/campaigns")[1]["campaigns"], [])
+
+    def test_a_correction_never_adds_a_send(self):
+        plans = [[self.steps[0], {"type": "mystery"}],
+                 [self.steps[0], {"type": "approve_and_send", "campaign_name": self.NAME}]]
+        self.model = lambda prompt: {"reply": "ok", "actions": plans.pop(0)}
+        chat = self.ok("make a campaign")
+        self.assertFalse(chat.get("proposals"))
+        self.assertIn("mystery", chat["messages"][-1]["content"])
+
+    def test_an_address_nobody_typed_is_refused(self):
+        self.ok("make a campaign and draft for the new lead", *self.steps, {
+            "type": "generate_drafts", "campaign_name": self.NAME, "emails": ["made@up.io"]})
+        self.assertNotIn("made@up.io", str(self.get("/api/contacts")[1]))
+        self.assertEqual(self.get("/api/messages")[1]["messages"], [])
+
+    def test_adding_a_known_contact_keeps_their_details(self):
+        ct = self.post("/api/contacts", {"first_name": "Lee", "title": "CEO", "email": self.LEE})[1]["id"]
+        self.check(self.ok(self.ASK, *self.steps[:1],
+                           {"type": "create_contact", "first_name": "L", "email": self.LEE},
+                           *self.steps[1:], {"type": "generate_drafts", "campaign_name": self.NAME,
+                                             "emails": [self.LEE]}))
+        self.assertEqual(self.get(f"/api/contacts/{ct}")[1]["title"], "CEO")
+
+    def test_naming_someone_again_brings_them_back(self):
+        draft = {"type": "generate_drafts", "campaign_name": self.NAME, "emails": [self.LEE]}
+        self.check(self.ok(self.ASK, *self.steps, draft))
+        cid = self.get("/api/campaigns")[1]["campaigns"][0]["id"]
+        lee = self.get("/api/messages")[1]["messages"][0]["contact_id"]
+        self.request("DELETE", f"/api/campaigns/{cid}/people/{lee}")
+        chat = self.ok(f"add {self.LEE} back to {self.NAME}", dict(draft, type="add_to_campaign"))
+        self.check(chat)
+
+
+class NovaLoopholeTest(NovaTestBase):
+    """Ways a plan could reach the wrong people."""
+
+    def setUp(self):
+        super().setUp()
+        self.ids = [self.post("/api/contacts", {"first_name": f, "last_name": l, "email": e})[1]["id"]
+                    for f, l, e in (("Ann", "Lim", "ann@x.io"), ("Ann", "Cruz", "cruz@x.io"),
+                                    ("Ben", "Tan", "ben@x.io"))]
+        self.cid = self.post("/api/campaigns", {"name": "Camp", "steps": [
+            {"subject": "Hi", "body": "Hello", "wait_days": 0}]})[1]["id"]
+
+    def mailed(self):
+        return {m["email"] for m in self.get("/api/messages")[1]["messages"]}
+
+    def add(self, text, **who):
+        return self.ok(text, dict({"type": "add_to_campaign", "campaign_id": self.cid}, **who))
+
+    def test_two_people_with_the_same_first_name_are_asked_about(self):
+        chat = self.add("add ann to Camp", contact_ids=self.ids[:1])
+        self.assertIn("Which contact do you mean", chat["messages"][-1]["content"])
+        self.assertEqual(self.mailed(), set())
+        self.add("add Ann Cruz to Camp", contact_ids=self.ids[1:2])
+        self.assertEqual(self.mailed(), {"cruz@x.io"})
+
+    def test_removed_people_return_only_when_named(self):
+        self.add("add Ben Tan to Camp", contact_ids=self.ids[2:])
+        self.request("DELETE", f"/api/campaigns/{self.cid}/people/{self.ids[2]}")
+        self.add("draft for the rest", contact_ids=self.ids[1:])
+        self.assertEqual(self.mailed(), {"cruz@x.io"})
+        self.add("put Ben Tan back in Camp", contact_ids=self.ids[2:])
+        self.assertEqual(self.mailed(), {"cruz@x.io", "ben@x.io"})
+
+    def test_the_from_address_is_never_a_recipient(self):
+        self.ok("draft for everyone in Camp from me@acme.io",
+                {"type": "set_campaign_from", "campaign_id": self.cid, "from_email": "me@acme.io"},
+                {"type": "generate_drafts", "campaign_id": self.cid})
+        self.assertNotIn("me@acme.io", str(self.get("/api/contacts")[1]))
+
+    def test_unknown_people_never_widen_to_everyone(self):
+        for who in ({"contact_ids": [9999]}, {"contact_ids": 5}, {"contact_ids": "all"},
+                    {"contact_ids": [True]}, {"emails": [None]}, {"emails": {"a": 1}}, {}):
+            self.add("add them to Camp", **who)
+            self.assertEqual(self.mailed(), set(), who)
+
+    def test_draft_edits_still_follow_the_drafting(self):
+        chat = self.ok("draft for ben@x.io in Camp and change the subject to Yo",
+                       {"type": "generate_drafts", "campaign_id": self.cid, "emails": ["ben@x.io"]},
+                       {"type": "edit_draft", "campaign_id": self.cid, "contact_id": self.ids[2],
+                        "subject": "Yo"})
+        self.assertEqual([m["subject"] for m in self.get("/api/messages")[1]["messages"]], ["Yo"],
+                         chat["messages"][-1])
+
+    def test_blocked_people_are_not_drafted(self):
+        self.post("/api/suppressions", {"email": "ben@x.io", "reason": "manual"})
+        self.add("add ben@x.io to Camp", emails=["ben@x.io"])
+        self.assertEqual(self.mailed(), set())
+
+
 class NovaApprovalTest(NovaTestBase):
     def setUp(self):
         super().setUp()
@@ -296,6 +452,15 @@ class NovaApprovalTest(NovaTestBase):
 
     def card(self, chat):
         return chat["proposals"][max(chat["proposals"], key=int)]
+
+    def test_removing_from_a_campaign_keeps_the_contact(self):
+        self.draft()
+        ann = self.ids[0]
+        act = {"type": "remove_from_campaign", "campaign_id": self.cid, "contact_id": ann}
+        chat = self.ok("remove ann from Camp", act)
+        self.assertIn("still in your contacts", str(chat["messages"][-1]))
+        self.assertEqual(set(self.statuses()), {"ben", "cal"})
+        self.assertEqual(self.get(f"/api/contacts/{ann}")[0], 200)
 
     def test_deleting_waits_for_the_card_not_for_a_yes(self):
         lid = self.post("/api/lists", {"name": "Scratch", "contact_ids": self.ids})[1]["id"]

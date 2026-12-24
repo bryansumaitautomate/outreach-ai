@@ -69,6 +69,8 @@ ROUTES = [
     ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)/preview$", api.campaign_preview),
     ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)/followups$", api.campaign_followups),
     ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)/followups$", api.campaign_followups_withdraw),
+    ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)/people/(?P<contact_id>\d+)$", api.campaign_person_remove),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/people/(?P<contact_id>\d+)/add-back$", api.campaign_person_add_back),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/followups/approve$", api.campaign_followups_approve),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/generate$", api.campaign_generate),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/review$", api.campaign_review),

@@ -5076,6 +5076,130 @@ class NextFollowupsTest(unittest.TestCase):
         self.assertEqual(c["followups"], {"count": 4, "next_at": "2026-12-27T11:00:00+00:00"})
 
 
+class RemoveFromCampaignTest(unittest.TestCase):
+    """Taking someone out of a campaign must never delete the contact."""
+
+    def setUp(self):
+        self.conn = dbmod.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.camp = models.create_campaign(self.conn, {
+            "name": "C", "status": "active", "quiet_start": "00:00", "quiet_end": "00:00"})
+        models.set_steps(self.conn, self.camp, [
+            {"subject": "1", "body": "one"}, {"subject": "2", "body": "two", "wait_days": 0}])
+        self.ann, self.ben = [models.upsert_contact(self.conn, {
+            "first_name": n, "email": f"{n.lower()}@x.example"}) for n in ("Ann", "Ben")]
+        models.generate_messages(self.conn, self.camp)
+
+    def statuses(self, contact):
+        return [r[0] for r in self.conn.execute(
+            "SELECT status FROM messages WHERE contact_id=? ORDER BY step_number", (contact,))]
+
+    def sent(self):
+        self.conn.execute("UPDATE messages SET status='sent', sent_at='2026-01-01T00:00:00+00:00'")
+        self.conn.commit()
+
+    def test_contact_is_kept_and_only_their_drafts_stop(self):
+        self.assertEqual(models.remove_from_campaign(self.conn, self.camp, self.ann), 1)
+        self.assertEqual(models.get_contact(self.conn, self.ann)["first_name"], "Ann")
+        self.assertEqual((self.statuses(self.ann), self.statuses(self.ben)),
+                         (["skipped"], ["pending_approval"]))
+        self.assertEqual([m["contact_id"] for m in models.list_messages(self.conn)], [self.ben])
+        self.assertEqual(models.list_campaigns(self.conn)[0]["message_count"], 1)
+        # A second click changes nothing, and new drafts leave them out.
+        self.assertEqual(models.remove_from_campaign(self.conn, self.camp, self.ann), 0)
+        got = models.generate_messages(self.conn, self.camp, [self.ann])
+        self.assertEqual((got["created"], got["skipped"][0]["reason"]), (0, "removed"))
+        with self.assertRaises(ValueError):
+            models.restore_message(self.conn, self.conn.execute(
+                "SELECT id FROM messages WHERE contact_id=?", (self.ann,)).fetchone()[0])
+
+    def test_no_followup_even_if_it_was_approved(self):
+        items = [(p["contact_id"], p["step"], p["recipient"], p["key"])
+                 for p in models.followup_plan(self.conn, self.camp)]
+        models.approve_followups(self.conn, self.camp, items)
+        self.sent()
+        models.remove_from_campaign(self.conn, self.camp, self.ann)
+        self.assertEqual({p["contact_id"] for p in models.followup_plan(self.conn, self.camp)}, {self.ben})
+        self.assertEqual(models.generate_due_followups(self.conn, self.camp)["created"], 1)
+        self.assertEqual(self.statuses(self.ann), ["sent"])      # history is untouched
+        models.add_back_to_campaign(self.conn, self.camp, self.ann)
+        self.assertEqual(models.generate_due_followups(self.conn, self.camp)["created"], 1)
+        self.assertEqual(self.statuses(self.ann), ["sent", "pending_approval"])
+
+    def test_campaign_can_finish_without_them(self):
+        self.sent()
+        models.remove_from_campaign(self.conn, self.camp, self.ann)
+        self.assertFalse(models.campaign_sending_complete(self.conn, self.camp))
+        models.remove_from_campaign(self.conn, self.camp, self.ben)
+        self.assertTrue(models.campaign_sending_complete(self.conn, self.camp))
+
+    def test_add_back_returns_the_edited_draft_unapproved(self):
+        self.conn.execute("UPDATE messages SET status='approved', approved_at='x', body='edited', "
+                          "approved_recipient='ann@x.example' WHERE contact_id=?", (self.ann,))
+        self.conn.commit()
+        models.remove_from_campaign(self.conn, self.camp, self.ann)
+        self.assertEqual(models.add_back_to_campaign(self.conn, self.camp, self.ann), 1)
+        m = next(m for m in models.list_messages(self.conn) if m["contact_id"] == self.ann)
+        self.assertEqual((m["status"], m["body"], m["approved_at"], m["revision"]),
+                         ("pending_approval", "edited", None, 2))
+        with self.assertRaises(KeyError):
+            models.add_back_to_campaign(self.conn, self.camp, self.ann)
+
+    def test_add_back_leaves_rejected_unconfirmed_and_opted_out_stopped(self):
+        from outreach import mailer
+        self.conn.execute("UPDATE messages SET status='skipped' WHERE contact_id=?", (self.ann,))
+        self.conn.execute("UPDATE messages SET status='approved', send_error=? WHERE contact_id=?",
+                          (mailer.UNCONFIRMED, self.ben))
+        self.conn.commit()
+        for who in (self.ann, self.ben):
+            models.remove_from_campaign(self.conn, self.camp, who)
+            self.assertEqual(models.add_back_to_campaign(self.conn, self.camp, who), 0)
+            self.assertEqual(self.statuses(who), ["skipped"])
+        cy = models.upsert_contact(self.conn, {"first_name": "Cy", "email": "cy@x.example"})
+        models.generate_messages(self.conn, self.camp, [cy])
+        models.remove_from_campaign(self.conn, self.camp, cy)
+        models.add_suppression(self.conn, email="cy@x.example", reason="opt_out")
+        self.assertEqual(models.add_back_to_campaign(self.conn, self.camp, cy), 0)
+
+    def test_a_pass_already_under_way_does_not_send_to_them(self):
+        self.conn.execute("UPDATE messages SET status='approved', approved_at='x', "
+                          "approved_recipient='ann@x.example' WHERE contact_id=?", (self.ann,))
+        self.conn.commit()
+        m = next(m for m in models.list_messages(self.conn) if m["contact_id"] == self.ann)
+        models.remove_from_campaign(self.conn, self.camp, self.ann)
+        # Even a draft written by an overlapping pass is refused at the claim.
+        self.conn.execute("UPDATE messages SET status='approved' WHERE id=?", (m["id"],))
+        self.conn.commit()
+        mail = []
+        self.assertEqual(models._transmit(
+            self.conn, models.get_campaign(self.conn, self.camp), m,
+            lambda *a, **k: mail.append(a), "2026-12-24T11:00:00+00:00", "2026-12-24"), "stale_state")
+        self.assertEqual(mail, [])
+
+    def test_other_members_and_strangers_are_refused(self):
+        other = models.upsert_contact(self.conn, {"first_name": "Zed", "email": "z@x.example"})
+        with self.assertRaises(KeyError):
+            models.remove_from_campaign(self.conn, self.camp, other)
+        self.conn.execute("UPDATE campaigns SET owner_email='own@x.example'")
+        self.conn.commit()
+        models.set_actor("intruder@x.example")
+        try:
+            with self.assertRaises(KeyError):
+                models.remove_from_campaign(self.conn, self.camp, self.ann)
+        finally:
+            models.set_actor(None)
+        self.assertEqual(self.statuses(self.ann), ["pending_approval"])
+
+    def test_history_shows_both_steps(self):
+        from outreach import history
+        models.remove_from_campaign(self.conn, self.camp, self.ann)
+        models.add_back_to_campaign(self.conn, self.camp, self.ann)
+        for kind, rid, detail in (("campaign", self.camp, "Ann"), ("contact", self.ann, "C")):
+            got = {e["text"]: e["detail"] for e in history.build(self.conn, kind, rid)["entries"]}
+            self.assertEqual((got.get("Removed from campaign"), got.get("Added back to campaign")),
+                             (detail, detail), kind)
+
+
 class ApprovedFollowupsTest(unittest.TestCase):
     """Approving the first email can cover its follow-ups, but only the exact
     text, person and address that were on screen."""

@@ -454,7 +454,23 @@ def campaign_get(conn, params, body, campaign_id: int):
         raise ApiError(404, "campaign not found")
     c["sender_warning"] = models.sender_domain_warning(conn, c.get("from_email"))
     c["followups"] = models.next_followups(conn, [c]).get(campaign_id, {})
+    c["removed"] = models.removed_people(conn, campaign_id)
     return 200, c
+
+
+def campaign_person_remove(conn, params, body, campaign_id: int, contact_id: int):
+    """Out of this campaign only; the contact is kept."""
+    try:
+        return 200, {"stopped": models.remove_from_campaign(conn, campaign_id, contact_id)}
+    except KeyError:
+        raise ApiError(404, "that person is not in this campaign")
+
+
+def campaign_person_add_back(conn, params, body, campaign_id: int, contact_id: int):
+    try:
+        return 200, {"restored": models.add_back_to_campaign(conn, campaign_id, contact_id)}
+    except KeyError:
+        raise ApiError(404, "that person was not removed from this campaign")
 
 
 def campaign_followups(conn, params, body, campaign_id: int):
@@ -1030,6 +1046,36 @@ def _miss(text, status="failed"):
     return {"status": status, "text": text}
 
 
+def _nova_people(conn, cid, a):
+    """The contacts a draft step names, adding any new address the member typed.
+    Asking for someone by name also undoes an earlier removal from the campaign.
+    Returns (contact ids, addresses added, addresses that can't be used)."""
+    from . import verify
+    ids, added, unusable, known = list(a.get("contact_ids") or []), [], [], {}
+    if a.get("emails"):
+        known = {(c.get("email") or "").strip().lower(): c["id"]
+                 for c in models.list_contacts(conn, limit=100000) if c.get("email")}
+        for email in a["emails"]:
+            if email not in known:
+                if verify.classify(email).status == "invalid":
+                    unusable.append(email)
+                    continue
+                # "lee.smith@" is Lee. Anything less clear is left blank, and the
+                # email then greets them with "there".
+                parts = re.split(r"[._+-]", email.split("@")[0])
+                name = parts[0].capitalize() if (
+                    len(parts) > 1 and parts[0].isalpha() and len(parts[0]) > 1
+                    and parts[0] not in verify.ROLE_LOCAL_PARTS) else ""
+                known[email] = models.upsert_contact(conn, {"email": email, "first_name": name})
+                added.append(email)
+            ids.append(known[email])
+    ids = list(dict.fromkeys(ids))
+    back = {known.get(b) if isinstance(b, str) else b for b in a.get("bring_back") or []}
+    for i in models.removed_ids(conn, cid).intersection(back):
+        models.add_back_to_campaign(conn, cid, i)
+    return ids, added, unusable
+
+
 def _nova_edit(conn, a, camp):
     """edit_step / edit_draft for Nova, through the same checks as the editor."""
     cid, cname, changes = camp["id"], camp.get("name") or "", a["changes"]
@@ -1084,10 +1130,12 @@ def _nova_edit_contact(conn, a):
             "Existing drafts keep their current wording.")
 
 
-def _draft_note(conn, cid, cname, lst, r, made_step, refreshed):
+def _draft_note(conn, cid, cname, lst, r, made_step, refreshed, chosen=0):
     """Say exactly who was drafted for, and why anyone was left out."""
     made = r.get("drafted", 0)
-    scope = f" using the list “{lst['name']}”" if lst else " from all contacts"
+    scope = (f" using the list “{lst['name']}”" if lst else
+             f" for the {'person' if chosen == 1 else f'{chosen} people'} you chose" if chosen
+             else " from all contacts")
     lead = "Created a starter step 1 (edit it anytime). " if made_step else ""
     if not made and not r["items"]:
         text = (f"{'Created a starter step 1, but no ' if made_step else 'No '}drafts for "
@@ -1102,7 +1150,8 @@ def _draft_note(conn, cid, cname, lst, r, made_step, refreshed):
     if made and existing:
         text += f" {existing} already had a draft or email."
     for reason, why in (("suppressed", "on your do-not-email list"),
-                        ("no_email", "missing an email address")):
+                        ("no_email", "missing an email address"),
+                        ("removed", "removed from this campaign")):
         ids = [s["contact_id"] for s in skipped if s["reason"] == reason]
         if ids:
             people = [models.get_contact(conn, i) or {} for i in ids[:3]]
@@ -1180,7 +1229,21 @@ def _run_nova_action(conn, a, client_tz=None):
     if t == "remove_from_list":
         models.remove_contact_from_list(conn, a["list_id"], a["contact_id"])
         return f"Removed that contact from \u201c{a['list_name']}\u201d."
+    if t == "remove_from_campaign":
+        camp = _resolve_campaign(conn, a)
+        try:
+            models.remove_from_campaign(conn, camp["id"] if camp else 0, a["contact_id"])
+        except KeyError:
+            return _miss(f"{a.get('contact_name') or 'That contact'} isn’t in "
+                         f"“{a.get('campaign_name') or ''}”, so nothing changed.", "unchanged")
+        return (f"Removed {a.get('contact_name') or 'that contact'} from “{camp['name']}”. "
+                "They’re still in your contacts, and you can add them back on the campaign page.")
     if t == "create_contact":
+        email = (a.get("email") or "").strip().lower()
+        if email and any((c.get("email") or "").strip().lower() == email
+                         for c in models.list_contacts(conn, limit=100000)):
+            # Creating again would blank the details already saved for them.
+            return _miss(f"{email} is already in your contacts.", "unchanged")
         contact_create(conn, {}, {k: a[k] for k in
                                   ("first_name", "last_name", "email", "company_id")
                                   if a.get(k)})
@@ -1229,8 +1292,8 @@ def _run_nova_action(conn, a, client_tz=None):
                             for k, v in a["settings"].items())
         return f"Updated “{cname}” ({summary})."
     if t in ("create_first_step", "add_followup"):
-        number = a.get("step_number", 1)
         count = len(models.get_campaign(conn, cid)["steps"])
+        number = a.get("step_number") or (1 if t == "create_first_step" else count + 1)
         if number <= count:
             return _miss(f"Step {number} already exists for “{cname}”. I left it unchanged.", "unchanged")
         if number != count + 1:
@@ -1273,19 +1336,30 @@ def _run_nova_action(conn, a, client_tz=None):
         left_out = set(a.get("exclude_contact_ids") or [])
         for lid in a.get("exclude_list_ids") or []:
             left_out.update(models.contact_ids_in_list(conn, lid))
-        if left_out:
-            ids = (models.contact_ids_in_list(conn, lst["id"]) if lst else
-                   [c["id"] for c in models.list_contacts(conn, limit=100000)])
+        people, added, unusable = _nova_people(conn, cid, a)
+        chosen = bool(a.get("contact_ids") or a.get("emails"))
+        if chosen and not people and not lst:
+            return _miss(f"{', '.join(unusable)} isn’t a valid email address, so I drafted nothing. "
+                         "What’s the right address?")
+        if chosen or left_out:
+            ids = people + (models.contact_ids_in_list(conn, lst["id"]) if lst else
+                            [] if chosen else
+                            [c["id"] for c in models.list_contacts(conn, limit=100000)])
             audience = {"contact_ids": [i for i in ids if i not in left_out]}
         _, r = campaign_review(conn, {}, audience, cid)
-        text = _draft_note(conn, cid, cname, lst, r, made_step, refreshed)
+        text = _draft_note(conn, cid, cname, lst, r, made_step, refreshed, len(people))
+        if added:
+            text += f" Added {', '.join(added)} to your contacts."
+        if unusable:
+            text += f" Skipped {', '.join(unusable)}: not a valid address."
         if left_out:
             text += f" Left out {len(left_out)} as you asked."
         made, ready = r.get("drafted", 0), sum(
             i["status"] == "pending_approval" for i in r["items"])
         return {"text": text, "status": "done" if made or made_step or refreshed else "unchanged",
                 "title": f"{ready} draft{'s' if ready != 1 else ''} ready" if ready else "",
-                "about": cname + (f" · {lst['name']}" if lst else " · All contacts"),
+                "about": cname + (f" · {lst['name']}" if lst else
+                                  f" · {len(people)} chosen" if chosen else " · All contacts"),
                 "href": "#/review" if ready else f"#/campaign/{cid}",
                 "link": "Open Review" if ready else "Open campaign"}
     if t == "set_campaign_from":

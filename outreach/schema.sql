@@ -397,3 +397,13 @@ CREATE TABLE IF NOT EXISTS followup_approvals (
     approved_at TEXT NOT NULL,
     PRIMARY KEY (campaign_id, contact_id, step_number)
 );
+
+-- People taken out of one campaign. The contact and anything already sent stay.
+-- `stopped` lists the unsent emails that were stopped, so adding back restores them.
+CREATE TABLE IF NOT EXISTS campaign_removed (
+    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    contact_id  INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    stopped     TEXT NOT NULL DEFAULT '[]',
+    removed_at  TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, contact_id)
+);

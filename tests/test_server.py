@@ -1304,6 +1304,21 @@ class CompanyEnrichEndpointTest(ServerTestBase):
         self.assertEqual(self.post("/api/campaigns/999999/followups/approve",
                                    {"items": [item]})[0], 404)
 
+    def test_remove_from_campaign_keeps_the_contact(self):
+        ct = self.post("/api/contacts", {"first_name": "Rem", "email": "rem@rm.example"})[1]["id"]
+        camp = self.post("/api/campaigns", {"name": "Removing"})[1]["id"]
+        self.request("PUT", f"/api/campaigns/{camp}", {"steps": [{"subject": "1", "body": "b"}]})
+        self.post(f"/api/campaigns/{camp}/review", {"contact_ids": [ct]})
+        url = f"/api/campaigns/{camp}/people/{ct}"
+        self.assertEqual(self.post(url + "/add-back", {})[0], 404)
+        self.assertEqual(self.request("DELETE", url)[:2], (200, {"stopped": 1}))
+        self.assertEqual(self.get(f"/api/contacts/{ct}")[0], 200)
+        self.assertEqual([p["contact_id"] for p in self.get(f"/api/campaigns/{camp}")[1]["removed"]], [ct])
+        self.assertEqual(self.get(f"/api/messages?campaign_id={camp}")[1]["messages"], [])
+        self.assertEqual(self.post(url + "/add-back", {})[:2], (200, {"restored": 1}))
+        self.assertEqual(self.get(f"/api/campaigns/{camp}")[1]["removed"], [])
+        self.assertEqual(self.request("DELETE", f"/api/campaigns/{camp}/people/999999")[0], 404)
+
     def test_history_routes(self):
         co = self.post("/api/companies", {"name": "Traced"})[1]["id"]
         ct = self.post("/api/contacts", {"first_name": "Tess", "company_id": co})[1]["id"]
@@ -2257,7 +2272,7 @@ class AssistantApiTest(ServerTestBase):
             _, chat, _, _ = self.post(
                 path, {"workspace": "member@example.com", "text": "do a thing"})
         self.assertNotIn("All set!", chat["messages"][1]["content"])
-        self.assertIn("couldn't carry out one of the steps", chat["messages"][1]["content"])
+        self.assertIn("couldn't do one part", chat["messages"][1]["content"])
 
     def test_requires_ai_key(self):
         status, body, _, _ = self.post(

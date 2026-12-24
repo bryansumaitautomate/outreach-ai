@@ -134,6 +134,11 @@ def build(conn, kind: str, record_id: int) -> dict | None:
             entries.append((e["created_at"], "Follow-ups approved", "", ""))
         elif e["type"] == "followups_withdrawn":
             entries.append((e["created_at"], "Follow-up approvals withdrawn", "", ""))
+        elif e["type"] in ("campaign_person_removed", "campaign_person_added_back"):
+            text = ("Removed from campaign" if e["type"].endswith("removed")
+                    else "Added back to campaign")
+            name = e["meta"].get("name") or ""
+            entries.append((e["created_at"], text, *(("", name) if kind == "campaign" else (name, ""))))
         elif e["type"] == "message_deleted":
             entries.append((e["created_at"], "Draft deleted", "", ""))
     msgs = _messages(conn, kind, record_id)

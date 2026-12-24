@@ -11,6 +11,8 @@ const UPDATES = [
     ["new", "Select everyone from one company, or every draft in one campaign, with a single click.", "#/review"],
     ["new", "Approving an email also approves its follow-ups. Review shows them together, and they send automatically when due unless the person replies, bounces or unsubscribes.", "#/review"],
     ["new", "Switch between past chats, or search them, from the small Nova window."],
+    ["better", "Nova handles a whole request in one message: it creates the campaign, writes the steps, adds people by email address and drafts. If something is missing, it asks you.", "#/assistant"],
+    ["new", "Remove someone from a campaign without deleting the contact, and add them back later.", "#/campaigns"],
     ["better", "Campaigns show how many follow-ups are still to come and when, so “sent” no longer looks like finished.", "#/campaigns"],
     ["better", "Scrollbars match the light and dark themes."],
     ["better", "Nova shows how many drafts are ready with a link to Review, instead of pasting every email into the chat.", "#/review"],
