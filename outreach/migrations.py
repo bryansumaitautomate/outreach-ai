@@ -345,6 +345,14 @@ def _m19_send_failures(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE campaigns ADD COLUMN send_problem TEXT")
 
 
+def _m20_company_pin(conn: sqlite3.Connection) -> None:
+    """Map pin for a company's location."""
+    cols = _table_columns(conn, "companies")
+    for name in ("lat", "lon"):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE companies ADD COLUMN {name} REAL")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -365,6 +373,7 @@ MIGRATIONS = [
     (17, "scoped_suppressions_meetings", _m17_scoped_suppressions_meetings),
     (18, "nova_turns", _m18_nova_turns),
     (19, "send_failures", _m19_send_failures),
+    (20, "company_pin", _m20_company_pin),
 ]
 
 

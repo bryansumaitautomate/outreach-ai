@@ -2681,15 +2681,27 @@ function openCompanyForm(company, rows) {
     <div class="w-field"><label class="w-label" for="co_name">Company name</label><input type="text" id="co_name" maxlength="200" value="${v(c.name)}"></div>
     <div class="w-field"><label class="w-label" for="co_site">Website or domain</label><input type="text" id="co_site" maxlength="300" placeholder="e.g. acme.com" value="${v(site)}">
       <div class="w-hint">Find contacts reads this site to look for people and emails.</div></div>
-    <div class="w-grid2">
-      <div class="w-field"><label class="w-label" for="co_ind">Industry</label><input type="text" id="co_ind" maxlength="100" value="${v(c.industry)}"></div>
-      <div class="w-field"><label class="w-label" for="co_loc">Location</label><input type="text" id="co_loc" maxlength="200" value="${v(c.location)}"></div>
-    </div>
+    <div class="w-field"><label class="w-label" for="co_ind">Industry</label><input type="text" id="co_ind" maxlength="100" value="${v(c.industry)}"></div>
+    <div class="w-field"><label class="w-label" for="co_loc">Location</label>${locationPickerHtml("co_loc", c.location)}</div>
+    ${editing ? '<div class="w-field"><div class="w-label">Contacts</div><div id="co_people" class="w-hint">Loading…</div></div>' : ""}
     <div class="modal-actions">
       ${editing ? '<button class="btn ghost danger" id="co_delete" style="margin-right:auto">Delete</button>' : ""}
       <button class="btn" id="co_cancel">Cancel</button>
       <button class="btn primary" id="co_save">${editing ? "Save changes" : "Add company"}</button></div>`);
   $("#co_cancel").addEventListener("click", closeModal);
+  const place = wireLocationPicker("co_loc", c);
+
+  if (editing) api(`/api/companies/${c.id}`).then((full) => {
+    const box = $("#co_people");
+    if (!box) return;
+    const people = full.contacts || [];
+    box.innerHTML = people.map((p, i) => `<button type="button" class="w-person" data-i="${i}"><span class="w-li-main">${
+      esc(`${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(unnamed)")}</span><span>${
+      esc([p.title, p.email].filter(Boolean).join(" · "))}</span></button>`).join("")
+      + `${people.length ? "" : "No contacts yet. "}<button type="button" class="btn sm" id="co_addp">Add contact</button>`;
+    $$("[data-i]", box).forEach((b) => b.addEventListener("click", () => openContactForm(people[+b.dataset.i])));
+    $("#co_addp").addEventListener("click", () => openContactForm(null, c));
+  }).catch(() => { const box = $("#co_people"); if (box) box.textContent = "Couldn't load the contacts."; });
 
   if (editing) $("#co_delete").addEventListener("click", async () => {
     // Its contacts go with it, and so do their drafts and history.
@@ -2706,7 +2718,14 @@ function openCompanyForm(company, rows) {
   $("#co_save").addEventListener("click", async () => {
     const name = $("#co_name").value.trim(), typed = $("#co_site").value.trim();
     if (!name) return toast("A company name is required", "bad");
-    const body = { name, industry: $("#co_ind").value.trim() || null, location: $("#co_loc").value.trim() || null };
+    const btn = $("#co_save");
+    btn.disabled = true;
+    await place.settled();
+    if (!document.contains(btn)) return;        // closed while the address was looked up
+    btn.disabled = false;
+    const pin = place.pin();
+    const body = { name, industry: $("#co_ind").value.trim() || null, location: $("#co_loc").value.trim() || null,
+      lat: pin ? pin.lat : null, lon: pin ? pin.lon : null };
     if (!editing || typed !== site) {
       const domain = typed ? siteDomain(typed) : null;
       if (domain === "") return toast("That doesn't look like a web address. Try something like acme.com", "bad");
@@ -2740,7 +2759,7 @@ NV.companies = async (el) => {
       '<a class="btn primary" href="#/prospect">Find prospects</a>')}</div>`;
   } else {
     const trs = rows.map((c) => `
-      <tr data-co="${c.id}"><td><span class="w-li-main">${esc(c.name)}</span>
+      <tr data-co="${c.id}" class="w-clickrow"><td><button type="button" class="w-rowlink" data-co-edit="${c.id}">${esc(c.name)}</button>
         ${c.domain ? `<div class="w-li-sub" style="font-family:var(--w-mono)">${esc(c.domain)}</div>` : ""}</td>
         <td data-l="Industry">${esc(c.industry || "—")}</td><td data-l="Location">${esc(c.location || "—")}</td><td data-l="Contacts">${c.contact_count || 0}</td>
         <td class="w-cell-actions">${c.domain || c.website
@@ -2761,6 +2780,10 @@ NV.companies = async (el) => {
   $$("[data-co-edit]", el).forEach((b) => b.addEventListener("click", () => {
     openCompanyForm(byId(b.dataset.coEdit), rows);
     if (b.dataset.focus) $("#" + b.dataset.focus).focus();
+  }));
+  // The rest of the row opens the company too, unless text is being selected.
+  $$("tr[data-co]", el).forEach((tr) => tr.addEventListener("click", (e) => {
+    if (!e.target.closest("button, a") && !String(getSelection())) openCompanyForm(byId(tr.dataset.co), rows);
   }));
   pageTableRows(el.querySelector("tbody"), 50, $("#coPager"));
 };

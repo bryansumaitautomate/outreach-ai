@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS companies (
     size        TEXT,                 -- e.g. "11-50", "201-500"
     location    TEXT,
     website     TEXT,
+    lat         REAL,                 -- map pin for location, if one is set
+    lon         REAL,
     signals     TEXT NOT NULL DEFAULT '[]',   -- JSON array of strings
     notes       TEXT,
     -- Member who owns this row. Reads are scoped to the acting member; a

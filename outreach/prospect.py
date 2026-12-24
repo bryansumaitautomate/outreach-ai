@@ -220,6 +220,74 @@ def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
     raise ProspectError(f"couldn't find a place called '{place}'")
 
 
+PLACES_TIMEOUT = 6.0
+
+
+def _photon_places(data, *, names: bool = True) -> list[dict]:
+    """`names=False` leaves out what stands there (a shop) when a street is known."""
+    out, seen = [], set()
+    for f in (data.get("features") if isinstance(data, dict) else None) or []:
+        p = f.get("properties") or {}
+        street = " ".join(str(x) for x in (p.get("housenumber"), p.get("street")) if x)
+        parts = [p.get("name") if names or not street else "", street, p.get("district") if not p.get("city") else "",
+                 p.get("city"), p.get("state"), p.get("country")]
+        label = ", ".join(dict.fromkeys(str(x) for x in parts if x))
+        try:
+            lon, lat = (round(float(x), 6) for x in f["geometry"]["coordinates"][:2])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if label and label not in seen:
+            seen.add(label)
+            out.append({"label": label[:200], "lat": lat, "lon": lon})
+    return out
+
+
+def find_places(text: str, *, full: bool = False, fetch=None) -> dict:
+    """Places matching what someone typed: {places, approximate}.
+
+    Suggestions while typing use Photon only; Nominatim's rules forbid
+    autocomplete. A whole address (`full`) tries Nominatim first, which is better
+    at street numbers. When neither knows it, the leading parts (unit, building)
+    are dropped and the result is marked approximate."""
+    fetch = fetch or (lambda u: _http_get_json(u, timeout=PLACES_TIMEOUT, retries=0))
+    photon = lambda t, n: _photon_places(fetch(
+        f"{PHOTON_URL}?{urllib.parse.urlencode({'q': t, 'limit': n})}"))
+    if not full:
+        return {"places": photon(text, 5), "approximate": False}
+    failed = answered = None
+    try:
+        q = urllib.parse.urlencode({"q": text, "format": "jsonv2", "limit": "1"})
+        data = fetch(f"{NOMINATIM_URL}?{q}")
+        answered = True
+        if isinstance(data, list) and data:
+            return {"places": [{"label": str(data[0]["display_name"])[:200],
+                                "lat": round(float(data[0]["lat"]), 6),
+                                "lon": round(float(data[0]["lon"]), 6)}], "approximate": False}
+    except (ProspectError, KeyError, TypeError, ValueError) as e:
+        failed = e
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    for skip in range(min(3, len(parts))):
+        try:
+            # Photon returns its nearest guess, so its answer is never exact.
+            hits = photon(", ".join(parts[skip:]), 1)
+        except ProspectError as e:
+            failed = e
+            break
+        answered = True
+        if hits:
+            return {"places": hits, "approximate": True}
+    if not answered:
+        raise ProspectError(str(failed))
+    return {"places": [], "approximate": False}
+
+
+def place_at(lat: float, lon: float, *, fetch=None) -> dict | None:
+    fetch = fetch or (lambda u: _http_get_json(u, timeout=PLACES_TIMEOUT, retries=0))
+    hits = _photon_places(fetch("https://photon.komoot.io/reverse?"
+                                + urllib.parse.urlencode({"lat": lat, "lon": lon})), names=False)
+    return hits[0] if hits else None
+
+
 _KW_SANITIZE = re.compile(r"[^a-z0-9 ]+")
 
 
@@ -283,8 +351,11 @@ def _element_to_candidate(el: dict) -> dict | None:
                                   tags.get("addr:street")) if x).strip()
     address = ", ".join(x for x in (street, city,
                                     tags.get("addr:postcode")) if x)
+    at = el if "lat" in el else el.get("center") or {}
     return {
         "name": name,
+        "lat": at.get("lat"),
+        "lon": at.get("lon"),
         "domain": _domain_from_url(website),
         "website": website,
         "industry": category.replace("_", " ") if category else "",

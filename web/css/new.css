@@ -1515,3 +1515,19 @@ body[data-ui="new"] .w-update-kind.is-fixed { background: var(--w-ok-soft); colo
   body[data-ui="new"] .w-cotable td[data-l]::before { content: attr(data-l) ": "; color: var(--w-ink-2); }
   body[data-ui="new"] .w-cotable td.w-cell-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; text-align: left; }
 }
+
+/* Location picker, and opening a company by its row */
+body[data-ui="new"] .w-place { position: relative; }
+body[data-ui="new"] .w-place-list { position: absolute; z-index: 5; left: 0; right: 0; top: calc(100% + 4px); max-height: 220px; overflow: auto; background: var(--w-surface); border: 1px solid var(--w-line); border-radius: var(--w-radius-sm); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+body[data-ui="new"] .w-place-list [role="option"] { padding: 9px 12px; font-size: 13.5px; cursor: pointer; }
+body[data-ui="new"] .w-place-list [role="option"]:hover, body[data-ui="new"] .w-place-list [aria-selected="true"] { background: var(--w-hover); }
+body[data-ui="new"] .w-place-map { height: 200px; margin: 8px 0 6px; border: 1px solid var(--w-line); border-radius: var(--w-radius-sm); background: var(--w-hover); isolation: isolate; z-index: 0; }
+body[data-ui="new"] .w-place-map[hidden] { display: none; }
+body[data-ui="new"] .w-place-pin svg { width: 30px; height: 38px; display: block; fill: #c0343a; stroke: #fff; stroke-width: 1.5; }
+body[data-ui="new"] .w-place-pin circle { fill: #fff; stroke: none; }
+body[data-ui="new"] .w-place-use { border: 0; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--w-accent); cursor: pointer; text-decoration: underline; }
+body[data-ui="new"] .w-clickrow { cursor: pointer; }
+body[data-ui="new"] .w-rowlink { border: 0; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--w-ink); text-align: left; cursor: pointer; }
+body[data-ui="new"] .w-clickrow:hover .w-rowlink { color: var(--w-accent); text-decoration: underline; }
+body[data-ui="new"] .w-person { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; width: 100%; padding: 8px 10px; margin-bottom: 6px; border: 1px solid var(--w-line); border-radius: var(--w-radius-sm); background: none; color: var(--w-ink-2); font: inherit; text-align: left; cursor: pointer; }
+body[data-ui="new"] .w-person:hover { background: var(--w-hover); }

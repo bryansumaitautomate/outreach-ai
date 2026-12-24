@@ -1283,6 +1283,25 @@ class CompanyEnrichEndpointTest(ServerTestBase):
         self.assertIn("already have", body["error"])
         self.assertEqual(self.get(f"/api/companies/{a}")[1]["name"], "Twin")
 
+    def test_company_pin_is_kept_until_the_address_changes(self):
+        from unittest.mock import patch
+        cid = self.post("/api/companies", {"name": "Pinned", "location": "Makati",
+                                           "lat": 14.55, "lon": 121.02})[1]["id"]
+        url = f"/api/companies/{cid}"
+        put = lambda **body: self.request("PUT", url, body)[0]
+        pin = lambda: (lambda c: (c["lat"], c["lon"]))(self.get(url)[1])
+        self.assertEqual(put(industry="dentist"), 200)
+        self.assertEqual(pin(), (14.55, 121.02))
+        for lat, lon in ((91, 0), (0, 181), (1, None), ("1", "2"), (True, 1)):
+            self.assertEqual(put(lat=lat, lon=lon), 400)
+        self.assertEqual(put(location="Cebu"), 200)
+        self.assertEqual(pin(), (None, None))
+        self.assertEqual(self.get("/api/places?q=ab")[1], {"places": []})
+        self.assertEqual(self.get("/api/places/reverse?lat=nan&lon=2")[0], 400)
+        with patch("outreach.prospect.find_places", return_value={"places": []}) as find:
+            self.assertEqual(self.get("/api/places?full=1&q=Main%20St")[0], 200)
+            find.assert_called_once_with("Main St", full=True)
+
     def test_contact_joins_its_company_and_leaves_with_it(self):
         cid = self.post("/api/companies", {"name": "Joinery"})[1]["id"]
         new = {"first_name": "Al", "email": "al@joinery.example"}

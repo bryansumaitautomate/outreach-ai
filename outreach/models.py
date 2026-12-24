@@ -150,19 +150,19 @@ def upsert_company(conn, data: dict) -> int:
     fields = (
         data.get("name"), data.get("domain"), data.get("industry"),
         data.get("size"), data.get("location"), data.get("website"),
-        dbmod.dump_json(signals), data.get("notes"),
+        dbmod.dump_json(signals), data.get("notes"), data.get("lat"), data.get("lon"),
     )
     if existing:
         cid = existing["id"]
         conn.execute(
             "UPDATE companies SET name=?,domain=?,industry=?,size=?,location=?,"
-            "website=?,signals=?,notes=? WHERE id=?",
+            "website=?,signals=?,notes=?,lat=?,lon=? WHERE id=?",
             (*fields, cid),
         )
     else:
         cur = conn.execute(
             "INSERT INTO companies (name,domain,industry,size,location,website,"
-            "signals,notes,owner_email) VALUES (?,?,?,?,?,?,?,?,?)",
+            "signals,notes,lat,lon,owner_email) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (*fields, current_actor()),
         )
         cid = int(cur.lastrowid)

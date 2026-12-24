@@ -70,6 +70,17 @@ def opt_int(body: dict, key: str, lo: int = 0, hi: int = 100000) -> int | None:
     return v
 
 
+def opt_pin(body: dict) -> dict:
+    """A map pin: both numbers, in range, or neither."""
+    lat, lon = body.get("lat"), body.get("lon")
+    if lat is None and lon is None:
+        return {"lat": None, "lon": None}
+    if (type(lat) not in (int, float) or type(lon) not in (int, float)
+            or not (-90 <= lat <= 90 and -180 <= lon <= 180)):
+        raise ApiError(400, "that isn't a valid position on the map")
+    return {"lat": float(lat), "lon": float(lon)}
+
+
 # ---- handlers ---------------------------------------------------------------
 
 def meta(conn, params, body):
@@ -145,6 +156,7 @@ def company_create(conn, params, body):
         "website": opt_str(body, "website"),
         "signals": body.get("signals") or [],
         "notes": opt_str(body, "notes"),
+        **opt_pin(body),
     })
     models.log_event(conn, "company_added", name, entity=f"company:{cid}")
     return 200, {"id": cid}
@@ -159,7 +171,11 @@ def company_update(conn, params, body, company_id: int):
     # duplicate the row or null out unmentioned fields).
     merged = {k: existing.get(k) for k in
               ("name", "domain", "industry", "size", "location", "website",
-               "signals", "notes")}
+               "signals", "notes", "lat", "lon")}
+    if "lat" in body or "lon" in body:
+        merged.update(opt_pin(body))
+    elif "location" in body and opt_str(body, "location") != existing.get("location"):
+        merged.update(lat=None, lon=None)       # the old pin is for the old address
     for k in ("domain", "industry", "size", "location", "website", "notes"):
         if k in body:
             merged[k] = opt_str(body, k)
@@ -1420,6 +1436,32 @@ def prospect_search(conn, params, body):
         raise ApiError(502 if upstream else 400, msg)
 
 
+def places_search(conn, params, body):
+    """Places matching a typed address. `full` = a whole address, not a prefix."""
+    from . import prospect
+    q = (params.get("q") or "").strip()[:200]
+    if len(q) < 3:
+        return 200, {"places": []}
+    try:
+        return 200, prospect.find_places(q, full=params.get("full") == "1")
+    except prospect.ProspectError:
+        raise ApiError(502, "The address lookup is busy. Try again in a moment, "
+                            "or click the map to place the pin.")
+
+
+def places_reverse(conn, params, body):
+    """The address at a spot on the map."""
+    from . import prospect
+    try:
+        pin = opt_pin({k: float(params[k]) for k in ("lat", "lon")})
+    except (KeyError, ValueError):
+        raise ApiError(400, "that isn't a valid position on the map")
+    try:
+        return 200, {"place": prospect.place_at(pin["lat"], pin["lon"])}
+    except prospect.ProspectError:
+        raise ApiError(502, "The address lookup is busy. Try again in a moment.")
+
+
 def prospect_import(conn, params, body):
     """Save selected OpenStreetMap candidates as companies (owner-scoped,
     deduped by name+domain). Does not create contacts."""
@@ -1440,6 +1482,7 @@ def prospect_import(conn, params, body):
             "location": opt_str(c, "location") or None,
             "website": opt_str(c, "website") or None,
             "signals": ["OpenStreetMap"],
+            **opt_pin(c),
         })
         ids.append(cid)
         imported += 1

@@ -1043,6 +1043,33 @@ class ProspectTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)          # fell through to mirror #2
         self.assertEqual([c["name"] for c in res["candidates"]], ["Acme"])
 
+    def test_places_exact_approximate_and_unknown(self):
+        P, calls = self.prospect, []
+        hit = {"features": [{"geometry": {"coordinates": [121.02, 14.55]}, "properties": {
+            "name": "Cafe", "housenumber": "8", "street": "Main St", "city": "Makati"}}]}
+
+        def fetch(url):
+            calls.append(url)
+            if url.startswith(P.NOMINATIM_URL):
+                if "Exact" in url:
+                    return [{"display_name": "1 Exact St", "lat": "14.5", "lon": "121"}]
+                return []
+            return hit if "q=Main" in url or "reverse" in url else {"features": []}
+        self.assertEqual(P.find_places("1 Exact St", full=True, fetch=fetch), {
+            "places": [{"label": "1 Exact St", "lat": 14.5, "lon": 121.0}], "approximate": False})
+        got = P.find_places("Unit 5, Main St", full=True, fetch=fetch)
+        self.assertEqual((got["approximate"], got["places"][0]["lat"]), (True, 14.55))
+        self.assertEqual(P.find_places("zzz", full=True, fetch=fetch)["places"], [])
+        self.assertEqual(P.place_at(14.55, 121.02, fetch=fetch)["label"], "8 Main St, Makati")
+        calls.clear()       # suggestions must never use Nominatim (its rules)
+        P.find_places("Main", fetch=fetch)
+        self.assertFalse([u for u in calls if u.startswith(P.NOMINATIM_URL)])
+
+        def down(url):
+            raise P.ProspectError("busy")
+        with self.assertRaises(P.ProspectError):    # "busy" is not "no such place"
+            P.find_places("1 Exact St", full=True, fetch=down)
+
     def test_unknown_place_raises(self):
         fetch = self._fetch([], {"elements": []})
         with self.assertRaises(self.prospect.ProspectError):

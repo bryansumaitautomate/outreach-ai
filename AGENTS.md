@@ -22,7 +22,7 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - `outreach/assistant.py`: Nova's prompt and action validation. `nova.py`: chats, turns, approval cards.
   Its actions run in `api._run_nova_action`.
 - `outreach/pg.py`: makes Postgres look like `sqlite3`. `api/index.py`: Vercel entry point.
-- `web/js/new.js`: the UI. `web/js/providers.js`: AI provider cards. `web/js/nova.js`: Nova's chat, full page and widget. `web/js/updates.js`: the What's new page (add an entry for changes members will notice). `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
+- `web/js/new.js`: the UI. `web/js/providers.js`: AI provider cards. `web/js/nova.js`: Nova's chat, full page and widget. `web/js/places.js`: address search and map pin (Leaflet, in `web/vendor`). `web/js/updates.js`: the What's new page (add an entry for changes members will notice). `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
 
 ## Rules that must hold
 
