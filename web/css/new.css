@@ -1531,3 +1531,25 @@ body[data-ui="new"] .w-rowlink { border: 0; background: none; padding: 0; font: 
 body[data-ui="new"] .w-clickrow:hover .w-rowlink { color: var(--w-accent); text-decoration: underline; }
 body[data-ui="new"] .w-person { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; width: 100%; padding: 8px 10px; margin-bottom: 6px; border: 1px solid var(--w-line); border-radius: var(--w-radius-sm); background: none; color: var(--w-ink-2); font: inherit; text-align: left; cursor: pointer; }
 body[data-ui="new"] .w-person:hover { background: var(--w-hover); }
+body[data-ui="new"] .w-place-many { display: grid; justify-items: start; gap: 5px; }
+body[data-ui="new"] .w-place-many .w-place-use { text-align: left; }
+
+/* Table headings never break inside a word; phones have their own layout */
+@media (min-width: 761px) {
+  body[data-ui="new"] .w-table th { overflow-wrap: normal; word-break: normal; }
+  body[data-ui="new"] .w-cotable td { vertical-align: middle; }
+  body[data-ui="new"] .w-cotable td:first-child { min-width: 170px; }
+}
+
+/* Scrollbars, in the theme's colors. The page's own bar belongs to <html>, above
+   the element that carries the theme, so the colors are set there. */
+:root { --sb: #c5ccd7; --sb-hover: #9aa5b5; }
+:root:has(body[data-theme="dark"]) { --sb: #364255; --sb-hover: #52627c; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }
+*::-webkit-scrollbar-thumb { background: var(--sb) content-box; border: 2px solid transparent; border-radius: 99px; }
+*::-webkit-scrollbar-thumb:hover { background-color: var(--sb-hover); }
+*::-webkit-scrollbar-button { display: none; }
+@supports not selector(::-webkit-scrollbar) {      /* Firefox */
+  * { scrollbar-width: thin; scrollbar-color: var(--sb) transparent; }
+}

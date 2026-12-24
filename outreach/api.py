@@ -1449,6 +1449,26 @@ def places_search(conn, params, body):
                             "or click the map to place the pin.")
 
 
+def places_company(conn, params, body):
+    """Find a company's address: from its own website, then map listings."""
+    from . import enrich, prospect
+    name = (params.get("name") or "").strip()[:200]
+    site = (params.get("site") or "").strip()[:300]
+    if site:
+        try:
+            address = enrich.site_address(site)
+            if address:
+                found = prospect.find_places(address, full=True)["places"]
+                return 200, {"source": "website", "address": address, "places": found[:1]}
+        except prospect.ProspectError:      # the address is still worth showing
+            return 200, {"source": "website", "address": address, "places": []}
+    try:
+        places = prospect.find_company(name) if len(name) > 2 else []
+    except prospect.ProspectError:
+        raise ApiError(502, "The address lookup is busy. Try again in a moment.")
+    return 200, {"source": "map", "address": None, "places": places}
+
+
 def places_reverse(conn, params, body):
     """The address at a spot on the map."""
     from . import prospect

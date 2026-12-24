@@ -33,23 +33,28 @@ const locationPickerHtml = (id, value) => `
       placeholder="Search or paste an address" value="${esc(value || "")}">
     <div class="w-place-list" id="${id}_list" role="listbox" hidden></div></div>
   <div class="w-place-map" id="${id}_map"></div>
-  <div class="w-hint" id="${id}_note" aria-live="polite"></div>`;
+  <div class="w-hint" id="${id}_note" aria-live="polite"></div>
+  <button type="button" class="btn sm" id="${id}_find" style="margin-top:6px">Detect address</button>`;
 
-// Returns { pin(), settled() }. `start` is a saved {lat, lon}, if there is one.
-function wireLocationPicker(id, start) {
+// Returns { pin(), settled(), detect() }. `start` is a saved {lat, lon}, if there
+// is one. `who()` gives the {name, site} that "Detect address" looks for.
+function wireLocationPicker(id, start, who) {
   const input = $("#" + id), list = $(`#${id}_list`), note = $(`#${id}_note`), box = $(`#${id}_map`);
   const HELP = "Paste an address or a map link, or click the map to place the pin.";
   let pin = start && start.lat != null && start.lon != null ? { lat: +start.lat, lon: +start.lon } : null;
-  let L, map, marker, seq = 0, timer, found = [], at = -1, looked = input.value.trim(), busy = Promise.resolve(), pending = false;
+  let L, map, marker, seq = 0, timer, found = [], at = -1, looked = input.value.trim(), busy = Promise.resolve(), pending = false, detecting = false;
   const alive = () => document.contains(input);
   const say = (text, offer) => {
+    note.classList.remove("w-place-many");
     note.textContent = text;
-    if (!offer) return;
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "w-place-use"; b.textContent = "Use this address";
-    b.addEventListener("click", () => { looked = input.value = offer; say("Pinned."); });
-    note.append(" ", b);
+    if (offer) button("Use this address", () => { looked = input.value = offer; say("Pinned."); });
   };
+  function button(text, run) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "w-place-use"; b.textContent = text;
+    b.addEventListener("click", run);
+    note.append(" ", b);
+  }
   const hide = () => { list.hidden = true; at = -1; input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); };
 
   function draw(zoom) {
@@ -80,11 +85,38 @@ function wireLocationPicker(id, start) {
       else say("Pinned.");
     }).catch(() => { if (mine === seq && alive()) say("Pinned. The address couldn't be looked up."); });
   }
-  function choose(p) {
+  function choose(p, text) {
     ++seq; clearTimeout(timer);
     looked = input.value = p.label.slice(0, 200); pin = { lat: p.lat, lon: p.lon };
-    hide(); draw(16); say("Pinned. Drag the pin to adjust it.");
+    hide(); draw(16); say(text || "Pinned. Drag the pin to adjust it.");
   }
+  // Look for the company's own address. It fills the form; nothing is saved yet.
+  // `quiet` runs by itself, so it never replaces an address or reports a miss.
+  function detect(quiet) {
+    const { name, site } = who();
+    if (quiet && (input.value.trim() || pin || detecting)) return;
+    if (!name && !site) return say("Enter the company's name or website first.");
+    const mine = ++seq;
+    clearTimeout(timer); hide(); detecting = true;
+    say("Looking for this company's address…");
+    api(`/api/places/company?name=${encodeURIComponent(name)}&site=${encodeURIComponent(site)}`).then((r) => {
+      if (mine !== seq || !alive()) return;
+      const from = r.source === "website" ? "Found on the company's website" : "Found on the map";
+      if (r.address) {
+        const p = r.places[0];
+        if (p) return choose({ label: r.address, lat: p.lat, lon: p.lon }, `${from}. Check it, then save.`);
+        looked = input.value = r.address; pin = null; draw();
+        return say(`${from}, but we couldn't pin it. Click the map to place the pin.`);
+      }
+      if (r.places.length === 1) return choose(r.places[0], `${from}. Check it, then save.`);
+      if (!r.places.length) return say(quiet ? HELP : "We couldn't find this company's address. Paste it here, or place the pin yourself.");
+      say("Several places have this name. Is it one of these?");
+      r.places.forEach((p) => button(p.label, () => choose(p)));
+      note.classList.add("w-place-many");
+    }).catch((e) => { if (mine === seq && alive()) say(quiet ? HELP : e.message); })
+      .finally(() => { detecting = false; });
+  }
+  $(`#${id}_find`).addEventListener("click", () => detect(false));
   // A whole address: keep it as written and pin the best match.
   function lookUp() {
     const text = input.value.trim();
@@ -125,7 +157,8 @@ function wireLocationPicker(id, start) {
     if (e.inputType === "insertFromPaste") lookUp();
     else timer = setTimeout(suggest, 350);
   });
-  input.addEventListener("blur", lookUp);
+  // Leaving the box for one of these buttons isn't a request to look it up.
+  input.addEventListener("blur", (e) => { if (!e.relatedTarget?.closest(`#${id}_find, #${id}_note`)) lookUp(); });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); if (!list.hidden && at >= 0) choose(found[at]); else lookUp(); }
     else if (e.key === "Escape" && !list.hidden) { e.stopPropagation(); hide(); }
@@ -150,12 +183,22 @@ function wireLocationPicker(id, start) {
     map.attributionControl.setPrefix(false);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>' }).addTo(map);
-    map.on("click", (e) => moved(e.latlng));
+    // Zoomed out, one pixel is many kilometres: a click there only zooms in.
+    map.on("click", (e) => {
+      if (map.getZoom() >= 13) return moved(e.latlng);
+      map.setView(e.latlng, Math.min(map.getZoom() + 4, 14));
+      if (!pin) say("Keep clicking to zoom in, then click the exact spot to place the pin.");
+    });
     draw(16);
     // An address saved before pins existed: find it now, saved only on Save.
     if (!pin && looked && looked === input.value.trim()) { looked = null; lookUp(); }
+    else if (pin && !input.value.trim()) moved(pin);        // a pin from a map search, no text yet
   }).catch(() => { if (alive()) { box.hidden = true; say("The map couldn't load. You can still type an address."); } });
 
   // Wait (briefly) for a lookup in progress, so a quick Save keeps the pin.
-  return { pin: () => pin, settled: () => Promise.race([lookUp(), new Promise((r) => setTimeout(r, 8000))]) };
+  return { pin: () => pin, detect,
+    settled: () => {
+      if (detecting) ++seq;             // never save an address nobody has seen
+      return Promise.race([lookUp(), new Promise((r) => setTimeout(r, 8000))]);
+    } };
 }

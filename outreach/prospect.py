@@ -281,6 +281,25 @@ def find_places(text: str, *, full: bool = False, fetch=None) -> dict:
     return {"places": [], "approximate": False}
 
 
+def _same_name(a: str, b: str) -> bool:
+    words = lambda s: [w for w in re.split(r"[^\w]+", (s or "").casefold())
+                       if w and w not in ("inc", "llc", "ltd", "corp", "co", "the")]
+    return bool(words(a)) and words(a) == words(b)
+
+
+def find_company(name: str, *, fetch=None) -> list[dict]:
+    """Map listings with this company's name. Never a merely similar one: a
+    wrong address is worse than none."""
+    fetch = fetch or (lambda u: _http_get_json(u, timeout=PLACES_TIMEOUT, retries=0))
+    data = fetch(f"{PHOTON_URL}?{urllib.parse.urlencode({'q': name, 'limit': 10})}")
+    feats = [f for f in (data.get("features") if isinstance(data, dict) else None) or []
+             if _same_name((f.get("properties") or {}).get("name", ""), name)
+             # a business, not a town, street or river that shares the name
+             and (f.get("properties") or {}).get("osm_key") in
+             (*_KEYWORD_KEYS, "building", "industrial")]
+    return _photon_places({"features": feats}, names=False)[:3]
+
+
 def place_at(lat: float, lon: float, *, fetch=None) -> dict | None:
     fetch = fetch or (lambda u: _http_get_json(u, timeout=PLACES_TIMEOUT, retries=0))
     hits = _photon_places(fetch("https://photon.komoot.io/reverse?"

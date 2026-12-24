@@ -2689,7 +2689,10 @@ function openCompanyForm(company, rows) {
       <button class="btn" id="co_cancel">Cancel</button>
       <button class="btn primary" id="co_save">${editing ? "Save changes" : "Add company"}</button></div>`);
   $("#co_cancel").addEventListener("click", closeModal);
-  const place = wireLocationPicker("co_loc", c);
+  const place = wireLocationPicker("co_loc", c, () => ({
+    name: $("#co_name").value.trim(), site: siteDomain($("#co_site").value.trim()) }));
+  if (editing) place.detect(true);
+  ["co_name", "co_site"].forEach((f) => $("#" + f).addEventListener("change", () => place.detect(true)));
 
   if (editing) api(`/api/companies/${c.id}`).then((full) => {
     const box = $("#co_people");

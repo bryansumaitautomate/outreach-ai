@@ -1070,6 +1070,32 @@ class ProspectTest(unittest.TestCase):
         with self.assertRaises(P.ProspectError):    # "busy" is not "no such place"
             P.find_places("1 Exact St", full=True, fetch=down)
 
+    def test_company_address_needs_the_same_name_and_a_business(self):
+        def f(name, key, lon):
+            return {"geometry": {"coordinates": [lon, 14.5]},
+                    "properties": {"name": name, "osm_key": key, "street": "Main St", "city": "Makati"}}
+        data = {"features": [f("Birauta Dental Clinic", "amenity", 1), f("C-Side Dental Clinic", "place", 2),
+                             f("C-Side Dental Clinic", "amenity", 3)]}
+        got = self.prospect.find_company("C Side Dental Clinic, Inc.", fetch=lambda u: data)
+        self.assertEqual([(p["label"], p["lon"]) for p in got], [("Main St, Makati", 3.0)])
+        self.assertEqual(self.prospect.find_company("Co", fetch=lambda u: data), [])
+
+    def test_address_read_from_a_company_site(self):
+        from outreach import enrich
+        ld = ('<script type="application/ld+json">{"@graph":[{"@type":"Dentist","address":{'
+              '"streetAddress":"8 Main St","addressLocality":"Makati","addressCountry":{"name":"PH"}}}]}</script>')
+        self.assertEqual(enrich.postal_address(ld), "8 Main St, Makati, PH")
+        self.assertEqual(enrich.postal_address("<address>8 Main St<br>Makati 1200</address>"),
+                         "8 Main St, Makati 1200")
+        for html in ("<address>By Ann Lee</address>", '<script type="application/ld+json">{bad</script>', ""):
+            self.assertEqual(enrich.postal_address(html), "")
+
+        def fetch(url):
+            if url.endswith("/contact"):
+                return url, ld
+            raise enrich.BlockedError("no")
+        self.assertEqual(enrich.site_address("acme.example", fetch), "8 Main St, Makati, PH")
+
     def test_unknown_place_raises(self):
         fetch = self._fetch([], {"elements": []})
         with self.assertRaises(self.prospect.ProspectError):

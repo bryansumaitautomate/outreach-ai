@@ -6,6 +6,8 @@ const UPDATES = [
     ["new", "This page. A “New” badge appears in the sidebar when something changes."],
     ["new", "Add, edit and delete companies, and add contacts to them. Click a company to open it.", "#/companies"],
     ["new", "Set a company's location on a map: search, paste an address or map link, or move the pin.", "#/companies"],
+    ["new", "Detect address finds a company's address from its website or the map.", "#/companies"],
+    ["better", "Scrollbars match the light and dark themes."],
     ["better", "Nova shows how many drafts are ready with a link to Review, instead of pasting every email into the chat.", "#/review"],
     ["better", "Find contacts now reads a company's contact page and can show its shared inbox, such as info@.", "#/companies"],
     ["better", "Find prospects matches the type of business as well as its name. It uses free map servers that are sometimes busy, so a search may need another try.", "#/prospect"],

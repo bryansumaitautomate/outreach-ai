@@ -87,6 +87,7 @@ ROUTES = [
     ("POST",   r"^/api/assistant/chat$", api.assistant_chat),
     ("GET",    r"^/api/places$", api.places_search),
     ("GET",    r"^/api/places/reverse$", api.places_reverse),
+    ("GET",    r"^/api/places/company$", api.places_company),
     ("POST",   r"^/api/prospect/search$", api.prospect_search),
     ("POST",   r"^/api/prospect/import$", api.prospect_import),
     ("POST",   r"^/api/prospect/ai-plan$", api.prospect_ai_plan),

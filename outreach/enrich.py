@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html import unescape
 
 from . import models
 
@@ -161,6 +162,58 @@ def candidate_urls(website_or_domain: str) -> list[str]:
 # --- parsing / extraction ----------------------------------------------------
 def _strip_tags(s: str) -> str:
     return re.sub(r"\s+", " ", _TAG_RE.sub(" ", s)).strip()
+
+
+_LD_RE = re.compile(r"<script[^>]*application/ld\+json[^>]*>(.*?)</script>", re.I | re.S)
+_ADDRESS_RE = re.compile(r"<address\b[^>]*>(.*?)</address>", re.I | re.S)
+
+
+def postal_address(html: str) -> str:
+    """The address a page states about its own business, or "". Reads the
+    schema.org data first, then an <address> tag that looks like a street."""
+    def walk(node, depth=0):
+        if depth > 8:
+            return ""
+        if isinstance(node, list):
+            return next((x for x in (walk(n, depth + 1) for n in node) if x), "")
+        if not isinstance(node, dict):
+            return ""
+        if node.get("streetAddress"):
+            country = node.get("addressCountry")
+            if isinstance(country, dict):
+                country = country.get("name")
+            parts = [node["streetAddress"], node.get("addressLocality"),
+                     node.get("addressRegion"), node.get("postalCode"), country]
+            return ", ".join(_strip_tags(unescape(p)).strip(" ,") for p in parts
+                             if isinstance(p, str) and p.strip())
+        return next((x for x in (walk(v, depth + 1) for v in node.values()) if x), "")
+
+    for block in _LD_RE.findall(html):
+        try:
+            found = walk(json.loads(block))
+        except ValueError:
+            continue
+        if found:
+            return found[:200]
+    for block in _ADDRESS_RE.findall(html):
+        text = _strip_tags(unescape(re.sub(r"<br\s*/?>|</(?:p|div|li)>", ", ", block, flags=re.I)))
+        text = re.sub(r"(\s*,\s*)+", ", ", text).strip(" ,")
+        if 10 <= len(text) <= 200 and "@" not in text and re.search(r"\d", text) and "," in text:
+            return text
+    return ""
+
+
+def site_address(site: str, fetch=None) -> str:
+    """The company's address from its home or contact page, or ""."""
+    fetch = fetch or (lambda u: safe_fetch(u, timeout=5.0))
+    for url in candidate_urls(site)[:2]:
+        try:
+            found = postal_address(fetch(url)[1])
+        except EnrichError:
+            continue
+        if found:
+            return found
+    return ""
 
 
 def _email_domain_matches(email: str, site_domain: str) -> bool:
