@@ -289,6 +289,10 @@
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 13a1.7 1.7 0 00.4 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.4 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.4l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.4-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.4-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.4H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.4l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.4 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
       Settings
     </a>
+    <a href="#/updates" class="nav-item" data-view="updates" title="What's new">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 10v4h3l9 5V5L7 10zM19.5 9a4 4 0 010 6M8 14l1.5 6h2.5l-1-4.5"/></svg>
+      What's new <span class="nav-beta" id="nvUpdatesNew" hidden>New</span>
+    </a>
     <button class="nav-collapse" id="navCollapse" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9.5" y1="4" x2="9.5" y2="20"/></svg>
       <span class="nav-collapse-lbl">Collapse</span>
@@ -477,7 +481,7 @@ function folderSvg(variant) {
 }
 
 // Routes that have their own sidebar entry — these need no back button.
-const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "assistant", "ai", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings"];
+const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "assistant", "ai", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings", "updates"];
 // For pages reached from Settings / deep links, where "back" should go.
 const NV_PARENT = {
   guide: "settings", suppressions: "settings", domain: "settings", data: "settings", members: "settings",
@@ -2684,12 +2688,14 @@ NV.companies = async (el) => {
 async function enrichCompany(id, name) {
   openModal(`Find contacts — ${name}`, `<div class="w-note">${wic("search")}<div>Finding contacts…</div></div>`);
   let r;
-  try { r = await api(`/api/companies/${id}/enrich`, { body: {} }); }
+  try { r = await api(`/api/companies/${id}/enrich`, { body: {}, timeout: 60000 }); }
   catch (e) { $("#modalBody").innerHTML = `<div class="w-note bad">${wic("search")}<div>${esc(e.message)}</div></div>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`; return; }
   const sugg = r.suggestions || [];
   const pages = (r.pages_read || []).length;
-  if (!sugg.length) {
+  // A shared address such as info@ is offered too, but only saved if ticked.
+  const inbox = r.company_inbox;
+  if (!sugg.length && !inbox) {
     $("#modalBody").innerHTML = `<p class="w-muted">No people found on the site (${pages} page(s) read). ${esc(r.disclaimer || "")}</p>
       <div class="modal-actions"><button class="btn" id="en_close">Close</button></div>`;
     $("#en_close").addEventListener("click", closeModal); return;
@@ -2712,12 +2718,17 @@ async function enrichCompany(id, name) {
   const provNote = r.provider ? ` Includes ${esc(String(r.provider_added || 0))} from ${esc(r.provider)} (your key).` : "";
   $("#modalBody").innerHTML = `
     <div class="w-note warn" style="margin-bottom:12px">${wic("search")}<div>${esc(r.disclaimer || "Review before saving.")}${provNote}</div></div>
-    <div class="w-panel w-panel-body flush" style="margin-bottom:14px"><div class="w-list">${items}</div></div>
+    <div class="w-panel w-panel-body flush" style="margin-bottom:14px"><div class="w-list">${items}${inbox ? `
+      <label class="w-li" style="align-items:flex-start;cursor:pointer">
+        <input type="checkbox" class="w-ck" id="en_inbox" style="margin-top:3px">
+        <span class="w-grow"><span class="w-li-main">${esc(inbox)}</span>
+          <div class="w-li-sub">Company’s shared inbox, not a particular person.</div></span></label>` : ""}</div></div>
     <div class="modal-actions"><button class="btn" id="en_cancel">Cancel</button>
       <button class="btn primary" id="en_save">Save selected</button></div>`;
   $("#en_cancel").addEventListener("click", closeModal);
   $("#en_save").addEventListener("click", async () => {
     const people = $$(".en-ck", $("#modalBody")).filter((c) => c.checked && !c.disabled).map((c) => sugg[parseInt(c.dataset.i, 10)]);
+    if ($("#en_inbox")?.checked) people.push({ email: inbox });
     if (!people.length) return toast("Select at least one person", "bad");
     try {
       const res = await api(`/api/companies/${id}/enrich/save`, { body: { people } });
@@ -2775,7 +2786,7 @@ NV.prospect = async (el) => {
     const btn = $("#pr_go"); btn.disabled = true; const lbl = btn.textContent; btn.textContent = "Searching…";
     out.innerHTML = `<div class="w-sec"><div class="w-note">${wic("search")}<div>Searching OpenStreetMap…</div></div></div>`;
     try {
-      const r = await api("/api/prospect/search", { body: { keyword, location, limit: 25 } });
+      const r = await api("/api/prospect/search", { body: { keyword, location, limit: 25 }, timeout: 70000 });
       currentCands = r.candidates || [];
       renderProspects(currentCands, {});
     } catch (e) { out.innerHTML = ""; toast(e.message, "bad"); }

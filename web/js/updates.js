@@ -1,0 +1,46 @@
+/* What's new: the updates page and its "New" badge in the sidebar.
+   To announce something, add an entry at the TOP of UPDATES, in plain words a
+   member would use. `items` are [kind, text, optional link]; kind is new|better|fixed. */
+const UPDATES = [
+  { id: "2026-12-24", date: "24 December 2026", title: "Shorter chats and better company search", items: [
+    ["new", "This page. A “New” badge appears in the sidebar when something changes."],
+    ["better", "Nova shows how many drafts are ready with a link to Review, instead of pasting every email into the chat.", "#/review"],
+    ["better", "Find contacts now reads a company's contact page and can show its shared inbox, such as info@.", "#/companies"],
+    ["better", "Find prospects matches the type of business as well as its name. It uses free map servers that are sometimes busy, so a search may need another try.", "#/prospect"],
+    ["fixed", "Saving a contact who has an email but no name no longer fails."],
+  ] },
+  { id: "2026-12-23", date: "23 December 2026", title: "Clearer sending and a safer Nova", items: [
+    ["new", "Nova asks you to press a button before it deletes, sends or activates anything that would send email.", "#/assistant"],
+    ["new", "Choose your AI provider from a list of cards and add your key.", "#/settings"],
+    ["new", "Reject, restore or delete drafts, one at a time or many at once.", "#/review"],
+    ["better", "Campaigns say why an email failed, or what an approved email is waiting for.", "#/campaigns"],
+    ["better", "If we can't confirm that an email went out, we ask you before sending it again."],
+    ["better", "Campaigns are marked Completed when every email has been sent."],
+    ["fixed", "The Nova page no longer scrolls past the end of the chat."],
+  ] },
+];
+
+const UPDATE_KINDS = { new: "New", better: "Improved", fixed: "Fixed" };
+function updatesKey() { return "outreach.ui.updatesSeen::" + ((ME && ME.email) || "__anon"); }
+
+// Runs on every page change, so the badge is right after a login or a visit.
+function paintUpdatesBadge() {
+  const badge = document.getElementById("nvUpdatesNew");
+  if (!badge) return;
+  let seen = "";
+  try { seen = localStorage.getItem(updatesKey()) || ""; } catch (e) { /* ignore */ }
+  badge.hidden = !ME || seen >= UPDATES[0].id;
+}
+
+NV.updates = async (el) => {
+  try { localStorage.setItem(updatesKey(), UPDATES[0].id); } catch (e) { /* ignore */ }
+  paintUpdatesBadge();
+  el.innerHTML = wrap(wHead("What's new", "The latest changes to the app, newest first.") +
+    UPDATES.map((u) => `<section class="w-update">
+      <time datetime="${esc(u.id)}">${esc(u.date)}</time>
+      <h2>${esc(u.title)}</h2>
+      <ul>${u.items.map(([kind, text, href]) => `<li>
+        <span class="w-update-kind is-${kind}">${UPDATE_KINDS[kind]}</span>
+        <span>${esc(text)}${href ? ` <a href="${esc(href)}" aria-label="Open: ${esc(text)}">Open</a>` : ""}</span></li>`).join("")}</ul>
+    </section>`).join(""));
+};

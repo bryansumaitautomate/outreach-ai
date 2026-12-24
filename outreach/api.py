@@ -1129,18 +1129,17 @@ def _run_nova_action(conn, a, client_tz=None):
         models.delete_campaign(conn, cid)
         return f"Deleted the campaign \u201c{cname}\u201d."
     if t == "show_drafts":
-        start = (a["page"] - 1) * 3
-        rows = conn.execute(
-            "SELECT ct.email,m.subject,m.body FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
-            "WHERE m.campaign_id=? AND m.status='pending_approval' ORDER BY m.id LIMIT 4 OFFSET ?",
-            (cid, start)).fetchall()
-        if not rows:
-            return _miss(f"No pending drafts on page {a['page']} for “{cname}”.", "unchanged")
-        lines = [f"“{cname}” · From {camp.get('from_email') or 'not set'} · pending approval"]
-        lines.extend(f"To {r['email']}\n{r['subject']}\n{r['body']}" for r in rows[:3])
-        if len(rows) > 3:
-            lines.append(f"Ask for draft page {a['page'] + 1} to see more.")
-        return "\n\n".join(lines)
+        # A count and a link, never the copy: a campaign can hold hundreds.
+        n = conn.execute("SELECT COUNT(*) AS n FROM messages WHERE campaign_id=? "
+                         "AND status='pending_approval'", (cid,)).fetchone()["n"]
+        if not n:
+            return _miss(f"No drafts are waiting for review in “{cname}”.", "unchanged")
+        many = "" if n == 1 else "s"
+        return {"text": f"{n} draft{many} in “{cname}” waiting for your approval. "
+                        "Read, edit and approve in Review.",
+                "title": f"{n} draft{many} ready",
+                "about": f"{cname} · From {camp.get('from_email') or 'not set'}",
+                "href": "#/review", "link": "Open Review"}
     if t in ("edit_step", "edit_draft"):
         return _nova_edit(conn, a, camp)
     if t == "configure_campaign":

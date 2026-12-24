@@ -948,6 +948,84 @@ class ProspectTest(unittest.TestCase):
                                      fetch=self._fetch(nom, over))
         self.assertEqual([c["name"] for c in res["candidates"]], ["Acme Dental"])
 
+    def test_website_reader_reaches_contact_page_and_keeps_leading_w(self):
+        from outreach import enrich
+        self.assertIn("https://x.example/contact",
+                      enrich.candidate_urls("x.example")[:enrich.MAX_PAGES])
+        self.assertIn("https://x.example/our-team",
+                      enrich.candidate_urls("x.example")[:enrich.MAX_PAGES])
+        page = enrich.extract('<a href="mailto:info@wellness.example">Mail</a>', "wellness.example")
+        self.assertEqual(page["inbox"], "info@wellness.example")
+        conn = make_conn()
+        cid = models.upsert_company(conn, {"name": "W", "website": "https://www.wellness.example"})
+        r = enrich.enrich_company(conn, cid, fetch=lambda u: (
+            u, '<a href="mailto:info@wellness.example">Mail</a>'))
+        self.assertEqual(r["company_inbox"], "info@wellness.example")
+
+    def test_found_email_without_a_name_can_be_saved(self):
+        conn = make_conn()
+        cid = models.upsert_company(conn, {"name": "A", "domain": "a.example"})
+        contact, made = models.add_contact_if_absent(
+            conn, {"company_id": cid, "email": "info@a.example"})
+        self.assertTrue(made)
+        self.assertEqual(models.get_contact(conn, contact)["email"], "info@a.example")
+
+    def test_keyword_finds_businesses_by_category_not_only_name(self):
+        over = {"elements": [{"type": "node", "id": 1,
+                              "tags": {"name": "Bright Smiles", "amenity": "dentist"}},
+                             {"type": "node", "id": 2,
+                              "tags": {"name": "Acme Books", "shop": "books"}}]}
+        res = self.prospect.discover("Dentists", "Austin", 10, fetch=self._fetch(
+            [{"boundingbox": ["30", "31", "-98", "-97"]}], over))
+        self.assertEqual([(c["name"], c["industry"]) for c in res["candidates"]],
+                         [("Bright Smiles", "dentist")])
+        query = self.prospect._overpass_query((1, 2, 3, 4), "law firm", 50)
+        self.assertIn('"office"~"^(lawyer|notary)$"', query)
+        for typed, name, values in (("Agencies", "agency", "^(agency|agencies)$"),
+                                    ("churches", "church", "^(church|churches)$"),
+                                    ("clothes", "clothe", "^(clothe|clothes)$"),
+                                    ("gyms", "gym", "^(fitness_centre)$"),
+                                    ("business", "business", "^(business)$")):
+            self.assertEqual(self.prospect._keyword(typed), (name, values))
+        # Without a keyword, street furniture and parking stay out.
+        self.assertNotIn("amenity", self.prospect._overpass_query((1, 2, 3, 4), "", 50))
+
+    def test_no_regional_map_server_and_failed_answers_fall_back(self):
+        self.assertNotIn("osm.ch", " ".join(self.prospect.OVERPASS_ENDPOINTS))
+        calls = []
+
+        def fetch(url):
+            if "interpreter" not in url:
+                return [{"boundingbox": ["30", "31", "-98", "-97"]}]
+            calls.append(url)
+            if len(calls) == 1:      # 200, empty, gave up part way
+                return {"elements": [], "remark": "runtime error: Query timed out"}
+            return self._overpass("Acme")
+        res = self.prospect.discover("", "Austin", 10, fetch=fetch)
+        self.assertEqual((len(calls), len(res["candidates"])), (2, 1))
+
+    def test_overpass_waits_and_tries_again_when_every_server_refuses(self):
+        from unittest import mock
+        servers = len(self.prospect.OVERPASS_ENDPOINTS)
+        for answers_at in (servers + 1, None):      # after the first pause / never
+            calls, pauses = [], []
+
+            def fetch(url):
+                if "interpreter" not in url:
+                    return [{"boundingbox": ["30", "31", "-98", "-97"]}]
+                calls.append(url)
+                if len(calls) == answers_at:
+                    return self._overpass("Acme")
+                raise self.prospect.ProspectError("the map service is busy")
+            with mock.patch.object(self.prospect.time, "sleep", pauses.append):
+                if answers_at:
+                    res = self.prospect.discover("", "Austin", 10, fetch=fetch)
+                    self.assertEqual((len(res["candidates"]), len(pauses)), (1, 1))
+                else:
+                    with self.assertRaises(self.prospect.ProspectError):
+                        self.prospect.discover("", "Austin", 10, fetch=fetch)
+                    self.assertEqual(pauses, list(self.prospect.OVERPASS_PAUSES))
+
     def test_overpass_falls_back_to_next_mirror(self):
         nom = [{"boundingbox": ["30.1", "30.5", "-97.9", "-97.5"]}]
         over = self._overpass("Acme")

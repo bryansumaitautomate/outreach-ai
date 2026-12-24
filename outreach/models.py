@@ -318,7 +318,7 @@ def add_contact_if_absent(conn, data: dict) -> tuple[int, bool]:
         "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
         "email_status,phone,linkedin,location,owner_email) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (data.get("company_id"), fn or None, ln or None,
+        (data.get("company_id"), fn, ln or None,     # first_name is NOT NULL
          data.get("title") or None, email or None, "unverified",
          None, None, None, current_actor()))
     cid = int(cur.lastrowid)

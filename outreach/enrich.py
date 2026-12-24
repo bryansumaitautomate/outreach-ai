@@ -21,6 +21,7 @@ import json
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,7 +34,8 @@ USER_AGENT = "OutreachAI-Enrichment/0.1 (public contact discovery)"
 DEFAULT_TIMEOUT = 6.0
 MAX_BYTES = 600_000          # per page
 MAX_REDIRECTS = 3
-MAX_PAGES = 6                # candidate pages read per company
+MAX_PAGES = 7                # candidate pages read per company
+MAX_SECONDS = 20             # start no new page after this; slow sites add up
 MAX_PEOPLE = 2               # people suggested per company
 
 # Local-parts that denote a shared/role inbox rather than a person.
@@ -150,8 +152,9 @@ def candidate_urls(website_or_domain: str) -> list[str]:
     if not host:
         return []
     base = f"https://{host}"
-    paths = ["", "/about", "/about-us", "/team", "/our-team", "/people",
-             "/company", "/contact", "/contact-us", "/leadership"]
+    # Contact pages first: that is where addresses are, and only MAX_PAGES are read.
+    paths = ["", "/contact", "/contact-us", "/about", "/team", "/our-team",
+             "/about-us", "/people", "/company", "/leadership"]
     return [base + p for p in paths]
 
 
@@ -162,7 +165,7 @@ def _strip_tags(s: str) -> str:
 
 def _email_domain_matches(email: str, site_domain: str) -> bool:
     dom = email.rsplit("@", 1)[-1].lower()
-    sd = site_domain.lower().lstrip("www.")
+    sd = site_domain.lower().removeprefix("www.")
     return dom == sd or dom.endswith("." + sd) or sd.endswith("." + dom)
 
 
@@ -331,7 +334,7 @@ def enrich_company(conn, company_id: int, fetch=None, *,
     site = company.get("website") or company.get("domain")
     if not site:
         raise EnrichError("this company has no website or domain to read")
-    site_domain = _host_of(site).lstrip("www.")
+    site_domain = _host_of(site).lower().removeprefix("www.")
 
     urls = candidate_urls(site)
     pages_read: list[str] = []
@@ -339,8 +342,12 @@ def enrich_company(conn, company_id: int, fetch=None, *,
     collected: list[dict] = []
     inbox = None
     blocked = 0
+    deadline = time.monotonic() + MAX_SECONDS
 
     for url in urls[:max_pages]:
+        if time.monotonic() > deadline:
+            notes.append("the site is slow, so the remaining pages were skipped")
+            break
         try:
             final_url, html = fetch(url)
         except BlockedError as e:

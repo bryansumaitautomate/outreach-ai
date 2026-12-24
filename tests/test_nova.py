@@ -610,6 +610,17 @@ class NovaAudienceTest(NovaTestBase):
 
 
 class ProviderCardTest(unittest.TestCase):
+    def test_updates_page_is_loaded_and_newest_first(self):
+        # The sidebar badge compares the first entry's id, so order matters.
+        import re
+        from outreach import assistant, config
+        read = lambda f: (config.WEB_DIR / f).read_text(encoding="utf-8")
+        ids = re.findall(r'\{ id: "(\d{4}-\d\d-\d\d)"', read("js/updates.js"))
+        self.assertTrue(ids)
+        self.assertEqual(ids, sorted(set(ids), reverse=True))
+        self.assertIn('src="/js/updates.js"', read("index.html"))
+        self.assertIn("#/updates", assistant._NAV_ROUTES)
+
     def test_every_provider_has_a_card_and_a_logo(self):
         from outreach import config, drafter
         cards = (config.WEB_DIR / "js/providers.js").read_text(encoding="utf-8")

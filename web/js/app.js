@@ -234,6 +234,7 @@ function navigate() {
     window.OutreachUI.syncChrome(renderMode, storedMode);
   }
   renderWorkspaceSwitcher();
+  window.paintUpdatesBadge?.();
   // Login is a standalone screen: hide the app chrome (sidebar + top-bar
   // actions) whenever we're on it or not yet signed in.
   document.body.classList.toggle("auth-only", name === "login" || !ME);

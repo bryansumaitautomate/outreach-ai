@@ -54,7 +54,7 @@ NAV_TYPES = ("navigate", "find_people")
 
 _NAV_ROUTES = {
     "#/home", "#/campaigns", "#/review", "#/contacts", "#/companies",
-    "#/prospect", "#/domain", "#/suppressions", "#/mailbox", "#/settings",
+    "#/prospect", "#/domain", "#/suppressions", "#/mailbox", "#/settings", "#/updates",
 }
 
 _SYSTEM = (
@@ -159,8 +159,9 @@ _SYSTEM = (
     "{{first_name}}, {{company}}, {{sender_name}}. Only when step_count is zero. "
     "If drafts were requested, chain generate_drafts immediately after creating "
     "the missing step. Do not promise future work. Drafts need no sender or activation.\n"
-    '  {"type":"show_drafts","campaign_id":<int>,"page":<optional int>} '
-    "— review pending drafts directly in chat, three at a time starting at page 1.\n"
+    '  {"type":"show_drafts","campaign_id":<int>} '
+    "— show how many drafts are waiting, with a link to Review. Use it when asked to see "
+    "or review drafts; never paste the emails themselves into your reply.\n"
     '  {"type":"prepare_campaign","campaign_id":<int>,"list_id":<optional int>} '
     "— for broad goals like 'get it ready for review' or 'handle the whole setup'. "
     "This fills a missing sender, ensures step 1 and generates review drafts. "
@@ -191,7 +192,7 @@ _SYSTEM = (
     '  {"type":"suppress_address","email":"<addr to never email>"}\n'
     '  {"type":"navigate","href":"<#/route>","label":"<short label>"}\n'
     "  Valid navigate routes: #/home #/campaigns #/review #/contacts #/companies "
-    "#/prospect #/domain #/suppressions #/mailbox #/settings\n"
+    "#/prospect #/domain #/suppressions #/mailbox #/settings #/updates (what's new)\n"
     "Only propose deleting when the user clearly asks. Activating a "
     "campaign only lets already-APPROVED emails send on the next worker run; it "
     "never approves or sends anything by itself.\n\n"
@@ -662,10 +663,7 @@ def _valid_action(a, snapshot: dict):
         if t in _SETUP_ACTIONS and cid is not None and (type(cid) is not int or not match):
             return None
         if t == "show_drafts":
-            page = a.get("page", 1)
-            if not match or type(page) is not int or not 1 <= page <= 33334:
-                return None
-            return dict(base, page=page)
+            return base if match else None
         if t == "configure_campaign":
             settings = {k: a[k] for k in ("daily_limit", "timezone", "quiet_start", "quiet_end")
                         if k in a}

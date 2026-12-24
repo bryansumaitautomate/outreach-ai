@@ -1492,3 +1492,14 @@ body[data-ui="new"] .nav-count.is-alert { background: var(--w-bad); color: #fff;
 #cgPeople .ct-name .w-li-main { min-width: 7ch; }
 .w-problems { display: grid; gap: 10px; margin-bottom: 12px; }
 body[data-ui="new"] .w-status.warn { background: var(--w-warn-soft); color: var(--w-warn-ink); }
+
+/* What's new */
+body[data-ui="new"] .nav-beta[hidden] { display: none; }
+body[data-ui="new"] .w-update { background: var(--w-panel); border: 1px solid var(--w-line); border-radius: var(--w-radius); padding: 18px 20px; margin-bottom: 14px; }
+body[data-ui="new"] .w-update time { color: var(--w-ink-2); font-size: 12.5px; }
+body[data-ui="new"] .w-update h2 { font-size: 16px; font-weight: 650; margin: 2px 0 12px; }
+body[data-ui="new"] .w-update ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+body[data-ui="new"] .w-update li { display: grid; grid-template-columns: 76px 1fr; gap: 10px; align-items: baseline; font-size: 14px; line-height: 1.5; }
+body[data-ui="new"] .w-update-kind { font-size: 11.5px; font-weight: 600; text-align: center; border-radius: 99px; padding: 1px 0; background: var(--w-hover); color: var(--w-ink-2); }
+body[data-ui="new"] .w-update-kind.is-new { background: var(--w-accent-soft); color: var(--w-accent); }
+body[data-ui="new"] .w-update-kind.is-fixed { background: var(--w-ok-soft); color: var(--w-ok); }

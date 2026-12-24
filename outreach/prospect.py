@@ -49,16 +49,20 @@ NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 # serverless host even though Overpass works); Photon usually still answers, so
 # we fall back to it. Open, no API key.
 PHOTON_URL = "https://photon.komoot.io/api/"
-# Several Overpass mirrors: the main instance is often at capacity (502/429) or
-# blocks cloud IPs, so we try them in order and fall back to the next. Order is
-# by observed reliability from the hosted (Vercel) region — kumi.systems and
-# private.coffee return non-JSON error pages to datacenter IPs, so they go last.
+# Several Overpass servers, tried in order. Every one must cover the WHOLE world:
+# a regional server answers "no results" for everywhere else, which looks like
+# success and stops the fallback (overpass.osm.ch, Switzerland only, did that).
+# overpass-api.de picks one of two machines (z, lz4) at random, so when one is
+# down half the searches fail. Naming both lets the other one take over.
 OVERPASS_ENDPOINTS = (
-    "https://overpass.osm.ch/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
+    "https://z.overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 )
+# These servers refuse connections for a few seconds at a time. When all of them
+# fail, wait this long and try the two main ones again.
+OVERPASS_PAUSES = (4.0, 8.0)
 OVERPASS_URL = OVERPASS_ENDPOINTS[0]  # kept for reference/back-compat
 # Generic UA (required by Nominatim/Overpass policy); no personal/account info.
 USER_AGENT = "OutreachAI-Prospect/0.1 (OpenStreetMap company discovery)"
@@ -68,11 +72,27 @@ DEFAULT_TIMEOUT = 18.0
 # below — otherwise the socket aborts ("read operation timed out") before
 # Overpass can return, and the next mirror is tried for nothing.
 GEOCODE_TIMEOUT = 12.0
-OVERPASS_SERVER_TIMEOUT = 15   # seconds Overpass itself will spend, server-side
-OVERPASS_TIMEOUT = OVERPASS_SERVER_TIMEOUT + 10.0   # client waits a bit longer
+OVERPASS_SERVER_TIMEOUT = 10   # seconds Overpass itself will spend, server-side
+OVERPASS_TIMEOUT = OVERPASS_SERVER_TIMEOUT + 3.0    # answers take 1-6 s; a longer wait is a hang
+OVERPASS_BUDGET = 40.0         # start no new server after this many seconds
 MAX_BYTES = 4_000_000
 # Business POI categories we treat as "companies" (OSM tag keys).
 _CATEGORY_KEYS = ("office", "shop", "craft", "company")
+# With a keyword, also look where dentists, restaurants, gyms and hotels are
+# filed. Not without one: these also hold benches, parking and toilets.
+_KEYWORD_KEYS = _CATEGORY_KEYS + ("amenity", "healthcare", "leisure", "tourism")
+# Everyday words whose map category is spelled differently.
+_SYNONYMS = {
+    "law firm": "lawyer|notary", "attorney": "lawyer", "real estate": "estate_agent",
+    "realtor": "estate_agent", "marketing": "marketing|advertising_agency",
+    "marketing agency": "marketing|advertising_agency",
+    "real estate agency": "estate_agent", "advertising": "advertising_agency",
+    "software": "it|software", "it company": "it", "accounting": "accountant|tax_advisor",
+    "gym": "fitness_centre", "fitness": "fitness_centre", "salon": "hairdresser|beauty",
+    "barber": "hairdresser", "dental": "dentist", "dental clinic": "dentist",
+    "coffee shop": "cafe|coffee", "clinic": "clinic|doctors", "doctor": "doctors",
+    "construction": "construction_company|builder",
+}
 
 
 class ProspectError(Exception):
@@ -203,16 +223,36 @@ def geocode(place: str, *, fetch=None) -> tuple[float, float, float, float]:
 _KW_SANITIZE = re.compile(r"[^a-z0-9 ]+")
 
 
+def _keyword(keyword: str) -> tuple[str, str]:
+    """(name to look for, category pattern). Both are limited to safe
+    characters before they go into the query."""
+    kw = " ".join(_KW_SANITIZE.sub(" ", (keyword or "").lower()).split())
+    if not kw:
+        return "", ""
+    typed = kw                              # some categories are plural: "clothes"
+    if len(kw) > 4 and kw.endswith("ies"):
+        kw = kw[:-3] + "y"                  # "agencies" -> "agency"
+    elif re.search(r"(ch|sh|ss|x)es$", kw):
+        kw = kw[:-2]                        # "churches" -> "church"
+    elif len(kw) > 3 and kw.endswith("s") and not kw.endswith("ss"):
+        kw = kw[:-1]                        # "dentists" -> "dentist"
+    values = _SYNONYMS.get(kw) or "|".join(
+        dict.fromkeys(w.replace(" ", "_") for w in (kw, typed)))
+    return kw, f"^({values})$"
+
+
 def _overpass_query(bbox: tuple[float, float, float, float], keyword: str,
                     cap: int) -> str:
     south, west, north, east = bbox
     b = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"  # floats only: safe
-    # Sanitize the keyword to [a-z0-9 ] before embedding — no QL injection.
-    kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
-    name_filter = f'["name"~"{kw}",i]' if kw else '["name"]'
-    parts = "\n  ".join(f'nwr{name_filter}["{k}"]({b});' for k in _CATEGORY_KEYS)
-    return (f"[out:json][timeout:{OVERPASS_SERVER_TIMEOUT}];\n(\n  {parts}\n);"
-            f"\nout center {int(cap)};")
+    kw, values = _keyword(keyword)
+    if kw:
+        parts = [f'nwr["{k}"~"{values}"]["name"]({b});' for k in _KEYWORD_KEYS]
+        parts += [f'nwr["name"~"{kw}",i]["{k}"]({b});' for k in _KEYWORD_KEYS]
+    else:
+        parts = [f'nwr["name"]["{k}"]({b});' for k in _CATEGORY_KEYS]
+    return (f"[out:json][timeout:{OVERPASS_SERVER_TIMEOUT}];\n(\n  "
+            + "\n  ".join(parts) + f"\n);\nout center {int(cap)};")
 
 
 def _domain_from_url(url: str) -> str:
@@ -235,7 +275,7 @@ def _element_to_candidate(el: dict) -> dict | None:
         return None
     website = (tags.get("website") or tags.get("contact:website")
                or tags.get("url") or "").strip()
-    category = next((tags[k] for k in _CATEGORY_KEYS if tags.get(k)
+    category = next((tags[k] for k in _KEYWORD_KEYS if tags.get(k)
                      and tags[k] not in ("yes", "no")), "")
     city = (tags.get("addr:city") or tags.get("addr:town")
             or tags.get("addr:village") or "").strip()
@@ -259,9 +299,22 @@ def _overpass_fetch(query: str, fetch) -> object:
     """Fetch an Overpass query, trying each mirror until one answers."""
     params = urllib.parse.urlencode({"data": query})
     last: Exception | None = None
-    for endpoint in OVERPASS_ENDPOINTS:
+    deadline = time.monotonic() + OVERPASS_BUDGET
+    attempts = [(0.0, e) for e in OVERPASS_ENDPOINTS]
+    for pause in OVERPASS_PAUSES:
+        attempts += [(pause, OVERPASS_ENDPOINTS[0]), (0.0, OVERPASS_ENDPOINTS[1])]
+    for pause, endpoint in attempts:
+        if time.monotonic() + pause > deadline:
+            break
+        if pause:
+            time.sleep(pause)
         try:
             data = fetch(f"{endpoint}?{params}")
+            # A server that ran out of time or memory still answers 200, with
+            # nothing in it and the reason in "remark".
+            if (isinstance(data, dict) and not data.get("elements")
+                    and "error" in str(data.get("remark", ""))):
+                raise ProspectError(_TIMEOUT_MSG)
             _log(f"overpass via {_host(endpoint)} OK")
             return data
         except ProspectError as e:
@@ -278,15 +331,15 @@ def discover(keyword: str, place: str, limit: int = 25, *,
     # Distinct client timeouts per service when none is injected (tests inject a
     # single fetch and it is used for both, unchanged).
     geo_fetch = fetch or (lambda u: _http_get_json(u, timeout=GEOCODE_TIMEOUT, retries=2))
-    # Overpass already alternates across mirrors below, so keep per-mirror
-    # retries low to bound total latency on a serverless timeout.
-    over_fetch = fetch or (lambda u: _http_get_json(u, timeout=OVERPASS_TIMEOUT, retries=1))
+    # _overpass_fetch moves between mirrors itself; retrying a stuck one here
+    # would only use up the time.
+    over_fetch = fetch or (lambda u: _http_get_json(u, timeout=OVERPASS_TIMEOUT, retries=0))
     bbox = (geocoder or geocode)(place, fetch=geo_fetch)
     cap = max(50, min(limit * 5, 200))
     query = _overpass_query(bbox, keyword, cap)
     data = _overpass_fetch(query, over_fetch)
     elements = data.get("elements", []) if isinstance(data, dict) else []
-    kw = _KW_SANITIZE.sub(" ", (keyword or "").lower()).strip()
+    kw, values = _keyword(keyword)
     seen: set[tuple[str, str]] = set()
     out: list[dict] = []
     for el in elements:
@@ -294,7 +347,9 @@ def discover(keyword: str, place: str, limit: int = 25, *,
         if cand is None:
             continue
         # Extra client-side keyword match (name OR category), defensive.
-        if kw and kw not in cand["name"].lower() and kw not in cand["industry"].lower():
+        if kw and kw not in cand["name"].lower() and not any(
+                re.search(values, str((el.get("tags") or {}).get(k, "")))
+                for k in _KEYWORD_KEYS):
             continue
         key = (cand["name"].lower(), cand["domain"].lower())
         if key in seen:

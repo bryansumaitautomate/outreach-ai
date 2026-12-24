@@ -1671,8 +1671,10 @@ class AssistantApiTest(ServerTestBase):
                 patch("outreach.drafter.complete_json", return_value={
                     "actions": [{"type": "show_drafts", "campaign_id": cid}]}):
             review = self.post(url, dict(data, text="show drafts", length=6))[1]
-            self.assertIn("Hi Al", review["messages"][-1]["content"])
-            self.assertIn("Coffee?", review["messages"][-1]["content"])
+            msg = review["messages"][-1]
+            self.assertNotIn("Coffee?", json.dumps(msg))    # a link, never the copy
+            self.assertEqual((msg["results"][0]["title"], msg["results"][0]["href"]),
+                             ("1 draft ready", "#/review"))
         campaign = self.get(f"/api/campaigns/{cid}")[1]
         self.assertEqual((campaign["daily_limit"], campaign["timezone"]), (12, "Asia/Manila"))
         self.assertEqual([s["wait_days"] for s in campaign["steps"]], [0, 3])
