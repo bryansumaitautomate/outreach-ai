@@ -14,7 +14,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-from . import config, csv_io, db as dbmod, models, scheduler, timezones
+from . import config, csv_io, db as dbmod, history, models, scheduler, timezones
 
 
 class ApiError(Exception):
@@ -160,6 +160,25 @@ def company_create(conn, params, body):
     })
     models.log_event(conn, "company_added", name, entity=f"company:{cid}")
     return 200, {"id": cid}
+
+
+def _history(conn, kind: str, record_id: int):
+    out = history.build(conn, kind, record_id)
+    if out is None:
+        raise ApiError(404, f"{kind} not found")
+    return 200, out
+
+
+def company_history(conn, params, body, company_id: int):
+    return _history(conn, "company", company_id)
+
+
+def contact_history(conn, params, body, contact_id: int):
+    return _history(conn, "contact", contact_id)
+
+
+def campaign_history(conn, params, body, campaign_id: int):
+    return _history(conn, "campaign", campaign_id)
 
 
 def company_update(conn, params, body, company_id: int):

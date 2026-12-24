@@ -1283,6 +1283,21 @@ class CompanyEnrichEndpointTest(ServerTestBase):
         self.assertIn("already have", body["error"])
         self.assertEqual(self.get(f"/api/companies/{a}")[1]["name"], "Twin")
 
+    def test_history_routes(self):
+        co = self.post("/api/companies", {"name": "Traced"})[1]["id"]
+        ct = self.post("/api/contacts", {"first_name": "Tess", "company_id": co})[1]["id"]
+        self.request("PUT", f"/api/contacts/{ct}", {"title": "CEO"})
+        camp = self.post("/api/campaigns", {"name": "Traced"})[1]["id"]
+        for path, first, last in ((f"contacts/{ct}", "Edited", "Added"),
+                                  (f"companies/{co}", "Contact added", "Added"),
+                                  (f"campaigns/{camp}", "Created", "Created")):
+            status, body = self.get(f"/api/{path}/history")[:2]
+            self.assertEqual(status, 200, body)
+            texts = [e["text"] for e in body["entries"]]
+            self.assertEqual((texts[0], texts[-1]), (first, last))
+            self.assertTrue(body["created_at"].endswith("+00:00"))
+        self.assertEqual(self.get("/api/contacts/999999/history")[0], 404)
+
     def test_company_pin_is_kept_until_the_address_changes(self):
         from unittest.mock import patch
         cid = self.post("/api/companies", {"name": "Pinned", "location": "Makati",

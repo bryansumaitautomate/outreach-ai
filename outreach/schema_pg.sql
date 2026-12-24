@@ -265,6 +265,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_campaign ON messages(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
+CREATE INDEX IF NOT EXISTS idx_events_entity ON events(entity);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
 -- Per-member isolation. This file runs once per version (pg._ensure_schema);

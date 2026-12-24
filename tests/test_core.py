@@ -14,7 +14,7 @@ from pathlib import Path
 
 from zoneinfo import ZoneInfo
 
-from outreach import csv_io, models, personalize, scheduler, seed, verify
+from outreach import csv_io, history, mailer, models, personalize, scheduler, seed, verify
 from outreach import timezones
 from outreach import db as dbmod
 from outreach import migrations as migrations_mod
@@ -5019,6 +5019,111 @@ class NovaCompactionTest(unittest.TestCase):
         self.assertIn("S!", h)
         self.assertLess(h.index("S!"), h.index("User: next"))
         self.assertNotIn("Nova: S!", h)
+
+
+class HistoryTest(unittest.TestCase):
+    """History answers "when was this added and what happened to it"."""
+
+    def setUp(self):
+        self.conn = dbmod.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.addCleanup(models.set_actor, None)
+        models.set_actor("a@example.com")
+        self.co = models.upsert_company(self.conn, {"name": "Acme", "domain": "acme.example"})
+        self.ct = models.upsert_contact(self.conn, {
+            "first_name": "Ann", "email": "ann@acme.example", "company_id": self.co})
+        self.camp = models.create_campaign(self.conn, {"name": "Spring"})
+        models.set_steps(self.conn, self.camp, [{"subject": "Hi", "body": "b"}])
+        models.generate_messages(self.conn, self.camp)
+        self.msg = models.list_messages(self.conn)[0]
+
+    def texts(self, kind, record_id):
+        return [e["text"] for e in history.build(self.conn, kind, record_id)["entries"]]
+
+    def test_times_always_say_they_are_utc(self):
+        self.assertEqual(history.utc("2026-12-23 11:46:00"), "2026-12-23T11:46:00+00:00")
+        self.assertEqual(history.utc("2026-12-23T19:46:00+08:00"), "2026-12-23T11:46:00+00:00")
+        self.assertIsNone(history.utc("soon"))
+        self.assertIsNone(history.utc(None))
+
+    def test_every_step_shows_and_added_comes_last(self):
+        models.approve_message(self.conn, self.msg["id"], self.msg["revision"], "ann@acme.example")
+        self.conn.execute("UPDATE messages SET status='replied', sent_at='2999-01-01 00:00:00', "
+                          "updated_at='2999-01-02 00:00:00'")
+        for kind, rid in (("contact", self.ct), ("company", self.co), ("campaign", self.camp)):
+            got = self.texts(kind, rid)
+            self.assertEqual(got[:2], ["Replied", "Email sent"], kind)
+            self.assertEqual(got.count("Email approved"), 1, kind)
+            self.assertIn("Draft written", got)
+            self.assertEqual(got[-1], "Created" if kind == "campaign" else "Added")
+
+    def test_simulated_and_failed_sends_are_not_called_sent(self):
+        self.conn.execute("UPDATE messages SET status='sent', sent_at=updated_at")
+        models.log_event(self.conn, "message_sent", entity=f"message:{self.msg['id']}",
+                         meta={"simulated": True})
+        got = self.texts("contact", self.ct)
+        self.assertNotIn("Email sent", got)
+        self.assertTrue(any("simulated" in t for t in got))
+        models.log_event(self.conn, "message_send_failed", entity=f"message:{self.msg['id']}",
+                         meta={"error": "raw 550 detail", "reason": mailer.UNCONFIRMED})
+        out = history.build(self.conn, "contact", self.ct)
+        self.assertIn("Sending not confirmed", [e["text"] for e in out["entries"]])
+        self.assertNotIn("raw 550", str(out))
+
+    def test_edits_name_the_fields_that_changed_and_nothing_else(self):
+        same = models.get_contact(self.conn, self.ct)
+        models.upsert_contact(self.conn, same)
+        self.assertNotIn("Edited", self.texts("contact", self.ct))
+        models.upsert_contact(self.conn, {**same, "title": "CEO", "last_name": "Lee"})
+        edit = next(e for e in history.build(self.conn, "contact", self.ct)["entries"]
+                    if e["text"] == "Edited")
+        self.assertEqual(edit["detail"], "name, title")
+        company = models.get_company(self.conn, self.co)
+        models.upsert_company(self.conn, {**company, "location": "Manila", "lat": 14.5, "lon": 121.0})
+        self.assertIn("location, map pin", [e["detail"] for e in history.build(
+            self.conn, "company", self.co)["entries"]])
+
+    def test_campaign_changes_and_the_workers_completion_are_recorded(self):
+        models.update_campaign(self.conn, self.camp, {"status": "active", "name": "Spring"})
+        models.set_steps(self.conn, self.camp, [{"subject": "Hi", "body": "b"}])
+        self.assertNotIn("Edited", self.texts("campaign", self.camp))
+        models.set_steps(self.conn, self.camp, [{"subject": "Yo", "body": "b"}])
+        models.set_actor(None)
+        models.update_campaign(self.conn, self.camp, {"status": "completed"})
+        got = self.texts("campaign", self.camp)
+        for text in ("Activated", "Edited", "Completed"):
+            self.assertIn(text, got)
+        self.assertEqual(self.conn.execute(
+            "SELECT DISTINCT actor FROM events WHERE type='campaign_status'").fetchall()[0][0],
+            "a@example.com")
+
+    def test_another_member_sees_nothing(self):
+        models.set_actor("b@example.com")
+        for kind, rid in (("contact", self.ct), ("company", self.co), ("campaign", self.camp)):
+            self.assertIsNone(history.build(self.conn, kind, rid))
+
+    def test_people_are_grouped_and_queries_do_not_grow(self):
+        def count():
+            n, real = [0], self.conn
+            class Counting:
+                def __getattr__(self, name):
+                    return getattr(real, name)
+                def execute(self, *a, **k):
+                    n[0] += 1
+                    return real.execute(*a, **k)
+            history.build(Counting(), "campaign", self.camp)
+            return n[0]
+        before = count()
+        for i in range(40):
+            models.upsert_contact(self.conn, {"first_name": f"P{i:02}", "company_id": self.co,
+                                              "email": f"p{i}@acme.example"})
+        models.generate_messages(self.conn, self.camp)
+        self.assertEqual(count(), before)
+        self.conn.execute("UPDATE messages SET created_at='2026-12-23 11:46:10'")
+        drafted = [e for e in history.build(self.conn, "campaign", self.camp)["entries"]
+                   if e["text"] == "Draft written"]
+        self.assertEqual(len(drafted), 1)
+        self.assertIn("and 38 more", drafted[0]["detail"])
 
 
 class NovaActionValidationTest(unittest.TestCase):

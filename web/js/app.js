@@ -174,11 +174,23 @@ function confirmDialog(message, opts = {}) {
 }
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 
+// "2026-12-23 11:46:00", as the database stores it, is UTC but doesn't say so.
+function asDate(v) {
+  return new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?$/.test(v) ? v.replace(" ", "T") + "Z" : v);
+}
 function fmtWhen(iso) {
   if (!iso) return "";
-  const d = new Date(iso);
+  const d = asDate(iso);
   if (isNaN(d)) return iso;
   return d.toLocaleString(undefined, {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"});
+}
+// With the year, for looking back: "Dec 23, 2026", or with the time as well.
+function fmtDate(iso, time) {
+  if (!iso) return "";
+  const d = asDate(iso);
+  if (isNaN(d)) return iso;
+  return d.toLocaleString(undefined, {year:"numeric", month:"short", day:"numeric",
+    ...(time ? {hour:"numeric", minute:"2-digit"} : {})});
 }
 function fmtDay(iso) {
   const d = new Date(iso + "T00:00:00");
@@ -215,7 +227,8 @@ const CAMPAIGN_CHIP = {
 const views = {};
 const NAV_ALIAS = {company: "companies", contact: "contacts", campaign: "campaigns"};
 window.__navigate = navigate;
-let NAV_SEQ = 0;  // bumped on every navigate(); guards against stale async paints
+let NAV_SEQ = 0;      // bumped on every navigate(): the newest page wins
+let NAV_PAINTED = ""; // address of the page on screen, once it has finished loading
 function navigate() {
   const storedMode = (window.OutreachUI && window.OutreachUI.mode)
     ? window.OutreachUI.mode() : "legacy";
@@ -258,21 +271,31 @@ function navigate() {
   closeModal();
   const activeName = NAV_ALIAS[name] || name;
   $$(".nav-item").forEach((a) => a.classList.toggle("active", a.dataset.view === activeName));
-  // Navigation token: each navigate() bumps it. A view renderer is async
-  // (it awaits the API), so if you click several sidebar items quickly, a
-  // slower earlier page can resolve AFTER a newer one and paint over it —
-  // leaving you on the wrong page. When a render finishes and its token is no
-  // longer the current one, we re-dispatch the route that is actually current
-  // instead of leaving the stale paint on screen.
+  // Views are async, so a slow page can finish after a newer one was opened.
+  // Each render gets its own element: once a newer page replaces it, the old one
+  // paints into thin air. It must never restart a page that is still loading:
+  // two overlapping pages would then restart each other forever.
   const myNav = ++NAV_SEQ;
-  const main = $("#main");
-  main.innerHTML = skeletonHTML();
-  Promise.resolve(view(main, arg)).then(
-    () => { if (myNav !== NAV_SEQ) navigate(); },
-    (e) => {
-      if (myNav !== NAV_SEQ) { navigate(); return; }
-      main.innerHTML = `<div class="notice warn"><div><strong>Could not load view.</strong><br>${esc(e.message)}</div></div>`;
-    });
+  NAV_PAINTED = "";
+  const page = document.createElement("div");
+  page.className = "page";
+  page.innerHTML = skeletonHTML();
+  $("#main").replaceChildren(page);
+  const finished = (error) => {
+    if (myNav === NAV_SEQ) {
+      NAV_PAINTED = hash;
+      if (!error) return;
+      page.innerHTML = `<div class="notice warn"><div><strong>Could not load this page.</strong><br>${esc(error.message)}<br>
+        <button type="button" class="btn sm" style="margin-top:10px">Try again</button></div></div>`;
+      page.querySelector("button").addEventListener("click", navigate);
+    } else if (NAV_PAINTED === hash && $("#modal").hidden) {
+      // An older load of this same page finished late, and may have wired its
+      // buttons a second time. Paint once more so each button acts once, but
+      // never under an open dialog: that would close it and lose what was typed.
+      navigate();
+    }
+  };
+  Promise.resolve(view(page, arg)).then(() => finished(), finished);
   if (window.innerWidth <= 760) setNavDrawer(false);
   window.scrollTo(0, 0);
 }

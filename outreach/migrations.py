@@ -353,6 +353,11 @@ def _m20_company_pin(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE companies ADD COLUMN {name} REAL")
 
 
+def _m21_events_entity_index(conn: sqlite3.Connection) -> None:
+    """History looks events up by the record they belong to."""
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_entity ON events(entity)")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -374,6 +379,7 @@ MIGRATIONS = [
     (18, "nova_turns", _m18_nova_turns),
     (19, "send_failures", _m19_send_failures),
     (20, "company_pin", _m20_company_pin),
+    (21, "events.entity_index", _m21_events_entity_index),
 ]
 
 

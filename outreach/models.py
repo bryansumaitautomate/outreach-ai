@@ -66,6 +66,29 @@ def log_event(conn: sqlite3.Connection, type_: str, summary: str = "",
     return int(cur.lastrowid)
 
 
+def _log_changes(conn, kind: str, record_id: int, old, new: dict, labels: dict,
+                 actor: str | None = None) -> None:
+    """Record which fields an edit really changed, by name only, for History."""
+    changed = [label for key, label in labels.items()
+               if key in new and (old[key] or "") != (new[key] or "")]
+    if changed:
+        changed = list(dict.fromkeys(changed))
+        log_event(conn, f"{kind}_updated", f"{kind.capitalize()} edited: {', '.join(changed)}",
+                  entity=f"{kind}:{record_id}", meta={"fields": changed}, actor=actor)
+
+
+COMPANY_FIELDS = {"name": "name", "domain": "website", "website": "website",
+                  "industry": "industry", "size": "size", "location": "location",
+                  "lat": "map pin", "lon": "map pin", "signals": "signals", "notes": "notes"}
+CONTACT_FIELDS = {"company_id": "company", "first_name": "name", "last_name": "name",
+                  "title": "title", "email": "email", "phone": "phone",
+                  "linkedin": "LinkedIn", "location": "location"}
+CAMPAIGN_FIELDS = {"name": "name", "from_name": "sender name", "from_email": "sender address",
+                   "daily_limit": "daily limit", "quiet_start": "quiet hours",
+                   "quiet_end": "quiet hours", "timezone": "time zone",
+                   "approval_required": "approval setting"}
+
+
 def recent_events(conn: sqlite3.Connection, limit: int = 15) -> list[dict]:
     s, a = _scope("actor")
     rows = conn.execute(
@@ -140,11 +163,11 @@ def upsert_company(conn, data: dict) -> int:
     existing = None
     if data.get("id"):
         existing = conn.execute(
-            "SELECT id FROM companies WHERE id=?" + s,
+            "SELECT * FROM companies WHERE id=?" + s,
             [data["id"], *a]).fetchone()
     if existing is None:
         existing = conn.execute(
-            "SELECT id FROM companies WHERE name=? AND IFNULL(domain,'')=IFNULL(?, '')" + s,
+            "SELECT * FROM companies WHERE name=? AND IFNULL(domain,'')=IFNULL(?, '')" + s,
             [data.get("name"), data.get("domain"), *a],
         ).fetchone()
     fields = (
@@ -159,6 +182,9 @@ def upsert_company(conn, data: dict) -> int:
             "website=?,signals=?,notes=?,lat=?,lon=? WHERE id=?",
             (*fields, cid),
         )
+        _log_changes(conn, "company", cid, existing, dict(zip(
+            ("name", "domain", "industry", "size", "location", "website", "signals",
+             "notes", "lat", "lon"), fields)), COMPANY_FIELDS)
     else:
         cur = conn.execute(
             "INSERT INTO companies (name,domain,industry,size,location,website,"
@@ -251,10 +277,10 @@ def upsert_contact(conn, data: dict) -> int:
     # creating (no id) do we dedup by email. Mirrors upsert_company.
     if data.get("id"):
         existing = conn.execute(
-            "SELECT id FROM contacts WHERE id=?" + s, [data["id"], *a]).fetchone()
+            "SELECT * FROM contacts WHERE id=?" + s, [data["id"], *a]).fetchone()
     if existing is None and email:
         existing = conn.execute(
-            "SELECT id FROM contacts WHERE email=?" + s, [email, *a]).fetchone()
+            "SELECT * FROM contacts WHERE email=?" + s, [email, *a]).fetchone()
     fields = (
         data.get("company_id"), data.get("first_name"), data.get("last_name"),
         data.get("title"), email or None, status, data.get("phone"),
@@ -267,6 +293,9 @@ def upsert_contact(conn, data: dict) -> int:
             "email=?,email_status=?,phone=?,linkedin=?,location=? WHERE id=?",
             (*fields, cid),
         )
+        _log_changes(conn, "contact", cid, existing, dict(zip(
+            ("company_id", "first_name", "last_name", "title", "email", "email_status",
+             "phone", "linkedin", "location"), fields)), CONTACT_FIELDS)
     else:
         cur = conn.execute(
             "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
@@ -532,9 +561,19 @@ def update_campaign(conn, campaign_id: int, data: dict) -> None:
             args.append(v)
     if not sets:
         return
-    args.append(campaign_id)
-    conn.execute(f"UPDATE campaigns SET {','.join(sets)} WHERE id=?", args)
+    old = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+    conn.execute(f"UPDATE campaigns SET {','.join(sets)} WHERE id=?", [*args, campaign_id])
     dbmod.safe_commit(conn)
+    if old is None:
+        return
+    owner = old["owner_email"]          # the worker completes campaigns with no actor
+    _log_changes(conn, "campaign", campaign_id, old, data, CAMPAIGN_FIELDS,
+                 actor=current_actor() or owner)
+    if "status" in data and data["status"] != old["status"]:
+        log_event(conn, "campaign_status", f"{old['name']}: {data['status']}",
+                  entity=f"campaign:{campaign_id}",
+                  meta={"from": old["status"], "to": data["status"]},
+                  actor=current_actor() or owner)
 
 
 def delete_campaign(conn, campaign_id: int) -> None:
@@ -544,6 +583,9 @@ def delete_campaign(conn, campaign_id: int) -> None:
 
 
 def set_steps(conn, campaign_id: int, steps: list[dict]) -> None:
+    before = [tuple(r) for r in conn.execute(
+        "SELECT wait_days, subject, body FROM sequence_steps WHERE campaign_id=? "
+        "ORDER BY step_number", (campaign_id,)).fetchall()]
     conn.execute("DELETE FROM sequence_steps WHERE campaign_id=?", (campaign_id,))
     for i, s in enumerate(steps, start=1):
         conn.execute(
@@ -553,6 +595,11 @@ def set_steps(conn, campaign_id: int, steps: list[dict]) -> None:
              s.get("subject", ""), s.get("body", "")),
         )
     dbmod.safe_commit(conn)
+    after = [(int(s.get("wait_days", 0)), s.get("subject", ""), s.get("body", ""))
+             for s in steps]
+    if before and before != after:
+        log_event(conn, "campaign_updated", "Campaign edited: email sequence",
+                  entity=f"campaign:{campaign_id}", meta={"fields": ["email sequence"]})
 
 
 # --------------------------------------------------------------------------
@@ -961,7 +1008,7 @@ def list_messages(conn, status: str = "", campaign_id: int | None = None,
                   limit: int = 500) -> list[dict]:
     sql = (
         "SELECT m.*, ct.first_name, ct.last_name, ct.email, ct.email_status, "
-        "co.name AS company_name, cp.name AS campaign_name "
+        "ct.company_id, co.name AS company_name, cp.name AS campaign_name "
         "FROM messages m "
         "JOIN contacts ct ON ct.id = m.contact_id "
         "LEFT JOIN companies co ON co.id = ct.company_id "
@@ -1724,7 +1771,7 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
             (m["status"], _now_iso(), why, final, MAX_SEND_ATTEMPTS, m["id"], m["revision"]))
         dbmod.safe_commit(conn)
         log_event(conn, "message_send_failed", entity=f"message:{m['id']}",
-                  meta={"error": str(e)[:300]}, actor=campaign.get("owner_email"))
+                  meta={"error": str(e)[:300], "reason": why}, actor=campaign.get("owner_email"))
         return "send_error"
     log_event(conn, "message_sent", entity=f"message:{m['id']}",
               meta={"simulated": False}, actor=campaign.get("owner_email"))

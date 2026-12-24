@@ -18,6 +18,7 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 ## Map
 
 - `outreach/server.py`: routes, auth gate. `api.py`: handlers. `models.py`: data and business rules.
+- `outreach/history.py`: when a contact, company or campaign was added and every step since.
 - `outreach/worker.py`: scheduled sending and reply polling (`POST /api/worker/run`, every 15 min from n8n).
 - `outreach/assistant.py`: Nova's prompt and action validation. `nova.py`: chats, turns, approval cards.
   Its actions run in `api._run_nova_action`.

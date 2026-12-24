@@ -8,7 +8,7 @@
    link keeps working. The person's choice of view is remembered per account.
 
    Shared globals from app.js used here: api, esc, $, $$, toast, openModal,
-   closeModal, confirmDialog, fmtWhen, ME, LIVE, AI_DRAFTING, refreshReviewBadge,
+   closeModal, confirmDialog, fmtWhen, fmtDate, ME, LIVE, AI_DRAFTING, refreshReviewBadge,
    and window.__navigate. */
 
 "use strict";
@@ -423,9 +423,9 @@ function wrap(html) { return `<div class="w-wrap">${html}</div>`; }
 // bar. Pass the <tbody>, the per-page size, and the pager container element.
 function pageTableRows(tbody, per, pager) {
   if (!tbody || !pager) return;
-  const rows = Array.prototype.slice.call(tbody.querySelectorAll("tr")).filter((r) => !r.dataset.noPage);
+  const rows = Array.prototype.slice.call(tbody.querySelectorAll("tr")).filter((r) => !r.dataset.noPage && !r.hidden);
   const n = rows.length;
-  if (n <= per) { pager.hidden = true; return; }
+  if (n <= per) { rows.forEach((r) => { r.style.display = ""; }); pager.hidden = true; return; }
   pager.hidden = false;
   const pages = Math.ceil(n / per);
   let page = 0;
@@ -441,6 +441,54 @@ function pageTableRows(tbody, per, pager) {
     const next = pager.querySelector('[data-pg="next"]'); if (next) next.onclick = () => { page++; draw(); };
   };
   draw();
+}
+
+// When it was added, and everything that happened since. The list loads when opened.
+function historyHtml(created, word = "Added", open = false) {
+  return `<details class="w-history"${open ? " open" : ""}><summary><strong>History</strong>
+    <span>${esc(word)} ${esc(fmtDate(created, true))}</span></summary><div class="w-history-list">Loading…</div></details>`;
+}
+function wireHistory(root, path) {
+  const box = $(".w-history", root);
+  if (!box) return;
+  const list = $(".w-history-list", box);
+  let asked = false;
+  const load = async () => {
+    if (!box.open || asked) return;
+    asked = true;
+    try {
+      const r = await api(path + "/history");
+      list.innerHTML = `<ol>${r.entries.map((e, i) => `${r.more && i === r.entries.length - 1 ? '<li class="w-faint">Older steps are not shown.</li>' : ""}
+        <li><time datetime="${esc(e.at)}">${esc(fmtDate(e.at, true))}</time><span><strong>${esc(e.text)}</strong>${
+          e.detail ? `<span class="w-history-d">${esc(e.detail)}</span>` : ""}</span></li>`).join("")}</ol>`;
+    } catch (e) {
+      asked = false;
+      list.innerHTML = `Couldn’t load the history. <button type="button" class="btn sm">Try again</button>`;
+      $("button", list).addEventListener("click", () => { list.textContent = "Loading…"; load(); });
+    }
+  };
+  box.addEventListener("toggle", load);
+  load();
+}
+
+// "All companies" plus each company in `items` ({company_id, company_name}), with counts.
+function companyOptions(items, selected) {
+  const by = new Map();
+  items.forEach((x) => {
+    const id = String(x.company_id || 0);
+    if (!by.has(id)) by.set(id, { id, name: x.company_id ? x.company_name : "No company", n: 0 });
+    by.get(id).n++;
+  });
+  const list = [...by.values()].sort((a, b) => (a.id === "0") - (b.id === "0") || a.name.localeCompare(b.name));
+  return `<option value="">All companies</option>` + list.map((c) =>
+    `<option value="${c.id}"${c.id === selected ? " selected" : ""}>${esc(c.name)} (${c.n})</option>`).join("");
+}
+// A "select all" box: ticked for all, a dash for some, empty for none.
+function paintAll(box, cks) {
+  const on = cks.filter((c) => c.checked).length;
+  box.checked = on > 0 && on === cks.length;
+  box.indeterminate = on > 0 && on < cks.length;
+  return on;
 }
 
 // Make whole table rows clickable. Each <tr data-href="..."> navigates on
@@ -1407,7 +1455,7 @@ async function refreshCampaignAlerts() {
 
 NV.campaigns = async (el) => {
   const [cR, sndR] = await Promise.all([
-    api("/api/campaigns").catch(() => ({ campaigns: [] })),
+    api("/api/campaigns"),       // must fail loudly: "no campaigns" would look like lost data
     api("/api/senders").catch(() => ({ senders: [], domains: [] })),
   ]);
   const camps = cR.campaigns || [];
@@ -1431,10 +1479,11 @@ NV.campaigns = async (el) => {
         <td>${campaignStatusPill(c.status)}</td>
         <td>${c.message_count || 0}</td>
         <td>${campaignOutcome(c.stats)}</td>
+        <td class="w-date" title="${esc(fmtDate(c.created_at, true))}">${esc(fmtDate(c.created_at))}</td>
         <td style="text-align:right;color:var(--w-accent)">${(c.message_count || 0) === 0 ? "Create drafts →" : "Open →"}</td>
       </tr>`).join("");
     body = `<div class="w-panel w-panel-body flush"><table class="w-table">
-      <thead><tr><th>Campaign</th><th>Status</th><th>Drafts</th><th>Outcome</th><th></th></tr></thead>
+      <thead><tr><th>Campaign</th><th>Status</th><th>Drafts</th><th>Outcome</th><th class="w-date">Created</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>
       <div class="w-pager" id="campPager" hidden></div>`;
   }
@@ -1707,7 +1756,7 @@ NV.campaign = async (el, id) => {
   if (!id) { location.hash = "#/campaigns"; return; }
   const [c, msgsR, listsR, sndR] = await Promise.all([
     api(`/api/campaigns/${id}`).catch(() => null),
-    api(`/api/messages?campaign_id=${id}`).catch(() => ({ messages: [] })),
+    api(`/api/messages?campaign_id=${id}`),
     api("/api/lists").catch(() => ({ lists: [] })),
     api("/api/senders").catch(() => ({ senders: [], domains: [] })),
   ]);
@@ -1864,6 +1913,7 @@ NV.campaign = async (el, id) => {
     ${problem ? `<div class="w-problems">${problem}</div>` : ""}
     ${senderBanner(c, senders, domains) || modeNote()}
     ${scheduleSummary(c)}
+    ${historyHtml(c.created_at, "Created")}
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
     ${total || isActive ? activation : ""}
@@ -2098,6 +2148,7 @@ NV.campaign = async (el, id) => {
       } catch (e) { toast(e.message, "bad"); }
     });
   };
+  wireHistory(el, `/api/campaigns/${id}`);
   $("#cgEdit").addEventListener("click", openEdit);
   if ($("#cgSetFrom")) $("#cgSetFrom").addEventListener("click", openEdit);
   if ($("#cgTzFix")) $("#cgTzFix").addEventListener("click", (e) => { e.preventDefault(); openEdit(); });
@@ -2174,7 +2225,7 @@ async function inBatches(items, size, fn) {
 }
 NV.review = async (el) => {
   const [mR, skR, cR, sndR] = await Promise.all([
-    api("/api/messages?status=pending_approval").catch(() => ({ messages: [] })),
+    api("/api/messages?status=pending_approval"),
     api("/api/messages?status=skipped").catch(() => ({ messages: [] })),
     api("/api/campaigns").catch(() => ({ campaigns: [] })),
     api("/api/senders").catch(() => ({ senders: [], domains: [] })),
@@ -2211,11 +2262,11 @@ NV.review = async (el) => {
       const to = (m.email || "").trim();
       const name = `${m.first_name || ""} ${m.last_name || ""}`.trim() || to || "(no name)";
       return `
-      <div class="w-draft" data-mid="${m.id}" data-rev="${m.revision}" data-rcpt="${esc(to.toLowerCase())}" data-cid="${cid}">
+      <div class="w-draft" data-mid="${m.id}" data-rev="${m.revision}" data-rcpt="${esc(to.toLowerCase())}" data-cid="${cid}" data-co="${m.company_id || 0}">
         <div class="w-draft-head">
-          <input type="checkbox" class="w-ck rv-ck" checked onclick="event.stopPropagation()">
+          <input type="checkbox" class="w-ck rv-ck" checked onclick="event.stopPropagation()" aria-label="Select the draft to ${esc(name)}">
           <svg viewBox="0 0 24 24" class="ic chev" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
-          <span class="w-grow"><span class="w-li-main">${esc(name)}</span>
+          <span class="w-grow"><span class="w-li-main">${esc(name)}</span>${m.company_name ? ` <span class="w-faint">· ${esc(m.company_name)}</span>` : ""}
             <div class="w-li-sub">${esc(m.subject || "(no subject)")}</div></span>
           <span class="w-li-sub">${esc(to)}</span>
         </div>
@@ -2230,10 +2281,11 @@ NV.review = async (el) => {
         </div></div></div>
       </div>`;
     }).join("");
-    return `<div class="w-panel">
-      <div class="w-panel-head"><div class="w-grow"><h2>${esc(c.name || "Campaign")}</h2>
+    return `<div class="w-panel rv-group">
+      <div class="w-panel-head"><input type="checkbox" class="w-ck rv-gck" checked aria-label="Select all drafts in ${esc(c.name || "this campaign")}">
+        <div class="w-grow"><h2>${esc(c.name || "Campaign")}</h2>
         <div class="w-li-sub">From ${esc(fromName ? fromName + " · " : "")}${esc(fromEmail)}</div></div>
-        <span class="w-faint">${groups[cid].length} draft${groups[cid].length > 1 ? "s" : ""}</span></div>
+        <span class="w-faint rv-gn"></span></div>
       <div class="w-panel-body flush">${rows}</div></div>`;
   }).join("");
 
@@ -2259,7 +2311,8 @@ NV.review = async (el) => {
     <div class="w-panel"><div class="w-panel-body">
       <div class="w-row wrap" style="gap:8px">
         <label class="w-row" style="gap:7px;font-size:13px"><input type="checkbox" class="w-ck" id="rvAll" checked> Select all</label>
-        <span class="w-grow"></span>
+        ${msgs.some((m) => m.company_id) ? `<select class="w-cosel" id="rvCo" aria-label="Select every draft for a company">${companyOptions(msgs)}</select>` : ""}
+        <span class="w-grow" style="flex-basis:0"></span>
         <button class="btn" id="rvReject">Reject selected</button>
         <button class="btn danger" id="rvDelete">Delete selected</button>
         <button class="btn primary" id="rvApprove">Approve <span id="rvN">${msgs.length}</span> selected</button>
@@ -2328,10 +2381,32 @@ NV.review = async (el) => {
   $$(".w-draft-head", el).forEach((h) => h.addEventListener("click", () => {
     h.closest(".w-draft").classList.toggle("open");
   }));
-  const cks = () => $$(".rv-ck", el);
-  const updateN = () => { const n = cks().filter((c) => c.checked).length; const t = $("#rvN"); if (t) t.textContent = n; };
-  if ($("#rvAll")) $("#rvAll").addEventListener("change", (e) => { cks().forEach((c) => { c.checked = e.target.checked; }); updateN(); });
-  cks().forEach((c) => c.addEventListener("change", updateN));
+  // The boxes on screen, in the whole queue or in one campaign's panel.
+  const cks = (root = el) => $$(".w-draft", root).filter((d) => !d.hidden).map((d) => d.querySelector(".rv-ck"));
+  const updateN = () => {
+    if (!$("#rvAll")) return;
+    $("#rvN").textContent = paintAll($("#rvAll"), cks());
+    $$(".rv-group", el).forEach((g) => {
+      const boxes = cks(g), on = paintAll(g.querySelector(".rv-gck"), boxes);
+      g.hidden = !boxes.length;
+      g.querySelector(".rv-gn").textContent = `${on} of ${boxes.length} selected`;
+    });
+  };
+  const tickAll = (root) => (e) => { cks(root).forEach((c) => { c.checked = e.target.checked; }); updateN(); };
+  if ($("#rvAll")) $("#rvAll").addEventListener("change", tickAll(el));
+  $$(".rv-group", el).forEach((g) => g.querySelector(".rv-gck").addEventListener("change", tickAll(g)));
+  $$(".rv-ck", el).forEach((c) => c.addEventListener("change", updateN));
+  // Picking a company shows only its drafts, all ticked. A hidden draft is never
+  // ticked, so nothing off screen can be approved, rejected or deleted.
+  if ($("#rvCo")) $("#rvCo").addEventListener("change", (e) => {
+    const co = e.target.value;
+    $$(".w-draft", el).forEach((d) => {
+      d.hidden = !!co && d.dataset.co !== co;
+      if (co) d.querySelector(".rv-ck").checked = !d.hidden;
+    });
+    updateN();
+  });
+  updateN();
 
   // Approve only — never sends. Each approval binds to the exact revision +
   // recipient shown; a draft that changed since the screen loaded is rejected
@@ -2409,8 +2484,8 @@ NV.contacts = async (el) => {
   const filtered = qs.length > 0;
   const [listData, countData, filtData] = await Promise.all([
     api("/api/lists").catch(() => ({ lists: [] })),
-    api("/api/contacts").catch(() => ({ contacts: [] })),            // everyone (+ All badge)
-    filtered ? api("/api/contacts?" + qs.join("&")).catch(() => ({ contacts: [] }))
+    api("/api/contacts"),            // everyone (+ All badge)
+    filtered ? api("/api/contacts?" + qs.join("&"))
              : Promise.resolve(null),
   ]);
   const lists = listData.lists || [];
@@ -2450,14 +2525,16 @@ NV.contacts = async (el) => {
     const subHead = `<div class="w-row" style="align-items:center;margin:2px 0 12px;gap:12px">
         ${inside ? `<a class="w-backbtn" href="#/contacts">${wic("back")}<span>All contacts</span></a>` : ""}
         <span class="w-grow" style="font-weight:700;font-size:15px">${esc(title)} <span class="w-faint" style="font-weight:500">· ${sub}</span></span>
+        ${rows.some((c) => c.company_id) ? `<select class="w-cosel" id="ctCo" aria-label="Select everyone from a company">${companyOptions(rows, params.get("company_id"))}</select>` : ""}
         ${activeList ? `<button class="btn sm ghost danger" id="ctListDel">Delete list</button>` : ""}
       </div>`;
     const trs = rows.map((c) => `
-      <tr class="ct-row" draggable="true" data-i="${c.id}" data-name="${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}">
-        <td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}"></td>
+      <tr class="ct-row" draggable="true" data-i="${c.id}" data-co="${c.company_id || 0}" data-name="${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}">
+        <td style="width:28px"><input type="checkbox" class="w-ck ct-ck" data-i="${c.id}" aria-label="Select ${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "contact")}"></td>
         <td><div class="ct-name"><span class="w-grip" title="Drag to a folder">${wic("grip")}</span>${avatarFor(c)}<span class="w-li-main">${esc(`${c.first_name || ""} ${c.last_name || ""}`.trim() || "—")}</span></div></td>
         <td>${esc(c.email || "—")} ${c.email ? emailChip(c.email_status) : ""}</td>
         <td>${esc(c.company_name || "—")}</td><td>${esc(c.title || "—")}</td>
+        <td class="w-date" title="${esc(fmtDate(c.created_at, true))}">${esc(fmtDate(c.created_at))}</td>
         <td style="text-align:right;white-space:nowrap"><button class="btn sm ghost ct-edit" data-i="${c.id}">Edit</button>${activeList ? ` <button class="btn sm ghost ct-rm" data-i="${c.id}">Remove</button>` : ""}</td></tr>`).join("");
     const emptyMsg = activeList ? "This list has no contacts yet. Drag people from All contacts, or select some and “Add to list”."
       : (q ? `No contacts match “${esc(q)}”.` : "No contacts yet.");
@@ -2467,8 +2544,8 @@ NV.contacts = async (el) => {
           <button class="btn sm" id="ctAddToList">Add to list…</button></div>
       </div>
       <div class="w-panel-body flush"><table class="w-table">
-      <thead><tr><th></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th><th></th></tr></thead>
-      <tbody>${trs || `<tr data-no-page><td colspan="6" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div>
+      <thead><tr><th><input type="checkbox" class="w-ck" id="ctAll" aria-label="Select everyone shown"></th><th>Name</th><th>Email</th><th>Company</th><th>Title</th><th class="w-date">Added</th><th></th></tr></thead>
+      <tbody>${trs || `<tr data-no-page><td colspan="7" class="w-muted" style="padding:20px">${emptyMsg}</td></tr>`}</tbody></table></div>
       <div class="w-pager" id="ctPager" hidden></div></div>`;
   }
   el.innerHTML = wrap(head + (inside ? "" : foldersBar) + body);
@@ -2528,7 +2605,24 @@ NV.contacts = async (el) => {
     const n = selIds().length; const bar = $("#ctBulk");
     if (!bar) return;
     bar.hidden = n === 0; const t = $("#ctSelN"); if (t) t.textContent = n;
+    paintAll($("#ctAll"), shownCks());
   };
+  const shownCks = () => $$(".ct-row", el).filter((r) => !r.hidden).map((r) => r.querySelector(".ct-ck"));
+  if ($("#ctAll")) $("#ctAll").addEventListener("change", (e) => {
+    shownCks().forEach((c) => { c.checked = e.target.checked; });
+    syncBulk();
+  });
+  // Picking a company shows only its people, all ticked. Nobody hidden stays ticked.
+  const pickCompany = () => {
+    const co = $("#ctCo").value;
+    $$(".ct-row", el).forEach((r) => {
+      r.hidden = !!co && r.dataset.co !== co;
+      if (co) r.querySelector(".ct-ck").checked = !r.hidden;
+    });
+    pageTableRows(el.querySelector("tbody"), 50, $("#ctPager"));
+    syncBulk();
+  };
+  if ($("#ctCo")) $("#ctCo").addEventListener("change", pickCompany);
   $$(".ct-ck", el).forEach((c) => c.addEventListener("change", syncBulk));
   if ($("#ctAddToList")) $("#ctAddToList").addEventListener("click", () => openAddToList(selIds(), lists));
 
@@ -2557,7 +2651,8 @@ NV.contacts = async (el) => {
   });
 
   // Paginate the (possibly long) contact table.
-  pageTableRows(el.querySelector("tbody"), 50, $("#ctPager"));
+  if ($("#ctCo") && $("#ctCo").value) pickCompany();
+  else pageTableRows(el.querySelector("tbody"), 50, $("#ctPager"));
 };
 
 function openNewList(existing) {
@@ -2624,11 +2719,13 @@ function openContactForm(contact, company) {
     </div>
     <div class="w-field"><label class="w-label">Email</label><input type="email" id="ac_email" value="${v(c.email)}"></div>
     <div class="w-field"><label class="w-label">Title</label><input type="text" id="ac_title" placeholder="e.g. Head of Marketing" value="${v(c.title)}"></div>
+    ${editing ? historyHtml(c.created_at, "Added", true) : ""}
     <div class="modal-actions">
       ${editing ? `<button class="btn ghost danger" id="ac_delete" style="margin-right:auto">Delete</button>` : ""}
       <button class="btn" id="ac_cancel">Cancel</button>
       <button class="btn primary" id="ac_save">${editing ? "Save changes" : "Add contact"}</button></div>`);
   $("#ac_cancel").addEventListener("click", closeModal);
+  if (editing) wireHistory($("#modalBody"), `/api/contacts/${c.id}`);
 
   if (editing) $("#ac_delete").addEventListener("click", async () => {
     if (!(await confirmDialog(`Delete ${`${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "this contact"}? This removes them from all lists and campaigns.`,
@@ -2684,11 +2781,13 @@ function openCompanyForm(company, rows) {
     <div class="w-field"><label class="w-label" for="co_ind">Industry</label><input type="text" id="co_ind" maxlength="100" value="${v(c.industry)}"></div>
     <div class="w-field"><label class="w-label" for="co_loc">Location</label>${locationPickerHtml("co_loc", c.location)}</div>
     ${editing ? '<div class="w-field"><div class="w-label">Contacts</div><div id="co_people" class="w-hint">Loading…</div></div>' : ""}
+    ${editing ? historyHtml(c.created_at) : ""}
     <div class="modal-actions">
       ${editing ? '<button class="btn ghost danger" id="co_delete" style="margin-right:auto">Delete</button>' : ""}
       <button class="btn" id="co_cancel">Cancel</button>
       <button class="btn primary" id="co_save">${editing ? "Save changes" : "Add company"}</button></div>`);
   $("#co_cancel").addEventListener("click", closeModal);
+  if (editing) wireHistory($("#modalBody"), `/api/companies/${c.id}`);
   const place = wireLocationPicker("co_loc", c, () => ({
     name: $("#co_name").value.trim(), site: siteDomain($("#co_site").value.trim()) }));
   if (editing) place.detect(true);
@@ -2698,10 +2797,13 @@ function openCompanyForm(company, rows) {
     const box = $("#co_people");
     if (!box) return;
     const people = full.contacts || [];
-    box.innerHTML = people.map((p, i) => `<button type="button" class="w-person" data-i="${i}"><span class="w-li-main">${
+    box.innerHTML = `<div class="w-row" style="gap:8px;margin-bottom:8px">${people.length ? "" : "<span>No contacts yet.</span>"}
+        <button type="button" class="btn sm" id="co_addp">Add contact</button>${
+        people.length ? `<a class="btn sm" id="co_all" href="#/contacts?company_id=${c.id}">Select all in Contacts</a>` : ""}</div>`
+      + people.map((p, i) => `<button type="button" class="w-person" data-i="${i}"><span class="w-li-main">${
       esc(`${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(unnamed)")}</span><span>${
-      esc([p.title, p.email].filter(Boolean).join(" · "))}</span></button>`).join("")
-      + `${people.length ? "" : "No contacts yet. "}<button type="button" class="btn sm" id="co_addp">Add contact</button>`;
+      esc([p.title, p.email].filter(Boolean).join(" · "))}</span></button>`).join("");
+    if ($("#co_all")) $("#co_all").addEventListener("click", closeModal);
     $$("[data-i]", box).forEach((b) => b.addEventListener("click", () => openContactForm(people[+b.dataset.i])));
     $("#co_addp").addEventListener("click", () => openContactForm(null, c));
   }).catch(() => { const box = $("#co_people"); if (box) box.textContent = "Couldn't load the contacts."; });
@@ -2750,7 +2852,7 @@ function openCompanyForm(company, rows) {
    Companies — list + website enrichment (review sources before saving)
    ===================================================================== */
 NV.companies = async (el) => {
-  const data = await api("/api/companies").catch(() => ({ companies: [] }));
+  const data = await api("/api/companies");
   const rows = data.companies || [];
   const head = `<div class="w-row"><div class="w-grow">${wHead("Companies", "Organizations in your workspace. Pull contacts from a company’s website.")}</div>
     <a class="btn" href="#/prospect">Find companies</a>
@@ -2765,13 +2867,14 @@ NV.companies = async (el) => {
       <tr data-co="${c.id}" class="w-clickrow"><td><button type="button" class="w-rowlink" data-co-edit="${c.id}">${esc(c.name)}</button>
         ${c.domain ? `<div class="w-li-sub" style="font-family:var(--w-mono)">${esc(c.domain)}</div>` : ""}</td>
         <td data-l="Industry">${esc(c.industry || "—")}</td><td data-l="Location">${esc(c.location || "—")}</td><td data-l="Contacts">${c.contact_count || 0}</td>
+        <td data-l="Added" class="w-date" title="${esc(fmtDate(c.created_at, true))}">${esc(fmtDate(c.created_at))}</td>
         <td class="w-cell-actions">${c.domain || c.website
           ? `<button class="btn sm" data-enrich="${c.id}" data-name="${esc(c.name)}">Find contacts</button>`
           : `<button class="btn sm" data-co-edit="${c.id}" data-focus="co_site">Add website</button>`}
           <button class="btn sm" data-co-contact="${c.id}">Add contact</button>
           <button class="btn sm" data-co-edit="${c.id}" aria-label="Edit ${esc(c.name)}">Edit</button></td></tr>`).join("");
     body = `<div class="w-panel w-panel-body flush"><table class="w-table w-cotable">
-      <thead><tr><th>Company</th><th>Industry</th><th>Location</th><th>Contacts</th><th></th></tr></thead>
+      <thead><tr><th>Company</th><th>Industry</th><th>Location</th><th>Contacts</th><th class="w-date">Added</th><th></th></tr></thead>
       <tbody>${trs}</tbody></table></div>
       <div class="w-pager" id="coPager" hidden></div>`;
   }

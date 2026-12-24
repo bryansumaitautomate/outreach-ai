@@ -144,8 +144,10 @@ class NovaTurnTest(NovaTestBase):
         url = f"{PATH}/{chat['id']}"
 
         def during():
-            time.sleep(0.15)
-            seen = self.get(url)[1]
+            seen, limit = self.get(url)[1], time.time() + 5
+            while not seen.get("pending") and time.time() < limit:
+                time.sleep(0.01)
+                seen = self.get(url)[1]
             return seen["pending"]["text"], self.request("DELETE", url)[0]
         (status, _), (text, deleted) = self.together(
             lambda: self.say("create a list A", chat=chat), during)
