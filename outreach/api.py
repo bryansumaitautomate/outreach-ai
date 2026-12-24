@@ -14,7 +14,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-from . import config, csv_io, db as dbmod, models, timezones
+from . import config, csv_io, db as dbmod, models, scheduler, timezones
 
 
 class ApiError(Exception):
@@ -1144,7 +1144,8 @@ def _run_nova_action(conn, a, client_tz=None):
         return _nova_edit(conn, a, camp)
     if t == "configure_campaign":
         campaign_update(conn, {}, a["settings"], cid)
-        summary = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in a["settings"].items())
+        summary = ", ".join(f"{k.replace('_', ' ')} {scheduler.clock12(v) if k.startswith('quiet_') else v}"
+                            for k, v in a["settings"].items())
         return f"Updated “{cname}” ({summary})."
     if t in ("create_first_step", "add_followup"):
         number = a.get("step_number", 1)

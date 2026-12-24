@@ -554,7 +554,8 @@ def _quiet(camp, zone=None):
     """The quiet-hours part of a card's sentence; equal times mean none."""
     if camp["quiet_start"] == camp["quiet_end"]:
         return ""
-    return f", outside quiet hours {camp['quiet_start']}–{camp['quiet_end']} ({zone or camp['timezone']})"
+    start, end = scheduler.clock12(camp["quiet_start"]), scheduler.clock12(camp["quiet_end"])
+    return f", outside quiet hours {start} – {end} ({zone or camp['timezone']})"
 
 
 def _describe(conn, a, client_tz=None):

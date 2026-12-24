@@ -7,6 +7,7 @@ const UPDATES = [
     ["better", "Nova shows how many drafts are ready with a link to Review, instead of pasting every email into the chat.", "#/review"],
     ["better", "Find contacts now reads a company's contact page and can show its shared inbox, such as info@.", "#/companies"],
     ["better", "Find prospects matches the type of business as well as its name. It uses free map servers that are sometimes busy, so a search may need another try.", "#/prospect"],
+    ["better", "Quiet hours are shown as 8:00 PM – 8:00 AM instead of 20:00–08:00.", "#/campaigns"],
     ["fixed", "Saving a contact who has an email but no name no longer fails."],
   ] },
   { id: "2026-12-23", date: "23 December 2026", title: "Clearer sending and a safer Nova", items: [

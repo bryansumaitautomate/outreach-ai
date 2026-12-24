@@ -1413,6 +1413,11 @@ class SchedulerTest(unittest.TestCase):
         self.assertTrue(scheduler.is_within_quiet_hours(
             datetime(2026, 1, 1, 21, 0), "20:00", "08:00"))
 
+    def test_times_people_read_are_twelve_hour(self):
+        for stored, shown in (("20:00", "8:00 PM"), ("00:00", "12:00 AM"), ("12:30", "12:30 PM"),
+                              ("08:05", "8:05 AM"), ("", ""), ("25:00", "25:00")):
+            self.assertEqual(scheduler.clock12(stored), shown)
+
     def test_daytime_not_quiet(self):
         self.assertFalse(scheduler.is_within_quiet_hours(
             datetime(2026, 1, 1, 12, 0), "20:00", "08:00"))

@@ -24,6 +24,15 @@ def _parse_hhmm(value: str) -> time:
     return time(int(hh), int(mm or 0))
 
 
+def clock12(value: str) -> str:
+    """"20:30" -> "8:30 PM", for text people read. Anything else is unchanged."""
+    try:
+        t = _parse_hhmm(value)
+    except (ValueError, AttributeError):
+        return str(value or "")
+    return f"{t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
+
+
 def is_within_quiet_hours(dt: datetime, quiet_start: str, quiet_end: str,
                           tz: str | None = None) -> bool:
     """Return True if `dt`'s wall-clock time is inside the quiet window.

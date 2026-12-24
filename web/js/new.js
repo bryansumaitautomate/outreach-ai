@@ -1582,16 +1582,19 @@ function tzOptions(selected) {
   return zones.map((z) =>
     `<option value="${esc(z)}" ${z === sel ? "selected" : ""}>${esc(z)}</option>`).join("");
 }
+// "20:30" -> "8:30 PM". Times are stored in 24-hour form and shown like this.
+function clock12(v) {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(v || "");
+  return m ? `${(+m[1] + 11) % 12 + 1}:${m[2]} ${+m[1] < 12 ? "AM" : "PM"}` : String(v || "");
+}
 function quietOptions(selected) {
   const opts = ['<option value="">— none —</option>'];
   for (let h = 0; h < 24; h++) {
     const v = String(h).padStart(2, "0") + ":00";
-    const ampm = h < 12 ? "AM" : "PM";
-    const h12 = ((h + 11) % 12) + 1;
-    opts.push(`<option value="${v}" ${selected === v ? "selected" : ""}>${h12}:00 ${ampm} (${v})</option>`);
+    opts.push(`<option value="${v}" ${selected === v ? "selected" : ""}>${clock12(v)} (${v})</option>`);
   }
   if (selected && !/^\d{2}:00$/.test(selected)) {   // keep a non-hourly stored value
-    opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
+    opts.push(`<option value="${esc(selected)}" selected>${esc(clock12(selected))} (${esc(selected)})</option>`);
   }
   return opts.join("");
 }
@@ -1657,7 +1660,7 @@ function scheduleFieldsBody(pfx) {
 function scheduleSummary(c) {
   const tz = c.timezone || "UTC";
   const qs = c.quiet_start || "", qe = c.quiet_end || "";
-  const quiet = (qs && qe && qs !== qe) ? `Quiet hours ${esc(qs)}–${esc(qe)}` : "No quiet hours";
+  const quiet = (qs && qe && qs !== qe) ? `Quiet hours ${esc(clock12(qs))} – ${esc(clock12(qe))}` : "No quiet hours";
   const here = browserZone();
   const mismatch = tz !== here
     ? ` · <span class="w-warn">your device is ${esc(here)} — <a id="cgTzFix" href="#">fix timezone</a></span>` : "";

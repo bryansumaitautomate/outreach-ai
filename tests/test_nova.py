@@ -400,7 +400,7 @@ class NovaApprovalTest(NovaTestBase):
     def test_card_only_mentions_quiet_hours_that_exist(self):
         from outreach import nova
         camp = {"quiet_start": "21:00", "quiet_end": "08:00", "timezone": "Asia/Manila"}
-        self.assertEqual(nova._quiet(camp), ", outside quiet hours 21:00–08:00 (Asia/Manila)")
+        self.assertEqual(nova._quiet(camp), ", outside quiet hours 9:00 PM – 8:00 AM (Asia/Manila)")
         self.assertEqual(nova._quiet(dict(camp, quiet_end="21:00")), "")
 
     def test_changed_draft_or_recipient_is_not_sent(self):
