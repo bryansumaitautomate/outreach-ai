@@ -1283,6 +1283,27 @@ class CompanyEnrichEndpointTest(ServerTestBase):
         self.assertIn("already have", body["error"])
         self.assertEqual(self.get(f"/api/companies/{a}")[1]["name"], "Twin")
 
+    def test_followups_are_approved_with_the_email_they_were_shown_with(self):
+        ct = self.post("/api/contacts", {"first_name": "Fay", "email": "fay@fu.example"})[1]["id"]
+        camp = self.post("/api/campaigns", {"name": "Followed"})[1]["id"]
+        self.request("PUT", f"/api/campaigns/{camp}", {"steps": [
+            {"subject": "1", "body": "b"}, {"subject": "2", "body": "b", "wait_days": 3}]})
+        self.post(f"/api/campaigns/{camp}/review", {"contact_ids": [ct]})
+        url = f"/api/campaigns/{camp}/followups"
+        got = self.get(url)[1]
+        self.assertFalse(got["replies_seen"])
+        item = {k: got["items"][0][k] for k in ("contact_id", "step", "recipient", "key")}
+        for bad in ({}, {"items": []}, {"items": [{**item, "contact_id": True}]},
+                    {"items": [{**item, "key": None}]}, {"items": ["x"]}):
+            self.assertEqual(self.post(url + "/approve", bad)[0], 400, bad)
+        self.assertEqual(self.post(url + "/approve", {"items": [item]})[1],
+                         {"approved": 1, "changed": 0})
+        self.assertTrue(self.get(url)[1]["items"][0]["approved"])
+        self.assertEqual(self.request("DELETE", url)[1], {"withdrawn": 1})
+        self.assertEqual(self.get("/api/campaigns/999999/followups")[0], 404)
+        self.assertEqual(self.post("/api/campaigns/999999/followups/approve",
+                                   {"items": [item]})[0], 404)
+
     def test_history_routes(self):
         co = self.post("/api/companies", {"name": "Traced"})[1]["id"]
         ct = self.post("/api/contacts", {"first_name": "Tess", "company_id": co})[1]["id"]

@@ -28,6 +28,8 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 ## Rules that must hold
 
 - **Approval gate:** nothing sends without approval bound to that exact revision and recipient. Editing a draft clears it.
+- **Follow-ups:** approving an email can also approve its later steps, but only ones whose exact text was on screen
+  (`models.approve_followups`: person, address and text hash). When due, any mismatch goes to Review instead.
 - **Nova's cards:** its deletes, suppressions, sends and mail-releasing activations need a click on a server-written card.
   A typed "yes" never counts, and a card whose scope changed is refused.
 - **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.

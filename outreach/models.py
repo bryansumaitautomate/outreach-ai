@@ -6,6 +6,8 @@ csv_io.py, seed.py) compose these.
 """
 from __future__ import annotations
 
+import json
+import hashlib
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -697,7 +699,7 @@ def reopen_if_unfinished(conn, campaign_id: int) -> bool:
     if conn.execute("SELECT 1 FROM messages WHERE campaign_id=? AND status IN "
                     "('approved','scheduled') LIMIT 1", (campaign_id,)).fetchone():
         return False
-    if campaign_sending_complete(conn, campaign_id):
+    if approved_followups_owed(conn, campaign) or campaign_sending_complete(conn, campaign_id):
         return False
     update_campaign(conn, campaign_id, {"status": "active"})
     return True
@@ -715,7 +717,7 @@ def _companies_by_id(conn) -> dict[int, dict]:
 
 def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = None,
                       step_number: int = 1, use_ai: bool = False,
-                      ai_client=None) -> dict:
+                      ai_client=None, approvals: dict | None = None) -> dict:
     """Render step-N drafts for the given contacts (or all contacts).
 
     Drafts start in 'pending_approval' (approval-by-default). Contacts that
@@ -727,6 +729,10 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     whole batch is never lost. AI-written or not, every draft lands in
     'pending_approval' — nothing is approved or sent here. ``ai_client`` is
     injected by tests.
+
+    ``approvals`` ({contact_id: approval}, from followup_approvals) is passed
+    only for follow-ups that are due. A draft whose text and address are exactly
+    what the member approved carries that approval; any other waits for review.
     """
     campaign = get_campaign(conn, campaign_id)
     if not campaign:
@@ -763,7 +769,8 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     drafted = {r[0] for r in conn.execute(
         "SELECT contact_id FROM messages WHERE campaign_id=? AND step_number=?",
         (campaign_id, step_number)).fetchall()}
-    columns = "campaign_id,contact_id,step_number,subject,body,token_notes,status"
+    columns = ("campaign_id,contact_id,step_number,subject,body,token_notes,status,"
+               "approved_at,approved_recipient")
     pending: list[tuple] = []
     created, skipped, ai_written, ai_failed = 0, [], 0, 0
     for ct in contacts:
@@ -796,8 +803,12 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
             except drafter.DraftError as e:
                 note["ai_error"] = str(e)[:200]
                 ai_failed += 1
+        ok = (approvals or {}).get(ct["id"])
+        if ok and (ok["recipient"], ok["text_hash"]) != (email, text_hash(subject, body)):
+            ok = None
         pending.append((campaign_id, ct["id"], step_number, subject, body,
-                        dbmod.dump_json(note), "pending_approval"))
+                        dbmod.dump_json(note), "approved" if ok else "pending_approval",
+                        ok["approved_at"] if ok else None, email if ok else None))
         created += 1
         if ai_on:       # each one cost a model call: keep it even if we are cut off
             dbmod.insert_many(conn, "messages", columns, pending)
@@ -840,12 +851,11 @@ def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
 
     For each follow-up step, draft it for every contact who received the PRIOR
     step (a 'sent' message) at least ``wait_days`` ago and has NOT replied,
-    bounced, or been suppressed — and does not already have this step. New
-    drafts land in 'pending_approval'.
+    bounced, or been suppressed — and does not already have this step.
 
-    IMPORTANT: this automates the DRAFTING and TIMING of follow-ups, not the
-    sending. Live sends still require human approval (the permanent gate);
-    these follow-ups simply appear in the review queue when they come due.
+    A follow-up the member already approved, with the same text and address, is
+    created approved and goes out in the send pass. Every other one lands in
+    'pending_approval' and waits in the review queue (the permanent gate).
     Idempotent — generate_messages skips an existing (campaign,contact,step),
     so repeated passes never duplicate a follow-up.
     """
@@ -875,11 +885,118 @@ def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
             and _followup_due(r["sent_at"], now, wait)]
         if due_contacts:
             res = generate_messages(conn, campaign_id, due_contacts,
-                                    step_number=step["step_number"], use_ai=use_ai)
+                                    step_number=step["step_number"], use_ai=use_ai,
+                                    approvals=_followup_approvals(
+                                        conn, campaign_id, step["step_number"]))
             created += res["created"]
             if res["created"]:
                 advanced += 1
     return {"created": created, "advanced_steps": advanced}
+
+
+def text_hash(subject: str, body: str) -> str:
+    return hashlib.sha256(json.dumps([subject, body]).encode("utf-8")).hexdigest()
+
+
+def _followup_approvals(conn, campaign_id: int, step_number: int) -> dict[int, dict]:
+    return {r["contact_id"]: dict(r) for r in conn.execute(
+        "SELECT * FROM followup_approvals WHERE campaign_id=? AND step_number=?",
+        (campaign_id, step_number)).fetchall()}
+
+
+def followup_plan(conn, campaign_id: int) -> list[dict]:
+    """Every later email each person in the campaign is still in line for, with
+    the exact text it will have. ``key`` identifies that text; ``approved`` says
+    the member already approved it for this address. ``waiting_review`` means the
+    email before them is itself still waiting for review."""
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        raise KeyError(campaign_id)
+    steps = sorted(campaign["steps"], key=lambda s: s["step_number"])
+    if len(steps) < 2:
+        return []
+    last: dict[int, tuple[int, str]] = {}
+    stopped = set()
+    for r in conn.execute("SELECT contact_id, step_number, status FROM messages "
+                          "WHERE campaign_id=?", (campaign_id,)).fetchall():
+        if r["status"] in ("replied", "bounced"):
+            stopped.add(r["contact_id"])
+        last[r["contact_id"]] = max(last.get(r["contact_id"], (0, "")),
+                                    (r["step_number"], r["status"]))
+    given = {(r["contact_id"], r["step_number"]): (r["recipient"], r["text_hash"])
+             for r in conn.execute("SELECT * FROM followup_approvals WHERE campaign_id=?",
+                                   (campaign_id,)).fetchall()}
+    blocked = suppression_sets(conn, campaign.get("owner_email"))
+    sender = sender_name_for(conn, campaign)
+    companies = _companies_by_id(conn)
+    out = []
+    for ct in list_contacts(conn, limit=100000):
+        number, status = last.get(ct["id"], (0, ""))
+        email = (ct.get("email") or "").strip().lower()
+        if (status not in ("pending_approval", "approved", "scheduled", "sent")
+                or ct["id"] in stopped or scheduler.is_suppressed(email, *blocked)):
+            continue
+        for step in steps:
+            if step["step_number"] <= number:
+                continue
+            subject, body, _ = _render_step(ct, companies.get(ct.get("company_id")), step, sender)
+            key = text_hash(subject, body)
+            out.append({
+                "contact_id": ct["id"], "step": step["step_number"], "recipient": email,
+                "name": f"{ct.get('first_name') or ''} {ct.get('last_name') or ''}".strip(),
+                "wait_days": int(step.get("wait_days") or 0), "subject": subject, "body": body,
+                "key": key, "approved": given.get((ct["id"], step["step_number"])) == (email, key),
+                "waiting_review": status == "pending_approval"})
+    return out
+
+
+def approve_followups(conn, campaign_id: int, items: list[tuple[int, int, str, str]]) -> dict:
+    """Approve follow-ups ahead of time: (contact_id, step, recipient, key) as
+    the member saw them. One whose text or address is different now is left
+    unapproved, so it will wait in Review when it comes due."""
+    now = {(p["contact_id"], p["step"]): (p["recipient"], p["key"])
+           for p in followup_plan(conn, campaign_id)}
+    wanted = list({(c, s): (c, s, (r or "").strip().lower(), k) for c, s, r, k in items}.values())
+    ready = [i for i in wanted if now.get(i[:2]) == i[2:]]
+    at = _now_iso()
+    with dbmod.atomic(conn):
+        dbmod.insert_many(
+            conn, "followup_approvals",
+            "campaign_id,contact_id,step_number,recipient,text_hash,approved_at",
+            [(campaign_id, *i, at) for i in ready],
+            "ON CONFLICT (campaign_id, contact_id, step_number) DO UPDATE SET "
+            "recipient=excluded.recipient, text_hash=excluded.text_hash, "
+            "approved_at=excluded.approved_at")
+        dbmod.insert_many(
+            conn, "events", "type,entity,summary,meta,actor",
+            [("followups_approved", f"contact:{c}", "Follow-ups approved", "{}", current_actor())
+             for c in dict.fromkeys(i[0] for i in ready)])
+        if ready:
+            log_event(conn, "followups_approved", f"{len(ready)} follow-up(s) approved",
+                      entity=f"campaign:{campaign_id}", meta={"count": len(ready)})
+    return {"approved": len(ready), "changed": len(wanted) - len(ready)}
+
+
+def withdraw_followups(conn, campaign_id: int) -> int:
+    """Take back every follow-up approval that hasn't been used yet."""
+    n = conn.execute("DELETE FROM followup_approvals WHERE campaign_id=?",
+                     (campaign_id,)).rowcount
+    dbmod.safe_commit(conn)
+    if n:
+        log_event(conn, "followups_withdrawn", "Follow-up approvals withdrawn",
+                  entity=f"campaign:{campaign_id}", meta={"count": n})
+    return max(0, n)
+
+
+def approved_followups_owed(conn, campaign: dict) -> list[list]:
+    """[contact_id, step] of approved follow-ups an active campaign would send."""
+    owed = next_followups(conn, [campaign]).get(campaign["id"], {})
+    if not owed:
+        return []
+    return [[r["contact_id"], r["step_number"]] for r in conn.execute(
+        "SELECT contact_id, step_number FROM followup_approvals WHERE campaign_id=? "
+        "ORDER BY contact_id, step_number", (campaign["id"],)).fetchall()
+        if owed.get(r["contact_id"], {}).get("step") == r["step_number"]]
 
 
 def next_followups(conn, campaigns: list[dict]) -> dict[int, dict[int, dict]]:

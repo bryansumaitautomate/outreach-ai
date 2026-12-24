@@ -5076,6 +5076,117 @@ class NextFollowupsTest(unittest.TestCase):
         self.assertEqual(c["followups"], {"count": 4, "next_at": "2026-12-27T11:00:00+00:00"})
 
 
+class ApprovedFollowupsTest(unittest.TestCase):
+    """Approving the first email can cover its follow-ups, but only the exact
+    text, person and address that were on screen."""
+
+    DUE = datetime(2026, 12, 27, 11, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.conn = dbmod.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.camp = models.create_campaign(self.conn, {
+            "name": "C", "status": "active", "quiet_start": "00:00", "quiet_end": "00:00"})
+        self.steps = [{"subject": "Hi {{first_name}}", "body": "one"},
+                      {"subject": "Re {{first_name}}", "body": "two", "wait_days": 3},
+                      {"subject": "Last", "body": "three", "wait_days": 2}]
+        models.set_steps(self.conn, self.camp, self.steps)
+        self.ann, self.ben = [models.upsert_contact(self.conn, {
+            "first_name": n, "email": f"{n.lower()}@x.example"}) for n in ("Ann", "Ben")]
+        models.generate_messages(self.conn, self.camp)
+
+    def approve(self, only=None):
+        items = [(p["contact_id"], p["step"], p["recipient"], p["key"])
+                 for p in models.followup_plan(self.conn, self.camp)
+                 if only is None or p["contact_id"] == only]
+        return models.approve_followups(self.conn, self.camp, items)
+
+    def first_sent(self):
+        self.conn.execute("UPDATE messages SET status='sent', sent_at='2026-12-24T11:00:00+00:00'")
+        self.conn.commit()
+
+    def due(self, now=None):
+        models.generate_due_followups(self.conn, self.camp, now or self.DUE)
+        return {m["contact_id"]: m for m in models.list_messages(self.conn)
+                if m["step_number"] == 2}
+
+    def test_plan_shows_every_later_email_with_its_text(self):
+        plan = [p for p in models.followup_plan(self.conn, self.camp) if p["contact_id"] == self.ann]
+        self.assertEqual([(p["step"], p["subject"], p["approved"], p["waiting_review"])
+                          for p in plan], [(2, "Re Ann", False, True), (3, "Last", False, True)])
+
+    def test_approved_followup_is_sent_when_due_and_not_before(self):
+        self.assertEqual(self.approve(self.ann), {"approved": 2, "changed": 0})
+        self.first_sent()
+        self.assertEqual(self.due(datetime(2026, 12, 27, 10, 59, tzinfo=timezone.utc)), {})
+        got = self.due()
+        self.assertEqual((got[self.ann]["status"], got[self.ann]["approved_recipient"]),
+                         ("approved", "ann@x.example"))
+        self.assertTrue(got[self.ann]["approved_at"])
+        self.assertEqual(got[self.ben]["status"], "pending_approval")   # never approved
+        sent = []
+        models.run_send_simulation(self.conn, self.camp,
+                                   send_fn=lambda to, *a, **k: sent.append(to))
+        self.assertEqual(sent, ["ann@x.example"])
+
+    def test_approval_alone_sends_nothing(self):
+        self.approve()
+        self.assertEqual(self.due(), {})
+        self.assertEqual({m["status"] for m in models.list_messages(self.conn)}, {"pending_approval"})
+
+    def test_changed_text_or_address_needs_approval_again(self):
+        self.approve()
+        self.first_sent()
+        models.set_steps(self.conn, self.camp, [self.steps[0], dict(self.steps[1], body="new"),
+                                                self.steps[2]])
+        self.assertEqual({p["approved"] for p in models.followup_plan(self.conn, self.camp)
+                          if p["step"] == 2}, {False})
+        self.assertEqual({m["status"] for m in self.due().values()}, {"pending_approval"})
+
+    def test_new_address_or_name_is_not_covered(self):
+        self.approve()
+        self.first_sent()
+        ann = models.get_contact(self.conn, self.ann)
+        models.upsert_contact(self.conn, {**ann, "email": "other@x.example"})
+        ben = models.get_contact(self.conn, self.ben)
+        models.upsert_contact(self.conn, {**ben, "first_name": "Benny"})
+        self.assertEqual({m["status"] for m in self.due().values()}, {"pending_approval"})
+
+    def test_reply_or_opt_out_stops_it(self):
+        self.approve()
+        self.first_sent()
+        self.conn.execute("UPDATE messages SET status='replied' WHERE contact_id=?", (self.ann,))
+        models.add_suppression(self.conn, email="ben@x.example", reason="opt_out")
+        self.assertEqual(self.due(), {})
+        self.assertEqual(models.followup_plan(self.conn, self.camp), [])
+
+    def test_what_was_not_on_screen_is_refused(self):
+        plan = models.followup_plan(self.conn, self.camp)[0]
+        for bad in ((plan["contact_id"], 2, plan["recipient"], "0" * 64),
+                    (plan["contact_id"], 2, "x@x.example", plan["key"]),
+                    (plan["contact_id"], 9, plan["recipient"], plan["key"]),
+                    (999, 2, plan["recipient"], plan["key"])):
+            self.assertEqual(models.approve_followups(self.conn, self.camp, [bad]),
+                             {"approved": 0, "changed": 1})
+
+    def test_undo_and_early_drafting_do_not_use_the_approval(self):
+        self.approve()
+        self.approve()      # twice is fine
+        self.first_sent()
+        # Drafting step 2 by hand must not release it before its wait is over.
+        models.generate_messages(self.conn, self.camp, [self.ann], step_number=2)
+        self.assertEqual(models.withdraw_followups(self.conn, self.camp), 4)
+        self.assertEqual({m["status"] for m in self.due().values()}, {"pending_approval"})
+
+    def test_completed_campaign_with_approved_followups_is_not_reopened(self):
+        self.approve(self.ann)
+        self.first_sent()
+        models.update_campaign(self.conn, self.camp, {"status": "completed"})
+        self.assertEqual(models.approved_followups_owed(
+            self.conn, models.get_campaign(self.conn, self.camp)), [[self.ann, 2]])
+        self.assertFalse(models.reopen_if_unfinished(self.conn, self.camp))
+
+
 class HistoryTest(unittest.TestCase):
     """History answers "when was this added and what happened to it"."""
 

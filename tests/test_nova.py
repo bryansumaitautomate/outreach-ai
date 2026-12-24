@@ -497,6 +497,21 @@ class NovaApprovalTest(NovaTestBase):
         self.decide(chat, "approve")
         self.assertEqual(status(), "active")
 
+    def test_activation_that_releases_approved_followups_needs_the_card(self):
+        self.draft()
+        self.request("PUT", f"/api/campaigns/{self.cid}", {"steps": [
+            {"subject": "1", "body": "b"}, {"subject": "2", "body": "b", "wait_days": 0}]})
+        self.db("UPDATE messages SET status='sent', sent_at='2026-01-01T00:00:00+00:00'")
+        on = {"type": "set_campaign_status", "campaign_id": self.cid, "status": "active"}
+        url = f"/api/campaigns/{self.cid}"
+        self.request("PUT", url, {"status": "paused"})
+        items = [{k: i[k] for k in ("contact_id", "step", "recipient", "key")}
+                 for i in self.get(url + "/followups")[1]["items"]]
+        self.assertEqual(self.post(url + "/followups/approve", {"items": items})[1]["approved"], 3)
+        chat = self.ok("activate Camp", on)
+        self.assertEqual(self.get(url)[1]["status"], "paused")
+        self.assertIn("3 approved emails", self.card(chat)["lines"][0])
+
     def test_failed_send_is_reported_and_retried_by_its_owner_only(self):
         self.draft()
         mid = self.get(f"/api/messages?campaign_id={self.cid}")[1]["messages"][0]["id"]

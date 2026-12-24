@@ -358,6 +358,17 @@ def _m21_events_entity_index(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_entity ON events(entity)")
 
 
+def _m22_followup_approvals(conn: sqlite3.Connection) -> None:
+    """Follow-ups approved together with the first email."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS followup_approvals ("
+        "campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE, "
+        "contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE, "
+        "step_number INTEGER NOT NULL, recipient TEXT NOT NULL, "
+        "text_hash TEXT NOT NULL, approved_at TEXT NOT NULL, "
+        "PRIMARY KEY (campaign_id, contact_id, step_number))")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -380,6 +391,7 @@ MIGRATIONS = [
     (19, "send_failures", _m19_send_failures),
     (20, "company_pin", _m20_company_pin),
     (21, "events.entity_index", _m21_events_entity_index),
+    (22, "followup_approvals", _m22_followup_approvals),
 ]
 
 

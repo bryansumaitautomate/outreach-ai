@@ -1420,6 +1420,25 @@ function followupWhen(at, status) {
   return !at ? "to come" : new Date(at) <= new Date() ? "due now" : "due " + fmtDate(at);
 }
 
+// The later emails one approval covers, with their exact words.
+function followupPreview(list) {
+  return list.map((f) => `<div class="w-email w-fu"><div class="hdr"><span class="k">Follow-up ${f.step - 1}</span>
+      <span class="v">${f.wait_days ? `${f.wait_days} day${f.wait_days === 1 ? "" : "s"} after the email before it` : "Right after the email before it"}, if there is no reply</span></div>
+    <div class="hdr"><span class="k">Subject</span><span class="v">${esc(f.subject)}</span></div>
+    <div class="msgbody">${esc(f.body)}</div></div>`).join("");
+}
+// Approves exactly the follow-ups shown. Any that changed since wait in Review instead.
+async function approveFollowups(cid, list) {
+  let approved = 0, changed = 0;
+  for (let i = 0; i < list.length; i += 500) {
+    const r = await api(`/api/campaigns/${cid}/followups/approve`, { timeout: 60000, body: {
+      items: list.slice(i, i + 500).map(({ contact_id, step, recipient, key }) => ({ contact_id, step, recipient, key })) } });
+    approved += r.approved; changed += r.changed;
+  }
+  return { approved, changed };
+}
+const NO_REPLIES_SEEN = `<strong>Outreach can’t see replies yet.</strong> Until you <a href="#/mailbox">connect an inbox for reading replies</a>, someone who answers can still get the follow-up. If they do answer, open the campaign and press <strong>They replied</strong>.`;
+
 // Compact per-campaign outcome chips for the list view. Shows what has
 // actually happened to this campaign's messages — sent / replied / bounced /
 // still needing review — skipping buckets that are zero. Failing emails are
@@ -1764,8 +1783,9 @@ function openNewCampaign(senders, domains) {
 NV.campaign = async (el, id) => {
   id = parseInt(id, 10);
   if (!id) { location.hash = "#/campaigns"; return; }
-  const [c, msgsR, listsR, sndR] = await Promise.all([
+  const [c, fuR, msgsR, listsR, sndR] = await Promise.all([
     api(`/api/campaigns/${id}`).catch(() => null),
+    api(`/api/campaigns/${id}/followups`).catch(() => ({ items: [], replies_seen: true })),
     api(`/api/messages?campaign_id=${id}`),
     api("/api/lists").catch(() => ({ lists: [] })),
     api("/api/senders").catch(() => ({ senders: [], domains: [] })),
@@ -1828,15 +1848,30 @@ NV.campaign = async (el, id) => {
   };
   // Who gets another email, and when: {contact_id: {step, due_at}}.
   const owed = c.status === "completed" ? {} : c.followups || {};
+  // Later emails for people whose first one is already approved or sent. The
+  // others are approved together with their first email, in Review.
+  const plan = c.status === "completed" ? [] : fuR.items.filter((f) => !f.waiting_review);
+  const planOk = plan.filter((f) => f.approved), planAsk = plan.filter((f) => !f.approved);
   const owedDates = Object.values(owed).map((f) => f.due_at).filter(Boolean).sort();
   const owedCount = Object.keys(owed).length;
   const owedCell = (k) => owed[k]
-    ? `<div class="w-why">Follow-up ${owed[k].step - 1} ${esc(followupWhen(owed[k].due_at, c.status))}</div>` : "";
+    ? `<div class="w-why">Follow-up ${owed[k].step - 1} ${esc(followupWhen(owed[k].due_at, c.status))}, ${
+      plan.some((f) => f.contact_id === +k && f.step === owed[k].step && f.approved) ? "approved" : "needs approval"}</div>` : "";
   const owedText = !owedCount ? "" : ` <strong>${followupCount(owedCount)}</strong> still to come${
     c.status !== "active" ? ", on hold until you activate the campaign."
       : !owedDates.length ? "."
-      : new Date(owedDates[0]) <= new Date() ? ". The next draft is due now and will appear in Review shortly."
-      : `. The next draft appears in Review on ${esc(fmtDate(owedDates[0], true))}.`} Each one needs your approval before it sends.`;
+      : new Date(owedDates[0]) <= new Date() ? ". The next one is due now."
+      : `. The next one is due ${esc(fmtDate(owedDates[0], true))}.`}`;
+  const followups = !plan.length ? "" : `
+    <div class="w-panel" id="cgFollow"><div class="w-panel-body w-actbar">
+      <div class="w-grow"><div class="w-li-main">${planAsk.length
+        ? `${followupCount(planAsk.length)} need${planAsk.length === 1 ? "s" : ""} your approval` : "Follow-ups are approved"}</div>
+        <div class="w-li-sub">${planOk.length ? `<strong>${planOk.length}</strong> approved. ${planOk.length === 1 ? "It sends" : "They send"} automatically when due, while the campaign is active, unless the person replies, bounces or unsubscribes. ` : ""}${
+          planAsk.length ? "Approve them now and they send automatically when due. Otherwise each one waits in Review." : ""}</div>
+        ${fuR.replies_seen ? "" : `<div class="w-li-sub w-fu-warn">${NO_REPLIES_SEEN}</div>`}</div>
+      ${planOk.length ? '<button class="btn sm" id="cgFuUndo">Undo approval</button>' : ""}
+      ${planAsk.length ? '<button class="btn primary" id="cgFuApprove">Review follow-ups</button>' : ""}
+    </div></div>`;
   const RANK = { replied: 6, bounced: 5, sent: 4, scheduled: 3, approved: 2, pending_approval: 1 };
   const byContact = {};
   msgs.forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
@@ -1854,7 +1889,8 @@ NV.campaign = async (el, id) => {
         <td>${esc(lead.company_name || "—")}</td>
         <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
         <td>${issueCell(list) || msgChip(best.status)}${owedCell(k)}</td>
-        <td class="w-cell-actions">${list.some((x) => x.issue?.state === "failed")
+        <td class="w-cell-actions">${owed[k] && !fuR.replies_seen
+          ? `<button class="btn sm" data-replied="${list.filter((x) => x.status === "sent").sort((a, b) => b.step_number - a.step_number)[0].id}">They replied</button> ` : ""}${list.some((x) => x.issue?.state === "failed")
           ? `<button class="btn sm" data-retry="${list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join()}">Retry</button> ` : ""}${list.filter((x) => x.issue?.reapprove).slice(0, 1).map((x) =>
           `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}${list.filter((x) => x.issue?.state === "unconfirmed").slice(0, 1).map((x) =>
           `<button class="btn sm" data-was-sent="${x.id}">It was sent</button> <button class="btn sm" data-send-again="${x.id}">Send again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button></td></tr>`;
@@ -1939,6 +1975,7 @@ NV.campaign = async (el, id) => {
     <div class="w-panel"><div class="w-steps">
       ${step(0, "Create drafts")}${step(1, "Review & approve")}${step(2, "Results")}</div></div>
     ${total || isActive ? activation : ""}
+    ${followups}
 
     <div class="w-sec"><h2>Sequence</h2>
       <div class="w-panel"><div class="w-panel-body" id="cgSeq"></div></div></div>
@@ -2081,7 +2118,7 @@ NV.campaign = async (el, id) => {
         <button class="btn primary sm" id="seqSave">Save sequence</button>
         <span class="w-faint">Tokens: {{first_name}} {{company}} {{sender_name}} …</span>
       </div>
-      <p class="w-hint">Follow-ups are drafted <strong>automatically</strong> once the previous step has been sent and the wait has passed — only for people who haven’t replied or bounced. They still wait in Review before any live send.</p>`;
+      <p class="w-hint">Follow-ups are drafted <strong>automatically</strong> once the previous step has been sent and the wait has passed — only for people who haven’t replied or bounced. Approving someone’s first email also approves the follow-ups shown with it. Changing a follow-up here means it needs your approval again.</p>`;
     $("#seqAdd").addEventListener("click", () => {
       seqSyncFromDom();
       seq.push({ step_number: seq.length + 1, wait_days: 3,
@@ -2171,6 +2208,41 @@ NV.campaign = async (el, id) => {
     });
   };
   wireHistory(el, `/api/campaigns/${id}`);
+  if ($("#cgFuApprove")) $("#cgFuApprove").addEventListener("click", () => {
+    const people = {};
+    planAsk.forEach((f) => { (people[f.contact_id] = people[f.contact_id] || []).push(f); });
+    openModal("Approve follow-ups", `
+      <p class="w-hint">These send automatically when due, unless the person replies, bounces or unsubscribes. If you change the sequence later, changed ones wait in Review.</p>
+      ${fuR.replies_seen ? "" : `<div class="w-note warn"><div>${NO_REPLIES_SEEN}</div></div>`}
+      <div class="nova-rv">${Object.entries(people).map(([k, l]) => `<label class="nova-rv-item">
+        <input type="checkbox" data-k="${k}" checked><span><span class="nova-rv-to">To ${l[0].name ? `<strong>${esc(l[0].name)}</strong> ` : ""}&lt;${esc(l[0].recipient)}&gt;</span>${followupPreview(l)}</span></label>`).join("")}</div>
+      <div class="modal-actions"><button class="btn" id="fuCancel">Cancel</button>
+        <button class="btn primary" id="fuOk"></button></div>`);
+    const boxes = $$("#modalBody [data-k]");
+    const chosen = () => boxes.filter((b) => b.checked).flatMap((b) => people[b.dataset.k]);
+    const count = () => { const n = chosen().length; $("#fuOk").textContent = `Approve ${followupCount(n)}`; $("#fuOk").disabled = !n; };
+    boxes.forEach((b) => b.addEventListener("change", count)); count();
+    $("#fuCancel").addEventListener("click", closeModal);
+    $("#fuOk").addEventListener("click", async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const r = await approveFollowups(id, chosen());
+        toast(`${followupCount(r.approved)} approved` + (r.changed ? `. ${r.changed} changed, so please check again.` : ""), r.changed ? "warn" : "ok");
+        closeModal(); navigate();
+      } catch (err) { toast(err.message, "bad"); count(); }
+    });
+  });
+  if ($("#cgFuUndo")) $("#cgFuUndo").addEventListener("click", async () => {
+    if (!(await confirmDialog("Undo the approval? Follow-ups that haven’t been written yet will wait in Review when they come due.",
+      { title: "Undo approval", confirmLabel: "Undo approval" }))) return;
+    try { await api(`/api/campaigns/${id}/followups`, { method: "DELETE" }); toast("Follow-ups will wait for your approval", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); }
+  });
+  $$("[data-replied]", el).forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await api(`/api/messages/${b.dataset.replied}/replied`, { body: {} }); toast("Marked as replied. No more follow-ups to this person.", "ok"); navigate(); }
+    catch (e) { toast(e.message, "bad"); b.disabled = false; }
+  }));
   $("#cgEdit").addEventListener("click", openEdit);
   if ($("#cgSetFrom")) $("#cgSetFrom").addEventListener("click", openEdit);
   if ($("#cgTzFix")) $("#cgTzFix").addEventListener("click", (e) => { e.preventDefault(); openEdit(); });
@@ -2256,6 +2328,17 @@ NV.review = async (el) => {
   const skipped = skR.messages || [];
   const campMap = {};
   (cR.campaigns || []).forEach((c) => { campMap[c.id] = c; });
+  // Approving an email also approves its follow-ups, so they are shown with it.
+  // If they can't be loaded they are not shown, and not approved either.
+  const later = {};                 // "campaign:contact" -> its follow-ups
+  let repliesSeen = true;
+  await inBatches([...new Set(msgs.map((m) => m.campaign_id))].filter((id) => campMap[id]?.step_count > 1), 4, async (id) => {
+    try {
+      const r = await api(`/api/campaigns/${id}/followups`, { timeout: 30000 });
+      r.items.forEach((f) => { (later[`${id}:${f.contact_id}`] = later[`${id}:${f.contact_id}`] || []).push(f); repliesSeen = repliesSeen && r.replies_seen; });
+    } catch { /* they will wait in Review when due */ }
+  });
+  const laterFor = (m) => later[`${m.campaign_id}:${m.contact_id}`] || [];
   // Campaigns waiting here whose From address has no way to send.
   const stuck = [...new Set(msgs.map((m) => m.campaign_id))].map((id) => campMap[id])
     .filter((c) => c && !fromReady(sndR.senders, sndR.domains, c.from_email));
@@ -2289,7 +2372,7 @@ NV.review = async (el) => {
           <input type="checkbox" class="w-ck rv-ck" checked onclick="event.stopPropagation()" aria-label="Select the draft to ${esc(name)}">
           <svg viewBox="0 0 24 24" class="ic chev" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
           <span class="w-grow"><span class="w-li-main">${esc(name)}</span>${m.company_name ? ` <span class="w-faint">· ${esc(m.company_name)}</span>` : ""}
-            <div class="w-li-sub">${esc(m.subject || "(no subject)")}</div></span>
+            <div class="w-li-sub">${esc(m.subject || "(no subject)")}${laterFor(m).length ? ` <span class="w-faint">+ ${followupCount(laterFor(m).length)}</span>` : ""}</div></span>
           <span class="w-li-sub">${esc(to)}</span>
         </div>
         <div class="w-draft-body"><div><div class="w-email">
@@ -2297,7 +2380,7 @@ NV.review = async (el) => {
           <div class="hdr"><span class="k">To</span><span class="v">${esc(to || "(no email on contact)")}</span></div>
           <div class="hdr"><span class="k">Subject</span><span class="v">${esc(m.subject || "")}</span></div>
           <div class="msgbody">${esc(m.body || "")}</div>
-        </div>
+        </div>${followupPreview(laterFor(m))}
         <div class="w-row" style="gap:8px;justify-content:flex-end;padding:10px 0 4px">
           <button class="btn sm" data-rv="reject" data-mid="${m.id}">Reject</button>${delBtn(m)}
         </div></div></div>
@@ -2340,6 +2423,8 @@ NV.review = async (el) => {
         <button class="btn primary" id="rvApprove">Approve <span id="rvN">${msgs.length}</span> selected</button>
       </div>
       ${senderLine}
+      ${Object.keys(later).length ? `<div class="w-li-sub">Approving an email also approves its follow-ups. Open an email to read them. They send automatically when due, unless the person replies, bounces or unsubscribes.</div>
+        ${repliesSeen ? "" : `<div class="w-li-sub w-fu-warn">${NO_REPLIES_SEEN}</div>`}` : ""}
       <div class="w-note" id="rvResult" hidden style="margin-top:14px"></div>
     </div></div>
     ${groupHtml}`;
@@ -2448,10 +2533,22 @@ NV.review = async (el) => {
     });
     const approved = settled.filter((s) => s.ok).length;
     const failed = settled.filter((s) => !s.ok);
+    // Then the follow-ups that were on screen with each approved email.
+    const okIds = new Set(settled.filter((s) => s.ok).map((s) => s.id)), perCampaign = {};
+    msgs.filter((m) => okIds.has(m.id)).forEach((m) => {
+      (perCampaign[m.campaign_id] = perCampaign[m.campaign_id] || []).push(...laterFor(m)); });
+    let fuOk = 0, fuLeft = 0;
+    for (const [cid, list] of Object.entries(perCampaign)) {
+      if (!list.length) continue;
+      try { const r = await approveFollowups(cid, list); fuOk += r.approved; fuLeft += r.changed; }
+      catch { fuLeft += list.length; }
+    }
 
     const box = $("#rvResult"); box.hidden = false;
     const lines = [];
     if (approved) lines.push(`<strong>${approved}</strong> approved. They’ll send automatically once their campaign is <a href="#/campaigns">Active</a> and the sending worker runs.`);
+    if (fuOk) lines.push(`${followupCount(fuOk)} approved too.`);
+    if (fuLeft) lines.push(`${followupCount(fuLeft)} couldn’t be approved now and will wait here when due.`);
     if (failed.length) lines.push(`<strong>${failed.length}</strong> couldn’t be approved: ` +
       failed.map((s) => `${esc(nameById[s.id] || ("#" + s.id))} (${esc(s.err || "try again")})`).join(", ") + ".");
     box.className = "w-note " + (approved ? "ok" : "warn");

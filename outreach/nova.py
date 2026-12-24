@@ -530,8 +530,9 @@ def _outcome(a, done):
 # ---- proposals --------------------------------------------------------------
 
 def _waiting(conn, campaign_id):
-    """Approved mail that activating the campaign would let out."""
-    return [list(r) for r in conn.execute(
+    """Approved mail, follow-ups included, that activating the campaign would let out."""
+    followups = models.approved_followups_owed(conn, models.get_campaign(conn, campaign_id))
+    return [["followup", *f] for f in followups] + [list(r) for r in conn.execute(
         "SELECT m.id,m.revision,m.approved_recipient FROM messages m WHERE m.campaign_id=? "
         "AND m.status IN ('approved','scheduled') ORDER BY m.id", (campaign_id,)).fetchall()]
 
@@ -696,6 +697,7 @@ def proposal_review(conn, user_id, proposal_id):
             continue
         out["items"].append({
             "id": mid, "revision": revision, "recipient": recipient,
+            "contact_id": m["contact_id"], "campaign_id": m["campaign_id"],
             "name": f"{m.get('first_name') or ''} {m.get('last_name') or ''}".strip(),
             "subject": m["subject"], "body": m["body"]})
     return out

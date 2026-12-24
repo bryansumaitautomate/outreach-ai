@@ -78,6 +78,12 @@ def default_sender(conn, owner: str) -> dict | None:
     return None
 
 
+def replies_seen(conn, owner: str | None) -> bool:
+    """Whether any of this owner's inboxes is read for replies. Without one,
+    the app can't know that somebody answered."""
+    return any(o == owner for o, _ in verified_imap_boxes(conn))
+
+
 def verified_imap_boxes(conn) -> list[tuple[str, int]]:
     """(owner_email, id) for every active mailbox with IMAP verified, across
     all members — used by the scheduled worker to poll replies/bounces."""

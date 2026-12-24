@@ -130,6 +130,10 @@ def build(conn, kind: str, record_id: int) -> dict | None:
             entries.append((e["created_at"], "Edited", ", ".join(e["meta"].get("fields", [])), ""))
         elif e["type"] == "campaign_status":
             entries.append((e["created_at"], _STATUS.get(e["meta"].get("to"), "Status changed"), "", ""))
+        elif e["type"] == "followups_approved":
+            entries.append((e["created_at"], "Follow-ups approved", "", ""))
+        elif e["type"] == "followups_withdrawn":
+            entries.append((e["created_at"], "Follow-up approvals withdrawn", "", ""))
         elif e["type"] == "message_deleted":
             entries.append((e["created_at"], "Draft deleted", "", ""))
     msgs = _messages(conn, kind, record_id)

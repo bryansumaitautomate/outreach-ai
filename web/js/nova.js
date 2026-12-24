@@ -355,14 +355,25 @@ async function openNovaSendReview(pid) {
     $("#nrClose").onclick = closeModal;
     return;
   }
+  // Sending an email also approves the follow-ups shown under it.
+  const cid = p.items[0].campaign_id, later = {};
+  let seen = true;
+  try {
+    const r = await api(`/api/campaigns/${cid}/followups`);
+    r.items.forEach((f) => { (later[f.contact_id] = later[f.contact_id] || []).push(f); });
+    seen = r.replies_seen;
+  } catch { /* not shown, so not approved: they wait in Review when due */ }
+  const any = p.items.some((it) => later[it.contact_id]);
   openModal(p.title.replace(/\?$/, ""), `
+    ${any ? `<p class="w-hint">This also approves the follow-ups shown under each email. They send automatically when due, unless the person replies, bounces or unsubscribes.</p>
+      ${seen ? "" : `<div class="w-note warn"><div>${NO_REPLIES_SEEN}</div></div>`}` : ""}
     ${p.lines.map((l) => `<p class="w-hint">${esc(l)}</p>`).join("")}
     ${p.changed ? `<p class="w-note warn">${p.changed} changed since Nova prepared this and won't be sent.</p>` : ""}
     <label class="nova-rv-all"><input type="checkbox" id="nrAll" checked> Select all</label>
     <div class="nova-rv">${p.items.map((it, i) => `<label class="nova-rv-item">
       <input type="checkbox" data-i="${i}" checked>
       <span><span class="nova-rv-to">To ${it.name ? `<strong>${esc(it.name)}</strong> ` : ""}&lt;${esc(it.recipient)}&gt;</span>
-        <strong>${esc(it.subject || "(no subject)")}</strong><span class="nova-rv-body">${esc(it.body)}</span></span></label>`).join("")}</div>
+        <strong>${esc(it.subject || "(no subject)")}</strong><span class="nova-rv-body">${esc(it.body)}</span>${followupPreview(later[it.contact_id] || [])}</span></label>`).join("")}</div>
     <div class="modal-actions"><button class="btn" id="nrClose">Back</button>
       <button class="btn primary" id="nrSend"></button></div>`);
   const boxes = $$(".nova-rv input"), go = $("#nrSend");
@@ -375,10 +386,14 @@ async function openNovaSendReview(pid) {
   boxes.forEach((b) => { b.onchange = count; });
   $("#nrAll").onchange = (e) => { boxes.forEach((b) => { b.checked = e.target.checked; }); count(); };
   $("#nrClose").onclick = closeModal;
-  go.onclick = () => {
+  go.onclick = async () => {
     if (NovaChat.state.flight) return toast("Wait for Nova to finish first.");
-    const items = boxes.filter((b) => b.checked).map((b) => p.items[b.dataset.i])
-      .map(({ id, revision, recipient }) => ({ id, revision, recipient }));
+    const chosen = boxes.filter((b) => b.checked).map((b) => p.items[b.dataset.i]);
+    const items = chosen.map(({ id, revision, recipient }) => ({ id, revision, recipient }));
+    const extra = chosen.flatMap((it) => later[it.contact_id] || []);
+    go.disabled = true;
+    if (extra.length) await approveFollowups(cid, extra).catch(() =>
+      toast("The follow-ups couldn’t be approved. They will wait in Review when due.", "warn"));
     closeModal();
     NovaChat.decide(pid, "approve", items);
   };
@@ -510,6 +525,14 @@ const novaComposer = (send) => `
   <div class="nova-under"><div class="nova-models" hidden></div><span data-left aria-live="polite"></span></div>`;
 const NOVA_SEND = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
 
+// Past chats, newest first, for the full page and the widget.
+function novaThreadsHtml(S, query) {
+  const q = query.trim().toLowerCase();
+  return S.threads.filter((t) => t.title.toLowerCase().includes(q)).map((t) =>
+    `<button type="button" data-thread="${t.id}" aria-current="${t.id === S.chat?.id}" title="${esc(t.title)}">${esc(t.title)}</button>`)
+    .join("") || (q ? "No matches" : "Your chats will appear here.");
+}
+
 /* ---- full page ---- */
 
 NV.assistant = async (el) => {
@@ -547,10 +570,7 @@ NV.assistant = async (el) => {
   };
   historyOpen(!small());
   const paintList = () => {
-    const S = NovaChat.state, q = search.value.trim().toLowerCase();
-    find("#novaList").innerHTML = S.threads.filter((t) => t.title.toLowerCase().includes(q)).map((t) =>
-      `<button type="button" data-thread="${t.id}" aria-current="${t.id === S.chat?.id}" title="${esc(t.title)}">${esc(t.title)}</button>`)
-      .join("") || (q ? "No matches" : "Your chats will appear here.");
+    find("#novaList").innerHTML = novaThreadsHtml(NovaChat.state, search.value);
   };
   const { input } = novaView(shell, { botSize: 120, onPaint(S) {
     find("#novaTitle").textContent = S.chat?.title || "New chat";
@@ -624,11 +644,16 @@ NV.assistant = async (el) => {
       <section class="nova-widget-panel" id="novaWPanel" hidden aria-label="Nova chat">
         <header class="nova-whead">${window.NovaFur.html(40, "nova-whead-bot")}
           <span class="nova-whead-txt"><strong>Nova</strong><span data-title></span></span>
+          <button class="nova-wicon" id="novaWHistory" type="button" title="Past chats" aria-label="Past chats" aria-expanded="false" aria-controls="novaWHist">
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg></button>
           <button class="nova-wicon" id="novaWNew" type="button" title="New chat" aria-label="New chat">＋</button>
           <button class="btn sm" id="novaWMemory" type="button">Memory</button>
           <a class="nova-wicon" href="#/assistant" id="novaWFull" title="Open this chat in full view" aria-label="Open this chat in full view">
             <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></a>
-          <button class="nova-wicon" id="novaWClose" type="button" aria-label="Close">${wic("x")}</button></header>
+          <button class="nova-wicon" id="novaWClose" type="button" aria-label="Close">${wic("x")}</button>
+          <div class="nova-whist" id="novaWHist" hidden>
+            <input type="search" placeholder="Search chats" aria-label="Search chat titles">
+            <div class="nova-whist-list"></div></div></header>
         <div class="nova-wstream" data-stream tabindex="0" role="region" aria-label="Conversation"></div>
         <div class="nova-sr" data-status role="status"></div>
         ${novaComposer(NOVA_SEND)}</section>`;
@@ -640,9 +665,33 @@ NV.assistant = async (el) => {
     phone.setAttribute("aria-controls", "novaWPanel");
     document.querySelector(".topbar .brand")?.after(phone);
 
+    // Past chats drop down over the conversation; picking one switches to it.
+    const hist = $w("#novaWHist"), find = $w("#novaWHist input"), histBtn = $w("#novaWHistory");
+    const paintHist = () => {
+      if (!hist.hidden) $w(".nova-whist-list").innerHTML = novaThreadsHtml(NovaChat.state, find.value);
+    };
+    const history = (open) => {
+      hist.hidden = !open;
+      histBtn.setAttribute("aria-expanded", String(open));
+      if (open) { find.value = ""; paintHist(); find.focus(); }
+    };
+    histBtn.onclick = () => history(hist.hidden);
+    find.oninput = paintHist;
+    hist.onclick = async (e) => {
+      const b = e.target.closest("[data-thread]");
+      if (!b) return;
+      history(false);
+      await NovaChat.open(Number(b.dataset.thread));
+      if (!panel.hidden) input.focus();
+    };
+    panel.addEventListener("click", (e) => {
+      if (!hist.hidden && !hist.contains(e.target) && !histBtn.contains(e.target)) history(false);
+    });
+
     const toggle = (open = panel.hidden) => {
       const had = panel.contains(document.activeElement);
       panel.hidden = !open;
+      if (!open) history(false);
       w.classList.toggle("open", open);
       for (const b of [phone, fab]) b.setAttribute("aria-expanded", String(open));
       if (open) { refreshNovaModels(); NovaChat.load(); setTimeout(() => input.focus(), 60);
@@ -651,6 +700,7 @@ NV.assistant = async (el) => {
     };
     const { input } = novaView(panel, { botSize: 72, onLeave: () => toggle(false), onPaint(S) {
       $w("[data-title]").textContent = S.chat?.title || "New chat";
+      paintHist();
     } });
     toggle(false);
     phone.onclick = fab.onclick = () => toggle();
@@ -658,7 +708,10 @@ NV.assistant = async (el) => {
     $w("#novaWFull").onclick = () => toggle(false);
     $w("#novaWNew").onclick = () => { NovaChat.open(null); input.focus(); };
     $w("#novaWMemory").onclick = () => { toggle(false); openNovaMemory(); };
-    panel.addEventListener("keydown", (e) => { if (e.key === "Escape") toggle(false); });
+    panel.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (hist.hidden) toggle(false); else { history(false); histBtn.focus(); }
+    });
 
     const route = () => {       // redundant on the full page
       const full = location.hash.startsWith("#/assistant");

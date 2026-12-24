@@ -1534,6 +1534,22 @@ body[data-ui="new"] .w-person:hover { background: var(--w-hover); }
 body[data-ui="new"] .w-place-many { display: grid; justify-items: start; gap: 5px; }
 body[data-ui="new"] .w-place-many .w-place-use { text-align: left; }
 
+/* Past chats in the small chat window */
+body[data-ui="new"] .nova-whead { position: relative; }
+body[data-ui="new"] .nova-whist { position: absolute; z-index: 3; top: 100%; left: 0; right: 0; display: grid; gap: 8px; padding: 12px; background: var(--w-surface); border-bottom: 1px solid var(--w-line); box-shadow: 0 14px 24px rgba(0,0,0,.18); }
+body[data-ui="new"] .nova-whist[hidden] { display: none; }
+body[data-ui="new"] .nova-whist-list { display: flex; flex-direction: column; gap: 2px; max-height: min(340px, 45dvh); overflow-y: auto; font-size: 13.5px; color: var(--w-ink-2); }
+body[data-ui="new"] .nova-whist-list button { flex: none; min-width: 0; padding: 10px 12px; border: 0; border-radius: var(--w-radius-sm); background: none; color: var(--w-ink); font: inherit; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+body[data-ui="new"] .nova-whist input { width: 100%; padding: 9px 12px; border: 1px solid var(--w-line); border-radius: var(--w-radius-sm); background: var(--w-surface); color: var(--w-ink); font: inherit; font-size: 13.5px; }
+body[data-ui="new"] .nova-whist-list button:hover { background: var(--w-hover); }
+body[data-ui="new"] .nova-whist-list button[aria-current="true"] { background: var(--w-accent-soft); color: var(--w-accent); font-weight: 600; }
+@media (max-width: 400px) { body[data-ui="new"] .nova-whead-bot { display: none; } }
+
+/* Follow-ups approved together with the email above them */
+body[data-ui="new"] .w-email.w-fu { margin-top: 10px; margin-left: 16px; }
+body[data-ui="new"] .w-email.w-fu .hdr .k { width: 78px; }
+body[data-ui="new"] .w-fu-warn { margin-top: 6px; color: var(--w-warn); }
+
 /* When it was added, and what happened since */
 body[data-ui="new"] .w-table td.w-date { white-space: nowrap; color: var(--w-ink-2); }
 body[data-ui="new"] #co_people { max-height: 300px; overflow-y: auto; }

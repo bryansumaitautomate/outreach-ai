@@ -430,3 +430,16 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS send_attempts INTEGER NOT NULL DEF
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_problem TEXT;
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
 ALTER TABLE companies ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION;
+
+-- Follow-ups approved ahead of time, together with the email before them. Bound
+-- to one person, one address and the hash of the exact text shown. When the
+-- step comes due it is sent only if all three still match.
+CREATE TABLE IF NOT EXISTS followup_approvals (
+    campaign_id BIGINT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    contact_id  BIGINT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    step_number INTEGER NOT NULL,
+    recipient   TEXT NOT NULL,
+    text_hash   TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, contact_id, step_number)
+);

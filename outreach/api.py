@@ -457,6 +457,38 @@ def campaign_get(conn, params, body, campaign_id: int):
     return 200, c
 
 
+def campaign_followups(conn, params, body, campaign_id: int):
+    """The exact later emails for everyone in the campaign (see followup_plan)."""
+    from . import mailboxes
+    camp = models.get_campaign(conn, campaign_id)
+    if not camp:
+        raise ApiError(404, "campaign not found")
+    return 200, {"items": models.followup_plan(conn, campaign_id),
+                 "replies_seen": mailboxes.replies_seen(conn, camp.get("owner_email"))}
+
+
+def campaign_followups_approve(conn, params, body, campaign_id: int):
+    if not models.get_campaign(conn, campaign_id):
+        raise ApiError(404, "campaign not found")
+    raw = body.get("items")
+    if not isinstance(raw, list) or not raw or len(raw) > 5000:
+        raise ApiError(400, "'items' must be a list of 1 to 5000 follow-ups")
+    items = []
+    for i in raw:
+        if not (isinstance(i, dict) and type(i.get("contact_id")) is int
+                and type(i.get("step")) is int and isinstance(i.get("recipient"), str)
+                and isinstance(i.get("key"), str)):
+            raise ApiError(400, "each follow-up needs contact_id, step, recipient and key")
+        items.append((i["contact_id"], i["step"], i["recipient"], i["key"]))
+    return 200, models.approve_followups(conn, campaign_id, items)
+
+
+def campaign_followups_withdraw(conn, params, body, campaign_id: int):
+    if not models.get_campaign(conn, campaign_id):
+        raise ApiError(404, "campaign not found")
+    return 200, {"withdrawn": models.withdraw_followups(conn, campaign_id)}
+
+
 def campaign_preview(conn, params, body, campaign_id: int):
     """Read-only render of the offer a contact would receive (no draft)."""
     cid_raw = params.get("contact_id")
@@ -1689,6 +1721,7 @@ def _message_action(conn, message_id: int, action: str, body: dict):
             models.restore_message(conn, message_id)
         elif action == "replied":
             models.mark_replied(conn, message_id)
+            models.stop_followups_for_message(conn, message_id)
         elif action == "bounced":
             models.record_bounce(conn, message_id)
         elif action == "schedule":
