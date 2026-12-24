@@ -1271,6 +1271,28 @@ class CompanyEnrichEndpointTest(ServerTestBase):
         self.assertEqual(status, 200, c)
         return c["id"]
 
+    def test_company_edit_reports_a_duplicate_and_keeps_other_fields(self):
+        a = self.post("/api/companies", {"name": "Twin", "domain": "twin.example"})[1]["id"]
+        b = self.post("/api/companies", {"name": "Solo", "industry": "dentist"})[1]["id"]
+        put = lambda body: self.request("PUT", f"/api/companies/{b}", body)[:2]
+        self.assertEqual(put({"domain": "solo.example", "website": "https://solo.example"})[0], 200)
+        got = self.get(f"/api/companies/{b}")[1]
+        self.assertEqual((got["domain"], got["industry"]), ("solo.example", "dentist"))
+        status, body = put({"name": "Twin", "domain": "twin.example"})
+        self.assertEqual(status, 409, body)
+        self.assertIn("already have", body["error"])
+        self.assertEqual(self.get(f"/api/companies/{a}")[1]["name"], "Twin")
+
+    def test_contact_joins_its_company_and_leaves_with_it(self):
+        cid = self.post("/api/companies", {"name": "Joinery"})[1]["id"]
+        new = {"first_name": "Al", "email": "al@joinery.example"}
+        self.assertEqual(self.post("/api/contacts", dict(new, company_id=99999))[0], 404)
+        ct = self.post("/api/contacts", dict(new, company_id=cid))[1]["id"]
+        row = next(c for c in self.get("/api/companies")[1]["companies"] if c["id"] == cid)
+        self.assertEqual(row["contact_count"], 1)
+        self.request("DELETE", f"/api/companies/{cid}")
+        self.assertNotIn(ct, [c["id"] for c in self.get("/api/contacts")[1]["contacts"]])
+
     def _mock_fetch(self):
         from outreach import enrich
         pages = {"https://enrichco.example/team": self.TEAM_HTML}

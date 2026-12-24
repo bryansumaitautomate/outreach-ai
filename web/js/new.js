@@ -2611,12 +2611,13 @@ function openAddToList(ids, lists) {
 function openAddContact() { openContactForm(); }
 
 // Add or edit a contact. With a contact, it's edit mode (PUT + a Delete
-// option); without, it's add mode (POST, then land on All contacts).
-function openContactForm(contact) {
+// option); without, it's add mode (POST, then land on All contacts). Given a
+// `company`, the new contact is added to it and the page stays where it is.
+function openContactForm(contact, company) {
   const editing = !!(contact && contact.id);
   const c = contact || {};
   const v = (x) => esc(x || "");
-  openModal(editing ? "Edit contact" : "Add contact", `
+  openModal(editing ? "Edit contact" : company ? `Add contact — ${company.name}` : "Add contact", `
     <div class="w-grid2">
       <div class="w-field"><label class="w-label">First name</label><input type="text" id="ac_first" value="${v(c.first_name)}"></div>
       <div class="w-field"><label class="w-label">Last name</label><input type="text" id="ac_last" value="${v(c.last_name)}"></div>
@@ -2649,12 +2650,76 @@ function openContactForm(contact) {
         await api(`/api/contacts/${c.id}`, { method: "PUT", body });
         closeModal(); toast("Contact updated", "ok"); navigate();
       } else {
+        if (company) body.company_id = company.id;
         await api("/api/contacts", { body });
-        closeModal(); toast("Contact added", "ok");
+        closeModal(); toast(company ? `Contact added to ${company.name}` : "Contact added", "ok");
+        if (company) return navigate();
         // Land on All contacts (the default Contacts view) so it's visible.
         if (location.hash === "#/contacts" || location.hash === "#/contact") navigate();
         else location.hash = "#/contacts";
       }
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+// "https://www.acme.com/about" -> "acme.com"; "" when it isn't a web address.
+function siteDomain(v) {
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(v) ? v : "https://" + v);
+    const host = u.hostname.replace(/^www\./, "");
+    return /^https?:$/.test(u.protocol) && /^([a-z0-9-]+\.)+[a-z][a-z0-9-]+$/.test(host) ? host : "";
+  } catch (e) { return ""; }
+}
+const SOCIAL_SITES = /(^|\.)(facebook|fb|instagram|linkedin|twitter|x|tiktok|youtube|linktr)\.(com|ee|me)$/;
+
+// Add or edit a company. `rows` is the loaded list, to catch duplicates.
+function openCompanyForm(company, rows) {
+  const c = company || {}, editing = !!c.id;
+  const v = (x) => esc(x || "");
+  const site = c.website || c.domain || "";
+  openModal(editing ? "Edit company" : "Add company", `
+    <div class="w-field"><label class="w-label" for="co_name">Company name</label><input type="text" id="co_name" maxlength="200" value="${v(c.name)}"></div>
+    <div class="w-field"><label class="w-label" for="co_site">Website or domain</label><input type="text" id="co_site" maxlength="300" placeholder="e.g. acme.com" value="${v(site)}">
+      <div class="w-hint">Find contacts reads this site to look for people and emails.</div></div>
+    <div class="w-grid2">
+      <div class="w-field"><label class="w-label" for="co_ind">Industry</label><input type="text" id="co_ind" maxlength="100" value="${v(c.industry)}"></div>
+      <div class="w-field"><label class="w-label" for="co_loc">Location</label><input type="text" id="co_loc" maxlength="200" value="${v(c.location)}"></div>
+    </div>
+    <div class="modal-actions">
+      ${editing ? '<button class="btn ghost danger" id="co_delete" style="margin-right:auto">Delete</button>' : ""}
+      <button class="btn" id="co_cancel">Cancel</button>
+      <button class="btn primary" id="co_save">${editing ? "Save changes" : "Add company"}</button></div>`);
+  $("#co_cancel").addEventListener("click", closeModal);
+
+  if (editing) $("#co_delete").addEventListener("click", async () => {
+    // Its contacts go with it, and so do their drafts and history.
+    const n = c.contact_count || 0;
+    const what = n ? ` This also deletes its ${n} contact${n === 1 ? "" : "s"}, with their drafts and email history.` : "";
+    if (!(await confirmDialog(`Delete ${c.name}?${what} This can't be undone.`,
+      { title: "Delete company", confirmLabel: "Delete", danger: true }))) return;
+    try {
+      await api(`/api/companies/${c.id}`, { method: "DELETE" });
+      closeModal(); toast("Company deleted", "ok"); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+
+  $("#co_save").addEventListener("click", async () => {
+    const name = $("#co_name").value.trim(), typed = $("#co_site").value.trim();
+    if (!name) return toast("A company name is required", "bad");
+    const body = { name, industry: $("#co_ind").value.trim() || null, location: $("#co_loc").value.trim() || null };
+    if (!editing || typed !== site) {
+      const domain = typed ? siteDomain(typed) : null;
+      if (domain === "") return toast("That doesn't look like a web address. Try something like acme.com", "bad");
+      if (domain && SOCIAL_SITES.test(domain)) return toast("Use the company's own website. Social pages can't be read for contacts", "bad");
+      Object.assign(body, { domain, website: typed || null });
+    }
+    const domain = "domain" in body ? body.domain : c.domain;
+    if (rows.some((r) => r.id !== c.id && r.name.toLowerCase() === name.toLowerCase() && (r.domain || "") === (domain || "")))
+      return toast("You already have a company with that name and website", "bad");
+    try {
+      if (editing) await api(`/api/companies/${c.id}`, { method: "PUT", body });
+      else await api("/api/companies", { body });
+      closeModal(); toast(editing ? "Company updated" : "Company added", "ok"); navigate();
     } catch (e) { toast(e.message, "bad"); }
   });
 }
@@ -2666,7 +2731,8 @@ NV.companies = async (el) => {
   const data = await api("/api/companies").catch(() => ({ companies: [] }));
   const rows = data.companies || [];
   const head = `<div class="w-row"><div class="w-grow">${wHead("Companies", "Organizations in your workspace. Pull contacts from a company’s website.")}</div>
-    <a class="btn" href="#/prospect">Find companies</a></div>`;
+    <a class="btn" href="#/prospect">Find companies</a>
+    <button class="btn primary" id="coNew">Add company</button></div>`;
   let body;
   if (!rows.length) {
     body = `<div class="w-panel">${emptyState("building", "No companies yet",
@@ -2676,15 +2742,26 @@ NV.companies = async (el) => {
     const trs = rows.map((c) => `
       <tr data-co="${c.id}"><td><span class="w-li-main">${esc(c.name)}</span>
         ${c.domain ? `<div class="w-li-sub" style="font-family:var(--w-mono)">${esc(c.domain)}</div>` : ""}</td>
-        <td>${esc(c.industry || "—")}</td><td>${esc(c.location || "—")}</td>
-        <td><button class="btn sm" data-enrich="${c.id}" data-name="${esc(c.name)}" ${c.domain || c.website ? "" : "disabled title='Add a website/domain to enrich'"}>Find contacts</button></td></tr>`).join("");
-    body = `<div class="w-panel w-panel-body flush"><table class="w-table">
-      <thead><tr><th>Company</th><th>Industry</th><th>Location</th><th></th></tr></thead>
+        <td data-l="Industry">${esc(c.industry || "—")}</td><td data-l="Location">${esc(c.location || "—")}</td><td data-l="Contacts">${c.contact_count || 0}</td>
+        <td class="w-cell-actions">${c.domain || c.website
+          ? `<button class="btn sm" data-enrich="${c.id}" data-name="${esc(c.name)}">Find contacts</button>`
+          : `<button class="btn sm" data-co-edit="${c.id}" data-focus="co_site">Add website</button>`}
+          <button class="btn sm" data-co-contact="${c.id}">Add contact</button>
+          <button class="btn sm" data-co-edit="${c.id}" aria-label="Edit ${esc(c.name)}">Edit</button></td></tr>`).join("");
+    body = `<div class="w-panel w-panel-body flush"><table class="w-table w-cotable">
+      <thead><tr><th>Company</th><th>Industry</th><th>Location</th><th>Contacts</th><th></th></tr></thead>
       <tbody>${trs}</tbody></table></div>
       <div class="w-pager" id="coPager" hidden></div>`;
   }
   el.innerHTML = wrap(head + body);
   $$("[data-enrich]", el).forEach((b) => b.addEventListener("click", () => enrichCompany(parseInt(b.dataset.enrich, 10), b.dataset.name)));
+  const byId = (id) => rows.find((c) => c.id === parseInt(id, 10));
+  $("#coNew").addEventListener("click", () => openCompanyForm(null, rows));
+  $$("[data-co-contact]", el).forEach((b) => b.addEventListener("click", () => openContactForm(null, byId(b.dataset.coContact))));
+  $$("[data-co-edit]", el).forEach((b) => b.addEventListener("click", () => {
+    openCompanyForm(byId(b.dataset.coEdit), rows);
+    if (b.dataset.focus) $("#" + b.dataset.focus).focus();
+  }));
   pageTableRows(el.querySelector("tbody"), 50, $("#coPager"));
 };
 
@@ -2737,6 +2814,7 @@ async function enrichCompany(id, name) {
       const res = await api(`/api/companies/${id}/enrich/save`, { body: { people } });
       closeModal();
       toast(`Saved ${(res.created || []).length} contact(s)` + (res.skipped && res.skipped.length ? `, ${res.skipped.length} skipped` : ""), "ok");
+      navigate();
     } catch (e) { toast(e.message, "bad"); }
   });
 }

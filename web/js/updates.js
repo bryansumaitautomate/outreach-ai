@@ -4,6 +4,7 @@
 const UPDATES = [
   { id: "2026-12-24", date: "24 December 2026", title: "Shorter chats and better company search", items: [
     ["new", "This page. A “New” badge appears in the sidebar when something changes."],
+    ["new", "Add, edit and delete companies, and add contacts to them, from the Companies page.", "#/companies"],
     ["better", "Nova shows how many drafts are ready with a link to Review, instead of pasting every email into the chat.", "#/review"],
     ["better", "Find contacts now reads a company's contact page and can show its shared inbox, such as info@.", "#/companies"],
     ["better", "Find prospects matches the type of business as well as its name. It uses free map servers that are sometimes busy, so a search may need another try.", "#/prospect"],

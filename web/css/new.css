@@ -1503,3 +1503,15 @@ body[data-ui="new"] .w-update li { display: grid; grid-template-columns: 76px 1f
 body[data-ui="new"] .w-update-kind { font-size: 11.5px; font-weight: 600; text-align: center; border-radius: 99px; padding: 1px 0; background: var(--w-hover); color: var(--w-ink-2); }
 body[data-ui="new"] .w-update-kind.is-new { background: var(--w-accent-soft); color: var(--w-accent); }
 body[data-ui="new"] .w-update-kind.is-fixed { background: var(--w-ok-soft); color: var(--w-ok); }
+
+/* Companies on phones: one block per company, so every button is reachable */
+@media (max-width: 760px) {
+  body[data-ui="new"] .w-cotable thead { display: none; }
+  body[data-ui="new"] .w-cotable, body[data-ui="new"] .w-cotable tbody { display: block; }
+  body[data-ui="new"] .w-cotable tr { display: block; padding: 14px 16px; border-bottom: 1px solid var(--w-line-2); }
+  body[data-ui="new"] .w-cotable tr:last-child { border-bottom: 0; }
+  body[data-ui="new"] .w-cotable tr[hidden] { display: none; }
+  body[data-ui="new"] .w-cotable td { display: block; padding: 0; border: 0; }
+  body[data-ui="new"] .w-cotable td[data-l]::before { content: attr(data-l) ": "; color: var(--w-ink-2); }
+  body[data-ui="new"] .w-cotable td.w-cell-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; text-align: left; }
+}

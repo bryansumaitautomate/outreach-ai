@@ -167,7 +167,11 @@ def company_update(conn, params, body, company_id: int):
         merged["name"] = req_str(body, "name", max_key="campaign_name")
     if "signals" in body:
         merged["signals"] = body.get("signals") or []
-    models.upsert_company(conn, {"id": company_id, **merged})
+    import sqlite3
+    try:
+        models.upsert_company(conn, {"id": company_id, **merged})
+    except sqlite3.IntegrityError:
+        raise ApiError(409, "You already have a company with that name and website.")
     return 200, {"ok": True}
 
 
@@ -260,8 +264,11 @@ def contact_create(conn, params, body):
     if email:
         if verify.classify(email).status == "invalid":
             raise ApiError(400, "email address is not syntactically valid")
+    company_id = opt_int(body, "company_id")
+    if company_id and not models.get_company(conn, company_id):
+        raise ApiError(404, "company not found")
     cid = models.upsert_contact(conn, {
-        "company_id": opt_int(body, "company_id"),
+        "company_id": company_id,
         "first_name": first,
         "last_name": opt_str(body, "last_name"),
         "title": opt_str(body, "title"),
