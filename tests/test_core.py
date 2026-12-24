@@ -5021,6 +5021,61 @@ class NovaCompactionTest(unittest.TestCase):
         self.assertNotIn("Nova: S!", h)
 
 
+class NextFollowupsTest(unittest.TestCase):
+    """A campaign that has sent step 1 says what is still to come."""
+
+    def setUp(self):
+        self.conn = dbmod.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.camp = models.create_campaign(self.conn, {"name": "C", "status": "active"})
+        models.set_steps(self.conn, self.camp, [
+            {"subject": "1", "body": "b"}, {"subject": "2", "body": "b", "wait_days": 3},
+            {"subject": "3", "body": "b", "wait_days": 2}])
+        self.ids = [models.upsert_contact(self.conn, {
+            "first_name": f"P{i}", "email": f"p{i}@x.example"}) for i in range(4)]
+        models.generate_messages(self.conn, self.camp)
+        self.conn.execute("UPDATE messages SET status='sent', sent_at='2026-12-24T19:00:00+08:00'")
+
+    def owed(self):
+        camp = models.get_campaign(self.conn, self.camp)
+        return models.next_followups(self.conn, [camp]).get(self.camp, {})
+
+    def test_everyone_sent_is_owed_the_next_step_at_its_date(self):
+        self.assertEqual(set(self.owed()), set(self.ids))
+        self.assertEqual(self.owed()[self.ids[0]],
+                         {"step": 2, "due_at": "2026-12-27T11:00:00+00:00"})
+
+    def test_replied_bounced_and_opted_out_are_not_counted(self):
+        a, b, c, d = self.ids
+        self.conn.execute("UPDATE messages SET status='replied' WHERE contact_id=?", (a,))
+        self.conn.execute("UPDATE messages SET status='bounced' WHERE contact_id=?", (b,))
+        models.add_suppression(self.conn, email="p2@x.example", reason="opt_out")
+        self.assertEqual(set(self.owed()), {d})
+        self.assertFalse(models.campaign_sending_complete(self.conn, self.camp))
+        self.conn.execute("UPDATE messages SET status='replied' WHERE contact_id=?", (d,))
+        self.assertEqual(self.owed(), {})
+        self.assertTrue(models.campaign_sending_complete(self.conn, self.camp))
+
+    def test_matches_what_the_worker_drafts(self):
+        due = datetime(2026, 12, 27, 11, 0, tzinfo=timezone.utc)
+        early = datetime(2026, 12, 27, 10, 59, tzinfo=timezone.utc)
+        self.assertEqual(models.generate_due_followups(self.conn, self.camp, early)["created"], 0)
+        self.assertEqual(models.generate_due_followups(self.conn, self.camp, due)["created"], 4)
+        self.assertEqual(self.owed(), {})       # drafted: now in Review instead
+        self.conn.execute("UPDATE messages SET status='sent', sent_at='2026-12-28 00:00:00' "
+                          "WHERE step_number=2")
+        self.assertEqual({f["step"] for f in self.owed().values()}, {3})
+
+    def test_unreadable_send_time_is_owed_without_a_date(self):
+        self.conn.execute("UPDATE messages SET sent_at=NULL")
+        self.assertEqual({f["due_at"] for f in self.owed().values()}, {None})
+
+    def test_campaigns_list_carries_the_count(self):
+        from outreach import api
+        c = api.campaigns_list(self.conn, {}, {})[1]["campaigns"][0]
+        self.assertEqual(c["followups"], {"count": 4, "next_at": "2026-12-27T11:00:00+00:00"})
+
+
 class HistoryTest(unittest.TestCase):
     """History answers "when was this added and what happened to it"."""
 

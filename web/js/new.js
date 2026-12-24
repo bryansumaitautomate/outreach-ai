@@ -1413,11 +1413,18 @@ function campaignStatusPill(s) {
   return '<span class="w-status neutral">Draft</span>';
 }
 
+// Follow-ups still to come. Their drafts appear in Review on the due date.
+function followupCount(n) { return `${n} follow-up${n === 1 ? "" : "s"}`; }
+function followupWhen(at, status) {
+  if (status !== "active") return "on hold";
+  return !at ? "to come" : new Date(at) <= new Date() ? "due now" : "due " + fmtDate(at);
+}
+
 // Compact per-campaign outcome chips for the list view. Shows what has
 // actually happened to this campaign's messages — sent / replied / bounced /
 // still needing review — skipping buckets that are zero. Failing emails are
 // approved ones too, so they are taken out of "queued".
-function campaignOutcome(stats) {
+function campaignOutcome(stats, camp) {
   const s = stats || {};
   const parts = [];
   const add = (n, cls, lbl) => { if (n) parts.push(`<span class="w-status ${cls}">${n} ${lbl}</span>`); };
@@ -1429,6 +1436,9 @@ function campaignOutcome(stats) {
   add(s.retrying || 0, "warn", "retrying");
   add(s.unconfirmed || 0, "warn", "not confirmed");
   add((s.scheduled || 0) + (s.approved || 0) - (s.failed || 0) - (s.retrying || 0) - (s.unconfirmed || 0), "scheduled", "queued");
+  const f = camp && camp.followups;
+  if (f && f.count && camp.status !== "completed")
+    parts.push(`<span class="w-status scheduled">${followupCount(f.count)} ${esc(followupWhen(f.next_at, camp.status))}</span>`);
   return parts.length ? `<div class="w-chips">${parts.join("")}</div>` : `<span class="w-faint">—</span>`;
 }
 
@@ -1478,7 +1488,7 @@ NV.campaigns = async (el) => {
           <div class="w-li-sub">${esc(c.from_email || "no sender set")}</div></td>
         <td>${campaignStatusPill(c.status)}</td>
         <td>${c.message_count || 0}</td>
-        <td>${campaignOutcome(c.stats)}</td>
+        <td>${campaignOutcome(c.stats, c)}</td>
         <td class="w-date" title="${esc(fmtDate(c.created_at, true))}">${esc(fmtDate(c.created_at))}</td>
         <td style="text-align:right;color:var(--w-accent)">${(c.message_count || 0) === 0 ? "Create drafts →" : "Open →"}</td>
       </tr>`).join("");
@@ -1816,6 +1826,17 @@ NV.campaign = async (el, id) => {
     const [cls, label] = ISSUE[m.issue.state];
     return `<span class="w-status ${cls}">${label}</span><div class="w-why">${esc(m.issue.text)}</div>`;
   };
+  // Who gets another email, and when: {contact_id: {step, due_at}}.
+  const owed = c.status === "completed" ? {} : c.followups || {};
+  const owedDates = Object.values(owed).map((f) => f.due_at).filter(Boolean).sort();
+  const owedCount = Object.keys(owed).length;
+  const owedCell = (k) => owed[k]
+    ? `<div class="w-why">Follow-up ${owed[k].step - 1} ${esc(followupWhen(owed[k].due_at, c.status))}</div>` : "";
+  const owedText = !owedCount ? "" : ` <strong>${followupCount(owedCount)}</strong> still to come${
+    c.status !== "active" ? ", on hold until you activate the campaign."
+      : !owedDates.length ? "."
+      : new Date(owedDates[0]) <= new Date() ? ". The next draft is due now and will appear in Review shortly."
+      : `. The next draft appears in Review on ${esc(fmtDate(owedDates[0], true))}.`} Each one needs your approval before it sends.`;
   const RANK = { replied: 6, bounced: 5, sent: 4, scheduled: 3, approved: 2, pending_approval: 1 };
   const byContact = {};
   msgs.forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
@@ -1832,7 +1853,7 @@ NV.campaign = async (el, id) => {
       return `<tr><td><div class="ct-name">${avatarFor(lead)}<span class="w-li-main">${esc(name)}</span>${steps}</div></td>
         <td>${esc(lead.company_name || "—")}</td>
         <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
-        <td>${issueCell(list) || msgChip(best.status)}</td>
+        <td>${issueCell(list) || msgChip(best.status)}${owedCell(k)}</td>
         <td class="w-cell-actions">${list.some((x) => x.issue?.state === "failed")
           ? `<button class="btn sm" data-retry="${list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join()}">Retry</button> ` : ""}${list.filter((x) => x.issue?.reapprove).slice(0, 1).map((x) =>
           `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}${list.filter((x) => x.issue?.state === "unconfirmed").slice(0, 1).map((x) =>
@@ -1851,6 +1872,7 @@ NV.campaign = async (el, id) => {
         ${pending ? resultRow("review", `${pending} need review`, "Approve them in the review queue.", '<a class="btn sm primary" href="#/review">Review</a>') : ""}
         ${scheduled ? resultRow("scheduled", `${scheduled} scheduled`, "Waiting for the send window (e.g. after quiet hours).", "") : ""}
         ${sent ? resultRow("sent", `${sent} ${LIVE ? "sent" : "sent (simulated)"}`, LIVE ? "Handed to your email provider." : "Simulated — no email left this machine.", "") : ""}
+        ${owedCount ? resultRow("scheduled", `${followupCount(owedCount)} to come`, "Only for people who haven’t replied, bounced or unsubscribed.", "") : ""}
         ${replied ? resultRow("replied", `${replied} replied`, "Matched from your inbox.", "") : ""}
         ${bounced ? resultRow("bounced", `${bounced} bounced`, "Address suppressed automatically.", "") : ""}
       </ul></div></div>`;
@@ -1887,10 +1909,10 @@ NV.campaign = async (el, id) => {
     : isDone ? "Completed — everything has been sent"
     : (c.status === "paused" ? "Paused — sending is off" : "Draft — sending is off");
   const actSub = isActive
-    ? `The worker sends approved emails on schedule.${goingOut ? ` <strong>${goingOut}</strong> approved and waiting to go out.` : ""}${hold ? ` ${esc(hold)}` : ""}`
+    ? `The worker sends approved emails on schedule.${goingOut ? ` <strong>${goingOut}</strong> approved and waiting to go out.` : ""}${hold ? ` ${esc(hold)}` : ""}${owedText}`
     : isDone
       ? "This campaign sent every approved email with nothing left in flight, so the worker stopped it automatically. Add contacts or drafts and reactivate to send more."
-      : "Activate to schedule approved emails. Unapproved drafts stay in Review.";
+      : "Activate to schedule approved emails. Unapproved drafts stay in Review." + owedText;
   // 'completed' is a real stopping point, not a failure: offer Reactivate (back
   // to active) in case the user adds more contacts/steps later.
   const toggleLabel = isActive ? "Pause" : (isDone ? "Reactivate" : "Activate campaign");

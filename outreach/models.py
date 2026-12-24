@@ -882,6 +882,48 @@ def generate_due_followups(conn, campaign_id: int, now: datetime | None = None,
     return {"created": created, "advanced_steps": advanced}
 
 
+def next_followups(conn, campaigns: list[dict]) -> dict[int, dict[int, dict]]:
+    """Who is still owed the next step of each sequence, and when its draft is
+    due: {campaign_id: {contact_id: {"step", "due_at"}}}. Same people the
+    worker will draft for, so what members see is what happens. Anyone who
+    replied, bounced or opted out is left out. ``due_at`` is None when the send
+    time can't be read."""
+    from datetime import timedelta
+    if not campaigns:
+        return {}
+    marks = ",".join("?" * len(campaigns))
+    rows = conn.execute(
+        "SELECT m.campaign_id, m.contact_id, m.sent_at, n.step_number, n.wait_days, ct.email "
+        "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
+        "JOIN sequence_steps n ON n.campaign_id=m.campaign_id AND n.step_number="
+        "    (SELECT MIN(x.step_number) FROM sequence_steps x "
+        "     WHERE x.campaign_id=m.campaign_id AND x.step_number>m.step_number) "
+        f"WHERE m.campaign_id IN ({marks}) AND m.status='sent' "
+        "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.campaign_id=m.campaign_id "
+        "    AND r.contact_id=m.contact_id AND r.status IN ('replied','bounced')) "
+        "AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.campaign_id=m.campaign_id "
+        "    AND d.contact_id=m.contact_id AND d.step_number=n.step_number)",
+        [c["id"] for c in campaigns]).fetchall()
+    owner = {c["id"]: c.get("owner_email") for c in campaigns}
+    blocked: dict = {}
+    out: dict[int, dict[int, dict]] = {}
+    for r in rows:
+        o = owner[r["campaign_id"]]
+        if o not in blocked:
+            blocked[o] = suppression_sets(conn, o)
+        if scheduler.is_suppressed(r["email"], *blocked[o]):
+            continue
+        try:
+            due = (_as_naive_utc(datetime.fromisoformat(r["sent_at"].strip()))
+                   + timedelta(days=max(0, int(r["wait_days"] or 0))))
+            due_at = due.replace(microsecond=0).isoformat() + "+00:00"
+        except (AttributeError, ValueError):
+            due_at = None
+        out.setdefault(r["campaign_id"], {})[r["contact_id"]] = {
+            "step": r["step_number"], "due_at": due_at}
+    return out
+
+
 def campaign_sending_complete(conn, campaign_id: int) -> bool:
     """True when a campaign has sent everything it ever will and nothing is
     still in flight — i.e. it is safe to mark 'completed' and stop the worker
@@ -912,25 +954,7 @@ def campaign_sending_complete(conn, campaign_id: int) -> bool:
         "('pending_approval','approved','scheduled') LIMIT 1",
         (campaign_id,)).fetchone():
         return False
-    steps = sorted(campaign["steps"], key=lambda s: s["step_number"])
-    for idx in range(len(steps) - 1):
-        cur, nxt = steps[idx]["step_number"], steps[idx + 1]["step_number"]
-        # Someone who opted out (or lost their address) will never get the next
-        # step, so they must not hold the campaign open.
-        owed = conn.execute(
-            "SELECT ct.email FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
-            "WHERE m.campaign_id=? AND m.step_number=? "
-            "AND m.status='sent' "
-            "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.campaign_id=m.campaign_id "
-            "    AND r.contact_id=m.contact_id AND r.status IN ('replied','bounced')) "
-            "AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.campaign_id=m.campaign_id "
-            "    AND n.contact_id=m.contact_id AND n.step_number=?)",
-            (campaign_id, cur, nxt)).fetchall()
-        if owed:
-            blocked = suppression_sets(conn, campaign.get("owner_email"))
-            if any(not scheduler.is_suppressed(r["email"], *blocked) for r in owed):
-                return False
-    return True
+    return not next_followups(conn, [campaign])
 
 
 def preview_message(conn, campaign_id: int, contact_id: int | None = None,

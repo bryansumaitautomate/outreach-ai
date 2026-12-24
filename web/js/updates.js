@@ -9,6 +9,7 @@ const UPDATES = [
     ["new", "Detect address finds a company's address from its website or the map.", "#/companies"],
     ["new", "See when each contact, company and campaign was added, and a History of every draft, approval, send, reply and edit since.", "#/contacts"],
     ["new", "Select everyone from one company, or every draft in one campaign, with a single click.", "#/review"],
+    ["better", "Campaigns show how many follow-ups are still to come and when, so “sent” no longer looks like finished.", "#/campaigns"],
     ["better", "Scrollbars match the light and dark themes."],
     ["better", "Nova shows how many drafts are ready with a link to Review, instead of pasting every email into the chat.", "#/review"],
     ["better", "Find contacts now reads a company's contact page and can show its shared inbox, such as info@.", "#/companies"],

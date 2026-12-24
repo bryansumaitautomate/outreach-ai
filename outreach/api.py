@@ -439,7 +439,13 @@ def company_enrich_save(conn, params, body, company_id: int):
 
 
 def campaigns_list(conn, params, body):
-    return 200, {"campaigns": models.list_campaigns(conn)}
+    camps = models.list_campaigns(conn)
+    owed = models.next_followups(conn, [c for c in camps if (c.get("step_count") or 0) > 1])
+    for c in camps:
+        people = owed.get(c["id"], {}).values()
+        c["followups"] = {"count": len(people),
+                          "next_at": min((p["due_at"] for p in people if p["due_at"]), default=None)}
+    return 200, {"campaigns": camps}
 
 
 def campaign_get(conn, params, body, campaign_id: int):
@@ -447,6 +453,7 @@ def campaign_get(conn, params, body, campaign_id: int):
     if not c:
         raise ApiError(404, "campaign not found")
     c["sender_warning"] = models.sender_domain_warning(conn, c.get("from_email"))
+    c["followups"] = models.next_followups(conn, [c]).get(campaign_id, {})
     return 200, c
 
 
