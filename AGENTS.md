@@ -36,7 +36,8 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
   A typed "yes" never counts, and a card whose scope changed is refused.
 - **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.
 - **Nova's files:** a Nova turn with attached files never runs actions and changes nothing; file contents are
-  never stored or logged (only names and the plain reply).
+  never stored or logged (only names and the plain reply). Files that may hold passwords or keys are refused
+  before anything reaches the AI provider. Add a new file type in `filetext._READERS`.
 - **No double sends:** live sends go through `models._transmit`, which claims the message before sending.
 - **Never fake a send:** when hosted with no working sender, hold the mail; don't mark it sent.
 - **Say why:** a failed send keeps its approval and records a plain reason (`mailer.explain`). It stops after

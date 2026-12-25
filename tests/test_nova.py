@@ -910,6 +910,46 @@ class NovaFilesTurnTest(NovaTestBase):
         self.assertNotIn(b64, blob)
         self.assertNotIn(marker, json.dumps(chat))
 
+    def test_json_turn_with_refused_pem_answers_and_keeps_pem_out(self):
+        marker = "PEMSECRETMARKER97"
+        pem = (f"-----BEGIN PRIVATE KEY-----\n{marker}\n-----END PRIVATE KEY-----\n").encode()
+        rows = ('[{"company":"Acme","city":"Cebu",'
+                '"email":"jo@acme.example","phone":"555-123-4567"}]').encode()
+        self.model = {"reply": "Acme is a clinic in Cebu."}
+        status, chat, _, _ = self.post(
+            PATH, self.file_body([self.item("data.json", rows),
+                                  self.item("secret.pem", pem)], text="What is this?"))
+        self.assertEqual(status, 200, chat)
+        reply = chat["messages"][-1]["content"]
+        self.assertIn("Acme is a clinic in Cebu.", reply)
+        self.assertIn("I couldn't read secret.pem:", reply)
+        self.assertIn("may hold passwords or keys", reply)
+        self.assertIn("Acme", self.prompt)
+        self.assertIn("Cebu", self.prompt)
+        self.assertNotIn("jo@acme.example", self.prompt)
+        self.assertNotIn("555-123-4567", self.prompt)
+        self.assertNotIn(marker, self.prompt)
+        self.assertNotIn("BEGIN PRIVATE KEY", self.prompt)
+        self.assertNotIn(marker, json.dumps(chat))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if isinstance(conn, sqlite3.Connection):
+                tables = [r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+            else:
+                tables = [r[0] for r in conn.execute(
+                    "SELECT table_name AS name FROM information_schema.tables "
+                    "WHERE table_schema = current_schema()")]
+            dump = []
+            for t in tables:
+                for row in conn.execute(f'SELECT * FROM "{t}"'):
+                    dump.append(str(tuple(row)))
+        finally:
+            conn.close()
+        blob = "\n".join(dump)
+        self.assertNotIn(marker, blob)
+        self.assertNotIn("BEGIN PRIVATE KEY", blob)
+
     def test_same_request_id_returns_first_answer_with_one_model_call(self):
         calls = []
 

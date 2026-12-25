@@ -53,9 +53,20 @@ const NovaChat = (() => {
 
   // ---- attachments (kept per chat, in memory only; never saved) --------
   const MAX_FILES = 5, MAX_IMAGES = 3, MAX_TOTAL = 3000000, MAX_IMAGE_SIDE = 1600;
-  const ALLOWED_EXTS = new Set([".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md",
-    ".jpg", ".jpeg", ".png", ".webp"]);
-  const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
+  const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif",
+    ".heic", ".heif", ".tif", ".tiff"]);
+  // Refused before upload. Anything else goes to the server, which reads it if it holds text.
+  const REFUSED = [
+    [/\.(zip|rar|7z|gz|tgz|tar|bz2|xz)$/i, "Nova can't open ZIP files. Take the files out and attach them directly."],
+    [/\.(mp4|mov|avi|mkv|webm|wmv|m4v|mp3|wav|m4a|aac|ogg|flac)$/i, "Nova can't watch or listen to files. Attach a transcript or a screenshot instead."],
+    [/\.(exe|msi|apk|app|dmg|iso|dll|bin|jar|deb|rpm)$/i, "Program files have nothing Nova can read."],
+    [/\.(doc|dot)$/i, "This is an older Word file. Save it as .docx or PDF and attach that."],
+    [/\.(ppt|pps)$/i, "This is an older PowerPoint file. Save it as .pptx or PDF and attach that."],
+    [/\.(pages|numbers|odt|ods|odp|epub)$/i, "Nova can't read this format. Export it as a PDF and attach that."],
+    [/\.(psd|ai|sketch|fig|indd)$/i, "Nova can't read design files. Export it as a PNG or PDF and attach that."],
+    [/\.key$/i, "This could be a private key, so it wasn't sent to your AI provider. If it's a Keynote file, export it as a PDF."],
+    [/^(?:\.env.*|.*\.(?:env|pem|p12|pfx|ppk|keystore|jks|kdbx))$/i, "This file may hold passwords or keys, so it wasn't sent to your AI provider."],
+  ];
   let fileSeq = 0, addQueue = Promise.resolve();
 
   const chatFiles = (s, k) => {
@@ -157,14 +168,9 @@ const NovaChat = (() => {
     const k = keyFor(s, k0, flight);
     const rawName = cleanFileName(file.name || (opts.screenshot ? "Screenshot" : "file"));
     let ext = extOf(rawName);
-    if (!ext && file.type && file.type.startsWith("image/")) {
-      const byType = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
-      ext = byType[file.type] || "";
-    }
-    if (!ALLOWED_EXTS.has(ext)) {
-      toast(`${rawName} isn't a supported file type. Attach a PDF, Word, Excel, CSV, text or image file.`, "bad");
-      return;
-    }
+    if (!ext && file.type && /^image\/(jpe?g|png|webp|gif|bmp|avif|hei[cf]|tiff)$/.test(file.type)) ext = ".jpg";
+    const refused = REFUSED.find(([kind]) => kind.test(rawName));
+    if (refused) { toast(`${rawName}: ${refused[1]}`, "bad"); return; }
     const isImage = IMAGE_EXTS.has(ext);
     const arr = chatFiles(s, k);
     if (arr.length >= MAX_FILES) {
@@ -210,7 +216,7 @@ const NovaChat = (() => {
       } catch {
         const present = s === S && !!listFor(s, k, att.id);
         if (present) { removeAttachment(s, k, att.id); emit(); }
-        if (present) toast(`${rawName} can't be opened as an image.`, "bad");
+        if (present) toast(`${rawName} can't be opened as an image. Save it as a JPG or PNG and try again.`, "bad");
       }
       return;
     }
@@ -222,7 +228,7 @@ const NovaChat = (() => {
       emit();
     } catch {
       const present = s === S && !!listFor(s, k, att.id);
-      if (present) { removeAttachment(s, k, att.id); emit(); toast(`${rawName} couldn't be read.`, "bad"); }
+      if (present) { removeAttachment(s, k, att.id); emit(); toast(`${rawName} couldn't be read. Try attaching it again.`, "bad"); }
     }
   }
 
@@ -928,7 +934,7 @@ const novaComposer = (send) => `
     <div class="nova-files-note" data-files-note hidden>${NOVA_FILES_NOTE}</div>
     <div class="nova-input-row">
       <button class="nova-attach" type="button" data-attach aria-label="Attach files" title="Attach files">${NOVA_CLIP}</button>
-      <input type="file" data-file-input hidden multiple accept=".pdf,.docx,.xlsx,.csv,.txt,.md,.jpg,.jpeg,.png,.webp,image/*">
+      <input type="file" data-file-input hidden multiple>
       <textarea rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
       <button class="nova-send" type="submit" aria-label="Send" disabled>${send}</button>
     </div>

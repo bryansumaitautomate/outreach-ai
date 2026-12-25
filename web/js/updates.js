@@ -2,6 +2,9 @@
    To announce something, add an entry at the TOP of UPDATES, in plain words a
    member would use. `items` are [kind, text, optional link]; kind is new|better|fixed. */
 const UPDATES = [
+  { id: "2026-12-25c", date: "25 December 2026", title: "Nova reads more kinds of files", items: [
+    ["new", "Attach JSON, PowerPoint, older Excel files, web pages, saved emails, RTF and other text files, plus GIF and more photo types. If Nova can't read a file, it says why and what to send instead.", "#/assistant"],
+  ] },
   { id: "2026-12-25b", date: "25 December 2026", title: "A moving background", items: [
     ["new", "Home, the login page and a new Nova chat have a slow-moving background. Turn it off any time in Settings, under Appearance.", "#/settings"],
   ] },

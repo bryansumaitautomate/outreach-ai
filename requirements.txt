@@ -24,3 +24,7 @@ dnspython
 # Without it, PDF attachments are refused with a clear message (try a Word,
 # text or image file instead); nothing else is affected.
 pypdf
+#
+# xlrd: ONLY for reading older Excel (.xls) attachments in Nova. Without it,
+# those are refused with a message to save the file as .xlsx.
+xlrd

@@ -5564,6 +5564,269 @@ class FileTextTest(unittest.TestCase):
         self.assertIn("scan", msg)
         self.assertIn("screenshot", msg)
 
+    def test_json_records_read_as_a_table_and_the_rest_stays_json(self):
+        from outreach import filetext
+        rows = '[{"company":"Acme","city":"Cebu"},{"company":"Bee","tags":["a"],"city":null}]'
+        table = 'company | city | tags\nAcme | Cebu | \nBee |  | ["a"]'
+        self.assertEqual(filetext.extract("a.json", rows.encode()), table)
+        self.assertEqual(filetext.extract("a.json", ('{"customers":%s}' % rows).encode()), table)
+        self.assertEqual(filetext.extract("a.jsonl", b'{"a":1}\n\n{"a":2}\n'), "a\n1\n2")
+        self.assertIn('"plan": "Pro é"', filetext.extract("a.json", '{"plan":"Pro é","n":[1]}'.encode()))
+        self.assertEqual(filetext.extract("a.json", b'{"broken": '), '{"broken":')
+        deep = b"[" * 200_000
+        self.assertTrue(filetext.extract("deep.json", deep).startswith("[["))
+
+    def test_web_page_rtf_tsv_and_windows_text(self):
+        from outreach import filetext
+        page = ("<html><head><title>Acme</title><style>p{}</style><script>steal()</script></head>"
+                "<body><h1>We serve &amp; help</h1><p>Dental <b>clinics</b></p></body></html>")
+        self.assertEqual(filetext.extract("a.html", page.encode()),
+                         "Acme\nWe serve & help\nDental clinics")
+        rtf = (rb"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\*\generator X;}\f0 Caf\'e9 \u8364?5\par Line \{2\}}")
+        self.assertEqual(filetext.extract("a.rtf", rtf), "Café €5\nLine {2}")
+        self.assertEqual(filetext.extract("a.tsv", b"a\tb\n1\t2\n"), "a | b\n1 | 2")
+        self.assertEqual(filetext.extract("a.txt", "héllo".encode("utf-16")), "héllo")
+
+    def test_saved_email(self):
+        from outreach import filetext
+        raw = (b"From: Ann <ann@x.example>\r\nTo: bob@x.example\r\nSubject: Quote\r\n"
+               b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n"
+               b"--B\r\nContent-Type: text/html\r\n\r\n<p>We run <b>clinics</b></p>\r\n"
+               b"--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=q.pdf\r\n\r\nx\r\n--B--\r\n")
+        text = filetext.extract("a.eml", raw)
+        self.assertIn("Subject: Quote", text)
+        self.assertIn("We run clinics", text)
+        self.assertIn("weren't read: q.pdf", text)
+
+    def test_pptx_slides_in_order(self):
+        import io
+        import zipfile
+        from outreach import filetext
+        def deck(slides):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for n, text in slides:
+                    z.writestr(f"ppt/slides/slide{n}.xml",
+                               f'{text[0]}<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>{text[1]}</a:t></a:r>'
+                               f'<a:r><a:t>!</a:t></a:r></a:p></p:sld>')
+            return buf.getvalue()
+        self.assertEqual(filetext.extract("a.pptx", deck([(10, ("", "Ten")), (2, ("", "Two"))])),
+                         "Slide 2\nTwo!\n\nSlide 10\nTen!")
+        for bad in (deck([(1, ('<!DOCTYPE a [<!ENTITY x "y">]>', "x"))]), deck([]), b"nope"):
+            with self.assertRaises(filetext.FileTextError):
+                filetext.extract("a.pptx", bad)
+
+    def test_older_excel(self):
+        import struct
+        from outreach import filetext
+        self.assertEqual(filetext.extract("export.xls", b"<table><tr><td>Acme</td><td>Cebu</td></tr></table>"),
+                         "Acme | Cebu")
+        self.assertEqual(filetext.extract("export.xls", b"a\tb\n1\t2\n"), "a | b\n1 | 2")
+        rec = lambda op, body: struct.pack("<HH", op, len(body)) + body
+        label = lambda r, c, t: rec(4, struct.pack("<HH3xB", r, c, len(t)) + t)
+        book = (rec(9, struct.pack("<HH", 2, 16)) + label(0, 0, b"Company") + label(0, 1, b"Size")
+                + label(1, 0, b"Acme") + rec(3, struct.pack("<HH3xd", 1, 1, 25.0)) + rec(10, b""))
+        try:
+            import xlrd  # noqa: F401
+        except ImportError:
+            with self.assertRaises(filetext.FileTextError) as cm:
+                filetext.extract("a.xls", book)
+            self.assertIn(".xlsx", str(cm.exception))
+        else:
+            self.assertEqual(filetext.extract("a.xls", book), "Company | Size\nAcme | 25")
+            with self.assertRaises(filetext.FileTextError):
+                filetext.extract("a.xls", b"\xd0\xcf\x11\xe0" + b"junk" * 300)
+
+    def test_other_text_is_read_and_the_rest_refused_with_a_reason(self):
+        from outreach import filetext
+        self.assertEqual(filetext.extract("notes.yaml", b"icp: dentists"), "icp: dentists")
+        self.assertEqual(filetext.extract("README", b"hello"), "hello")
+        for name, data, why in (("a.zip", b"PK\x03\x04", "ZIP"), ("a.mp4", b"x", "transcript"),
+                                ("a.exe", b"MZ", "Program"), ("a.doc", b"x", ".docx"),
+                                ("a.key", b"x", "Keynote"), (".env", b"A=1", "passwords"),
+                                (".env.local", b"A=1", "passwords"),
+                                ("a.txt", b"-----BEGIN RSA PRIVATE KEY-----\nx", "passwords"),
+                                ("a.weird", b"\x00\x01\x02", "PDF"),
+                                ("a.weird", bytes(range(1, 32)) * 9, "PDF")):
+            with self.assertRaises(filetext.FileTextError, msg=name) as cm:
+                filetext.extract(name, data)
+            self.assertIn(why, str(cm.exception), name)
+
+    def test_hostile_markup_is_quick(self):
+        import time
+        from outreach import filetext
+        for name, unit in (("a.html", b"<"), ("a.html", b"<a "), ("a.html", b"<!--"), ("a.html", b"<script>"),
+                           ("a.rtf", b"{"), ("a.rtf", b"\\u8364"), ("a.json", b'{"a":')):
+            began = time.monotonic()
+            try:
+                filetext.extract(name, (unit * 3_000_000)[:3_000_000])
+            except filetext.FileTextError:
+                pass
+            self.assertLess(time.monotonic() - began, 5, (name, unit))
+
+    def test_html_table_empty_cell_and_nested_table(self):
+        from outreach import filetext
+        empty = b"<table><tr><td>Acme</td><td></td><td>Cebu</td></tr></table>"
+        self.assertEqual(filetext.extract("export.xls", empty), "Acme |  | Cebu")
+        spaced = (b"<table>\n<tr>\n<td>Acme</td>\n<td> </td>\n<td>Cebu</td>\n</tr>\n</table>")
+        self.assertEqual(filetext.extract("a.html", spaced), "Acme |  | Cebu")
+        nested = (b"<table><tr><td>Outer<table><tr><td>Inner</td></tr></table></td>"
+                  b"<td>End</td></tr></table>")
+        out = filetext.extract("a.html", nested)
+        self.assertIn("Outer", out)
+        self.assertIn("Inner", out)
+        self.assertIn("End", out)
+
+    def test_tsv_quotes_and_field_limit(self):
+        from outreach import filetext
+        self.assertEqual(filetext.extract("a.tsv", b'"Acme"\t"Cebu"\n'), "Acme | Cebu")
+        stray = filetext.extract(
+            "a.tsv", b'name\tnote\nAna\t"said "hi" there"\nBob\tok\n')
+        self.assertIn("Ana", stray)
+        self.assertIn("Bob | ok", stray.splitlines())
+        unclosed = filetext.extract(
+            "a.tsv", b'name\tnote\nAcme\t"never closed\nNext\tok\n')
+        self.assertIn("Acme", unclosed)
+        self.assertIn("Next | ok", unclosed.splitlines())
+        big = filetext.extract(
+            "a.tsv", b"name\tnote\nAcme\t" + b"x" * 200_000 + b"\nNext\tok\n")
+        self.assertIn("Acme\t" + "x" * 1000, big)
+        self.assertIn("Next | ok", big.splitlines())
+
+    def test_messy_csv_quotes_and_big_fields_are_read(self):
+        from outreach import filetext
+        first = filetext.extract(
+            "a.csv", b'name,note\nAna,"said "hi" there"\nBob,ok\n')
+        self.assertIn("Ana", first)
+        self.assertIn("Bob", first)
+        self.assertIn("Bob | ok", first.splitlines())
+        second = filetext.extract(
+            "a.csv", b'item,size\nTV,55"\nPole,"6\' 2" tall"\n')
+        self.assertIn("TV", second)
+        self.assertIn("Pole", second)
+        # The same CSV text under an .xls name gets the same fallback.
+        xls = filetext.extract(
+            "export.xls", b'name,note\nAna,"said "hi" there"\nBob,ok\n')
+        self.assertIn("Ana", xls)
+        self.assertIn("Bob | ok", xls.splitlines())
+        # A never-closed quote affects only its own line; later rows stay separate.
+        later = filetext.extract(
+            "a.csv", b'a,b\n"oops,still\nnext,row\nlast,one\n')
+        self.assertIn("next | row", later.splitlines())
+        self.assertIn("last | one", later.splitlines())
+        # A valid quoted cell with a newline inside still reads as one row.
+        quoted = filetext.extract("a.csv", b'a,b\n1,"hello\nworld"\n2,3\n')
+        self.assertIn("1 | hello\nworld", quoted)
+        self.assertIn("2 | 3", quoted.splitlines())
+        # A field over the csv limit reads as raw text instead of being refused.
+        big = filetext.extract(
+            "a.csv", b"name,note\nAcme," + b"x" * 200_000 + b"\nNext,ok\n")
+        self.assertIn("Acme," + "x" * 1000, big)
+        self.assertIn("Next | ok", big.splitlines())
+
+    def test_rtf_unbalanced_negative_and_uc0(self):
+        from outreach import filetext
+        self.assertEqual(filetext.extract("a.rtf", b"{\\rtf1 text"), "text")
+        self.assertEqual(filetext.extract("a.rtf", b"{\\rtf1 text}}}"), "text")
+        self.assertEqual(filetext.extract("a.rtf", b"{\\rtf1\\u-1?}"), "\uffff")
+        self.assertEqual(filetext.extract("a.rtf", b"{\\rtf1\\uc0\\u8364?}"), "€?")
+
+    def test_json_odd_values_and_huge_integers(self):
+        from outreach import filetext
+        self.assertEqual(filetext.extract("a.json", b"5"), "5")
+        self.assertEqual(filetext.extract("a.json", b'"abc"'), '"abc"')
+        self.assertEqual(filetext.extract("a.json", b"null"), "null")
+        self.assertEqual(filetext.extract("a.json", b"[]"), "[]")
+        self.assertEqual(filetext.extract("a.json", b'[{"a":1},2]'),
+                         '[\n {\n  "a": 1\n },\n 2\n]')
+        huge = b"1" + b"0" * 5000
+        self.assertEqual(filetext.extract("a.json", huge), huge.decode())
+
+    def test_utf16_odd_bytes_and_text_reader(self):
+        from outreach import filetext
+        raw = b"\xff\xfe" + "héllo".encode("utf-16-le") + b"x"
+        out = filetext.extract("a.txt", raw)
+        self.assertTrue(out.startswith("héllo"))
+        with self.assertRaises(filetext.FileTextError):
+            filetext.extract("notes.dat", raw)
+
+    def test_eml_unknown_charset_no_body_and_nested(self):
+        from outreach import filetext
+        unknown = (b"From: a@b.com\r\nContent-Type: text/plain; charset=x-unknown\r\n\r\nhello")
+        self.assertEqual(filetext.extract("a.eml", unknown), "From: a@b.com\n\nhello")
+        self.assertEqual(filetext.extract("a.eml", b"Subject: Only\r\n\r\n"), "Subject: Only")
+        nested = (b"From: a@b.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; "
+                  b"boundary=B\r\n\r\n--B\r\nContent-Type: message/rfc822\r\n\r\n"
+                  b"From: c@d.com\r\nSubject: inner\r\n\r\ninner body\r\n--B--\r\n")
+        out = filetext.extract("a.eml", nested)
+        self.assertIn("From: a@b.com", out)
+        self.assertIn("attachments weren't read: file", out)
+
+    def test_eml_many_parts_is_quick(self):
+        import time
+        from outreach import filetext
+        raw = (b"From: a@b.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; "
+               b"boundary=B\r\n\r\n"
+               + b"--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n" * 30_000)[:3_000_000]
+        began = time.monotonic()
+        out = filetext.extract("a.eml", raw)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertIn("hello", out)
+
+    def test_pptx_truncated_and_too_large_once_opened(self):
+        from unittest.mock import patch
+        from outreach import filetext
+        xml = ('<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>'
+               + "x" * 8000 + '</a:t></a:r></a:p></p:sld>')
+        deck = _zip_bytes({"ppt/slides/slide1.xml": xml})
+        with patch.object(filetext, "MAX_UNZIPPED", 5000):
+            with self.assertRaises(filetext.FileTextError) as cm:
+                filetext.extract("a.pptx", deck)
+            self.assertIn("too large", str(cm.exception))
+        with self.assertRaises(filetext.FileTextError):
+            filetext.extract("a.pptx", deck[:len(deck) // 2])
+
+    def test_prepare_refused_files_do_not_block_readable_ones(self):
+        from outreach import filetext
+        out = filetext.prepare([
+            self._file("a.zip", b"PK\x03\x04"),
+            self._file("b.json", b'[{"company":"Acme"}]'),
+        ])
+        self.assertEqual(out["text"], "--- File: b.json ---\ncompany\nAcme")
+        self.assertEqual(len(out["skipped"]), 1)
+        self.assertEqual(out["skipped"][0]["name"], "a.zip")
+        self.assertIn("ZIP", out["skipped"][0]["reason"])
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.prepare([self._file("a.zip", b"PK\x03\x04"),
+                              self._file(".env", b"SECRET=1")])
+        msg = str(cm.exception)
+        self.assertIn("a.zip", msg)
+        self.assertIn("ZIP", msg)
+        self.assertIn(".env", msg)
+        self.assertIn("passwords", msg)
+
+    def test_prepare_hides_personal_data_in_json_eml_and_pptx(self):
+        from outreach import filetext
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        xml = ('<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r>'
+               '<a:t>jo@acme.example 555-123-4567</a:t></a:r></a:p></p:sld>')
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("ppt/slides/slide1.xml", xml)
+        eml = (b"From: Ann <ann@acme.example>\r\nSubject: Call 555-123-4567\r\n\r\n"
+               b"Mail bob@acme.example or 555-987-6543.")
+        out = filetext.prepare([
+            self._file("a.json", b'{"email":"jo@acme.example","phone":"555-123-4567"}'),
+            self._file("b.eml", eml),
+            self._file("c.pptx", buf.getvalue()),
+        ])
+        text = out["text"]
+        for secret in ("jo@", "ann@", "bob@", "555-123-4567", "555-987-6543"):
+            self.assertNotIn(secret, text)
+        self.assertIn("@acme.example", text)
+        self.assertIn("[phone]", text)
+
     def test_docx_paragraphs(self):
         from outreach import filetext
         xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
@@ -5658,7 +5921,7 @@ class FileTextTest(unittest.TestCase):
         from outreach import filetext
         with self.assertRaises(filetext.FileTextError) as cm:
             filetext.extract("a.exe", b"abc")
-        self.assertIn(".pdf", str(cm.exception))
+        self.assertIn("Program files have nothing Nova can read.", str(cm.exception))
         with self.assertRaises(filetext.FileTextError) as cm:
             filetext.extract("a.txt", b"   \n")
         self.assertIn("is empty", str(cm.exception))

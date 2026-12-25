@@ -1,9 +1,11 @@
 """Read attached files for Nova, in memory only. Nothing here is stored or logged.
 
-Text files, CSV, DOCX, XLSX and PDF are turned into plain text (bounded in size)
-and real images are passed through to a vision-capable model. ZIP-based formats
-are never trusted: bytes are counted as they are actually decompressed, and
-markup carrying DOCTYPE/ENTITY declarations (or UTF-16 encoded XML) is refused.
+Documents, spreadsheets, slides, emails, web pages, JSON and any other real text
+file become plain text (bounded in size), and real images are passed through to a
+vision-capable model. Nothing is ever run, and ZIPs, media and programs are
+refused with a reason. ZIP-based Office formats are never trusted: bytes are
+counted as they are actually decompressed, and markup carrying DOCTYPE/ENTITY
+declarations (or UTF-16 encoded XML) is refused.
 """
 from __future__ import annotations
 
@@ -11,9 +13,11 @@ import base64
 import binascii
 import csv
 import io
+import json
 import re
 import zipfile
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 MAX_FILES = 5
 MAX_IMAGES = 3
@@ -22,11 +26,40 @@ MAX_CHARS = 24_000
 MAX_UNZIPPED = 20 * 1024 * 1024
 MAX_PAGES = 30
 MAX_ROWS = 150
+MAX_COLS = 60
+MAX_SLIDES = 60
+MAX_MARKUP = 400_000        # characters of HTML or RTF read before stripping markup
 
-_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
-_TEXT_EXTS = {".txt", ".md", ".csv"}
-_ZIP_EXTS = {".docx", ".xlsx"}
-_ALLOWED = _IMAGE_EXTS | _TEXT_EXTS | _ZIP_EXTS | {".pdf"}
+# The browser turns every picture into a JPG, so the others only arrive here if it couldn't.
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif",
+               ".heic", ".heif", ".tif", ".tiff"}
+
+
+def _refusals() -> dict:
+    out = {}
+    for exts, why in (
+        ("zip rar 7z gz tgz tar bz2 xz", "Nova can't open ZIP files. Take the files out "
+                                         "and attach them directly."),
+        ("mp4 mov avi mkv webm wmv m4v mp3 wav m4a aac ogg flac",
+         "Nova can't watch or listen to files. Attach a transcript or a screenshot instead."),
+        ("exe msi apk app dmg iso dll bin jar deb rpm",
+         "Program files have nothing Nova can read."),
+        ("doc dot", "This is an older Word file. Save it as .docx or PDF and attach that."),
+        ("ppt pps", "This is an older PowerPoint file. Save it as .pptx or PDF and attach that."),
+        ("pages numbers odt ods odp epub",
+         "Nova can't read this format. Export it as a PDF and attach that."),
+        ("psd ai sketch fig indd", "Nova can't read design files. Export it as a PNG or PDF "
+                                   "and attach that."),
+        ("key", "This could be a private key, so it wasn't sent to your AI provider. "
+                "If it's a Keynote file, export it as a PDF."),
+        ("env pem p12 pfx ppk keystore jks kdbx",
+         "This file may hold passwords or keys, so it wasn't sent to your AI provider."),
+    ):
+        out.update({"." + e: why for e in exts.split()})
+    return out
+
+
+_REFUSED = _refusals()
 
 _EMAIL_LOCAL = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-")
 _PHONE = re.compile(
@@ -59,12 +92,28 @@ def image_type(data: bytes) -> str | None:
 # ---- text / csv -------------------------------------------------------------
 
 def _decode_text(data: bytes, name: str) -> str:
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):      # Windows "Unicode" text
+        return data.decode("utf-16", errors="replace")
     if b"\x00" in data:
         raise FileTextError(f"{name} looks like binary data, not a text file.")
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return data.decode("cp1252", errors="replace")
+
+
+def _extract_any(name: str, data: bytes) -> str:
+    """Any other type: used only when the bytes really are readable text."""
+    unreadable = FileTextError("Nova can't read this type of file. Export it as a PDF, "
+                               "Word or text file and attach that.")
+    try:
+        text = _decode_text(data, name)
+    except FileTextError:
+        raise unreadable from None
+    odd = len(re.findall("[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f\ufffd]", text))
+    if odd * 100 > len(text):
+        raise unreadable
+    return text
 
 
 def _cell(value) -> str:
@@ -95,13 +144,248 @@ def _table_text(rows: list[list]) -> str:
     return text
 
 
-def _extract_csv(name: str, data: bytes) -> str:
+def _extract_csv(name: str, data: bytes, delimiter: str = ",") -> str:
     text = _decode_text(data, name)
     try:
-        rows = [r for r in csv.reader(io.StringIO(text)) if any((c or "").strip() for c in r)]
-    except csv.Error as e:
-        raise _damaged(".csv") from e
+        rows = [r for r in csv.reader(io.StringIO(text), delimiter=delimiter, strict=True)
+                if any((c or "").strip() for c in r)]
+    except csv.Error:
+        # One stray quote only spoils its own line; later lines stay separate rows.
+        rows = []
+        limit = csv.field_size_limit()
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            if '"' not in line and len(line) <= limit:
+                row = line.split(delimiter)
+            else:
+                try:
+                    row = next(csv.reader([line], delimiter=delimiter), [])
+                except csv.Error:
+                    row = [line]
+            if any((c or "").strip() for c in row):
+                rows.append(row)
     return _table_text(rows)
+
+
+# ---- json, web pages, rtf and saved emails -----------------------------------
+
+def _json_cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _extract_json(name: str, data: bytes, lines: bool = False) -> str:
+    """A list of records reads as a table; anything else stays JSON."""
+    text = _decode_text(data, name)
+    try:
+        value = ([json.loads(ln) for ln in text.splitlines() if ln.strip()]
+                 if lines else json.loads(text))
+        if isinstance(value, dict) and len(value) == 1:       # {"customers": [...]}
+            inner = next(iter(value.values()))
+            if isinstance(inner, list) and inner and all(isinstance(v, dict) for v in inner):
+                value = inner
+        if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+            keys = list(dict.fromkeys(k for row in value for k in row))[:MAX_COLS]
+            return _table_text([keys] + [[_json_cell(row.get(k)) for k in keys]
+                                         for row in value])
+        return json.dumps(value, ensure_ascii=False, indent=1)
+    except (ValueError, RecursionError):
+        return text             # broken or unusual JSON is still readable
+
+
+_CELL = "\x00"
+
+
+class _PageText(HTMLParser):
+    _HIDDEN = {"script", "style", "template", "noscript", "svg"}
+    _BREAKS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+               "section", "article", "table", "ul", "ol", "title", "header", "footer"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.hidden, self.tables = [], 0, []
+
+    def _cell(self):
+        if self.tables:
+            row = self.tables[-1]
+            if row[0]:
+                self.parts.append(_CELL)
+            row[0] += 1
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._HIDDEN:
+            self.hidden += 1
+        elif tag == "table":
+            self.tables.append([0])
+        elif tag == "tr":
+            if self.tables:
+                self.tables[-1][0] = 0
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
+            self._cell()
+        elif tag in self._BREAKS:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag in self._HIDDEN:
+            return
+        if tag in ("td", "th"):
+            self._cell()
+        elif tag in self._BREAKS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self._HIDDEN:
+            self.hidden = max(0, self.hidden - 1)
+        elif tag == "table":
+            if self.tables:
+                self.tables.pop()
+            self.parts.append("\n")
+        elif tag == "tr":
+            if self.tables:
+                self.tables[-1][0] = 0
+            self.parts.append("\n")
+        elif tag in self._BREAKS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(re.sub(r"\s+", " ", data.replace(_CELL, "")))
+
+
+def _html_text(markup: str) -> str:
+    page = _PageText()
+    page.feed(markup[:MAX_MARKUP])
+    page.close()
+    lines = []
+    for raw in "".join(page.parts).splitlines():
+        line = " | ".join(" ".join(cell.split()) for cell in raw.split(_CELL)).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+_RTF = re.compile(r"\\([a-z]{1,32})(-?\d{1,10})? ?|\\'([0-9a-f]{2})|\\([^a-z])|([{}])|[\r\n]+|([^\\{}\r\n]+)",
+                  re.IGNORECASE)
+_RTF_SKIP = {"fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "themedata",
+             "datastore", "listtable", "listoverridetable", "rsidtbl", "generator",
+             "xmlnstbl", "latentstyles", "fldinst"}
+
+
+def _rtf_text(raw: str) -> str:
+    out, stack, skip, uc, drop = [], [], False, 1, 0
+    for m in _RTF.finditer(raw[:MAX_MARKUP]):
+        word, arg, hexed, sign, brace, plain = m.groups()
+        if brace == "{":
+            stack.append((skip, uc))
+            drop = 0
+        elif brace:
+            skip, uc = stack.pop() if stack else (False, 1)
+            drop = 0
+        elif word:
+            word = word.lower()
+            if word in _RTF_SKIP:
+                skip = True
+            elif skip:
+                continue
+            elif word in ("par", "line", "row", "sect", "page"):
+                out.append("\n")
+            elif word in ("tab", "cell"):
+                out.append("\t")
+            elif word == "uc":
+                uc = max(0, min(int(arg or 1), 8))
+            elif word == "u" and arg:
+                code = int(arg) % 65536
+                out.append("" if 0xD800 <= code <= 0xDFFF else chr(code))
+                drop = uc           # the stand-in characters that follow
+        elif sign == "*":
+            skip = True
+        elif not skip:
+            if hexed:
+                if drop:
+                    drop -= 1
+                else:
+                    out.append(bytes([int(hexed, 16)]).decode("cp1252", errors="replace"))
+            elif sign:
+                out.append({"~": " ", "_": "-"}.get(sign, sign if sign in "\\{}" else ""))
+            elif plain:
+                out.append(plain[drop:])
+                drop = max(0, drop - len(plain))
+    return "".join(out)
+
+
+def _eml_header(msg, name: str) -> str:
+    value = msg.get(name)
+    if value is None:
+        return ""
+    try:
+        from email.header import decode_header, make_header
+        value = str(make_header(decode_header(str(value))))
+    except Exception:
+        value = str(value)
+    return " ".join(value.split())
+
+
+def _extract_eml(name: str, data: bytes) -> str:
+    from email import policy
+    from email.parser import BytesParser
+    try:
+        msg = BytesParser(policy=policy.compat32).parsebytes(data)
+        head = [f"{h}: {v}" for h in ("From", "To", "Date", "Subject")
+                if (v := _eml_header(msg, h))]
+        plain = html_part = None
+        extra = []
+        stack = [msg]
+        while stack:
+            part = stack.pop()
+            ctype = part.get_content_type()
+            if part.is_multipart():
+                if ctype == "message/rfc822":
+                    if len(extra) < 20:
+                        extra.append(str(part.get_filename() or "file")[:120])
+                    continue
+                payload = part.get_payload()
+                if isinstance(payload, list):
+                    stack.extend(reversed(payload))
+                continue
+            disp = part.get_content_disposition()
+            filename = part.get_filename()
+            if disp == "attachment" or filename:
+                if len(extra) < 20:
+                    extra.append(str(filename or "file")[:120])
+                continue
+            if ctype == "text/plain" and plain is None:
+                plain = part
+            elif ctype == "text/html" and html_part is None:
+                html_part = part
+        body = plain if plain is not None else html_part
+        text = ""
+        if body is not None:
+            raw = body.get_payload(decode=True)
+            if raw is None:
+                raw = body.get_payload()
+            if isinstance(raw, str):
+                text = raw
+            elif raw:
+                charset = body.get_content_charset() or "utf-8"
+                try:
+                    text = raw.decode(charset)
+                except (LookupError, UnicodeDecodeError):
+                    try:
+                        text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        text = raw.decode("cp1252", errors="replace")
+            if body.get_content_type() == "text/html":
+                text = _html_text(text)
+    except Exception as e:
+        raise _damaged(".eml") from e
+    if extra:
+        text += "\n(Its attachments weren't read: " + ", ".join(extra) + ")"
+    return "\n".join(head) + "\n\n" + text
 
 
 # ---- zip-based office documents --------------------------------------------
@@ -169,6 +453,71 @@ def _extract_docx(name: str, data: bytes) -> str:
     if not text:
         raise FileTextError(f"{name} is empty.")
     return text
+
+
+def _extract_pptx(name: str, data: bytes) -> str:
+    slides = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            used = [0]
+            parts = sorted((int(m.group(1)), n) for n in z.namelist()
+                           if (m := re.fullmatch(r"ppt/slides/slide(\d{1,6})\.xml", n)))
+            if not parts:
+                raise _damaged(".pptx")
+            for num, part in parts[:MAX_SLIDES]:
+                root = _parse_xml(_read_member(z, part, used), ".pptx")
+                lines = ["".join(t.text or "" for t in p.iter() if _local(t.tag) == "t").strip()
+                         for p in root.iter() if _local(p.tag) == "p"]
+                lines = [ln for ln in lines if ln]
+                if lines:
+                    slides.append(f"Slide {num}\n" + "\n".join(lines))
+    except FileTextError:
+        raise
+    except Exception as e:
+        raise _damaged(".pptx") from e
+    if not slides:
+        raise FileTextError("These slides have no readable text. Attach a screenshot of them instead.")
+    return "\n\n".join(slides)
+
+
+def _extract_xls(name: str, data: bytes) -> str:
+    """Excel 97-2003. Many apps export a web page or CSV under this name."""
+    if data[:2] == b"PK":
+        return _extract_xlsx(name, data)
+    if data[:4] != b"\xd0\xcf\x11\xe0" and data[:1] != b"\x09":
+        text = _extract_any(name, data)
+        if text.lstrip()[:1] == "<":
+            return _html_text(text)
+        return _extract_csv(name, data, "\t" if "\t" in text[:2000] else ",")
+    try:
+        import xlrd
+    except ImportError as e:
+        raise FileTextError("This is an older Excel file. Save it as .xlsx and attach that.") from e
+    try:
+        book = xlrd.open_workbook(file_contents=data, logfile=io.StringIO(), on_demand=True)
+        tables = []
+        for i in range(min(book.nsheets, 3)):
+            sheet, rows = book.sheet_by_index(i), []
+            for n in range(sheet.nrows):
+                row = []
+                for c in sheet.row(n)[:_XLSX_MAX_COL]:
+                    v = c.value
+                    if c.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            v = xlrd.xldate_as_datetime(v, book.datemode).date().isoformat()
+                        except Exception:
+                            pass
+                    elif isinstance(v, float) and v.is_integer():
+                        v = int(v)
+                    row.append("" if c.ctype == xlrd.XL_CELL_ERROR else str(v))
+                if any(v.strip() for v in row):
+                    rows.append(row)
+            if rows:
+                tables.append(_table_text(rows))
+    except Exception as e:
+        raise FileTextError("This Excel file is damaged or password protected, "
+                            "so it can't be read.") from e
+    return "\n\n".join(tables)
 
 
 def _xlsx_shared(z: zipfile.ZipFile, used: list[int]) -> list[str]:
@@ -311,28 +660,49 @@ def _extract_pdf(name: str, data: bytes) -> str:
     return text
 
 
+def _markup(strip):
+    return lambda name, data: strip(_decode_text(data, name))
+
+
+_READERS = {
+    ".txt": lambda n, d: _decode_text(d, n),
+    ".csv": _extract_csv,
+    ".tsv": lambda n, d: _extract_csv(n, d, "\t"),
+    ".json": _extract_json,
+    ".jsonl": lambda n, d: _extract_json(n, d, lines=True),
+    ".html": _markup(_html_text),
+    ".rtf": _markup(_rtf_text),
+    ".eml": _extract_eml,
+    ".docx": _extract_docx,
+    ".pptx": _extract_pptx,
+    ".xlsx": _extract_xlsx,
+    ".xls": _extract_xls,
+    ".pdf": _extract_pdf,
+}
+_SAME_AS = {".md": ".txt", ".htm": ".html", ".ndjson": ".jsonl", ".geojson": ".json",
+            ".docm": ".docx", ".pptm": ".pptx", ".ppsx": ".pptx", ".xlsm": ".xlsx"}
+_PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----")
+
+
+def _ext(name: str) -> str:
+    return "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
 def extract(name: str, data: bytes) -> str:
     """Plain text of one file, or FileTextError with a member-facing reason."""
-    ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    if ext in (".txt", ".md"):
-        text = _decode_text(data, name).strip()
-        if not text:
-            raise FileTextError(f"{name} is empty.")
-        return text
-    if ext == ".csv":
-        text = _extract_csv(name, data).strip()
-        if not text:
-            raise FileTextError(f"{name} is empty.")
-        return text
-    if ext == ".docx":
-        return _extract_docx(name, data)
-    if ext == ".xlsx":
-        return _extract_xlsx(name, data)
-    if ext == ".pdf":
-        return _extract_pdf(name, data)
-    raise FileTextError(
-        "That file type isn't supported. Attach one of these: .pdf, .docx, "
-        ".xlsx, .csv, .txt, .md, .jpg, .jpeg, .png, .webp.")
+    ext = _ext(name)
+    if name.lower().startswith(".env"):
+        ext = ".env"
+    if ext in _REFUSED:
+        raise FileTextError(_REFUSED[ext])
+    if data[:5] == b"%PDF-":
+        ext = ".pdf"
+    text = _READERS.get(_SAME_AS.get(ext, ext), _extract_any)(name, data).strip()
+    if not text:
+        raise FileTextError(f"{name} is empty.")
+    if _PRIVATE_KEY.search(text):
+        raise FileTextError(_REFUSED[".pem"])
+    return text
 
 
 # ---- personal data ----------------------------------------------------------
@@ -501,11 +871,11 @@ def prepare(files) -> dict:
     names = [name for name, _ in items]
     images, docs, skipped = [], [], []
     for name, blob in items:
-        ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        ext = _ext(name)
         detected = image_type(blob)
         if ext in _IMAGE_EXTS:
             if detected is None:
-                skipped.append({"name": name, "reason": "it isn't a valid JPG, PNG or WebP image."})
+                skipped.append({"name": name, "reason": "it can't be opened as a picture. Send it as a JPG or PNG."})
                 continue
             mime = detected
         elif detected is not None:
