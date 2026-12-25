@@ -40,6 +40,7 @@ const NovaChat = (() => {
     flight: null,                   // the one request in progress
     notice: null,                   // {text, action, label} shown above the composer
     drafts: new Map(), files: new Map(), view: 0, context: null, said: "",
+    landedNew: null,               // chat id a new chat just received (same conversation)
   });
   let S = fresh(), owner = "";
   const views = new Set();
@@ -320,6 +321,7 @@ const NovaChat = (() => {
   async function open(id) {
     const s = S, view = ++S.view;
     S.notice = null;
+    S.landedNew = null;
     if (!id) { S.chat = null; emit(); return; }
     try {
       const chat = await api(url(id));
@@ -344,6 +346,7 @@ const NovaChat = (() => {
       if (e.status === 404 && s === S) {
         S.threads = S.threads.filter((t) => t.id !== id);
         S.chat = null;
+        S.landedNew = null;
       }
     }
   }
@@ -452,6 +455,7 @@ const NovaChat = (() => {
         S.drafts.delete(0);
         f.landedChat = chat.id;         // queued/processing attachments follow the chat
       }
+      S.landedNew = (f.thread == null && S.chat == null) ? chat.id : null;
       S.chat = chat; S.notice = null;
     } else toast(`Nova replied in “${chat.title}”`, "ok");
     const last = chat.messages[chat.messages.length - 1] || {};
@@ -731,14 +735,552 @@ async function openNovaSendReview(pid) {
 
 /* ---- one view of the chat: wires a stream, composer and status line ---- */
 
-function novaView(root, { botSize, onPaint, onLeave }) {
+let novaUiSeq = 0, openPopCloser = null;
+const novaLiveViews = new Set();
+function pruneNovaViews() {
+  for (const v of [...novaLiveViews]) if (!v.root.isConnected) v.dispose();
+}
+window.addEventListener("hashchange", () => {
+  pruneNovaViews();
+  setTimeout(pruneNovaViews, 0);
+});
+
+function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
   const find = (s) => root.querySelector(s);
   const stream = find("[data-stream]"), form = find("form"), input = find("textarea"), note = find("[data-notice]");
   const status = find("[data-status]"), left = find("[data-left]"), chip = find("[data-context]");
   const tray = find("[data-files]"), filesNote = find("[data-files-note]");
   const fileInput = find("[data-file-input]");
-  wireNovaVoice(input);
+  const voice = wireNovaVoice(input);
   let shown = "", key = null;
+
+  /* ---- chat-space ring and usage pop-up ---- */
+  const normSpace = (s) => ({
+    messages: Math.max(0, Math.floor(Number(s?.messages) || 0)),
+    max_messages: Math.max(1, Math.floor(Number(s?.max_messages) || 24)),
+    percent: Math.min(100, Math.max(0, Math.round(Number(s?.percent) || 0))),
+  });
+  let space = normSpace(null);
+  const inputRow = find(".nova-input-row");
+  const micBtn = inputRow?.querySelector(".nova-mic");
+  const ringId = `nova-usage-pop-${++novaUiSeq}`;
+  const ring = document.createElement("button");
+  ring.type = "button";
+  ring.className = "nova-ring";
+  ring.setAttribute("aria-controls", ringId);
+  ring.setAttribute("aria-expanded", "false");
+  ring.setAttribute("aria-label", "Chat space 0% used. Show usage");
+  ring.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+    '<circle class="nova-ring-track" cx="12" cy="12" r="9"/>' +
+    '<circle class="nova-ring-arc" cx="12" cy="12" r="9" pathLength="100" stroke-dasharray="100 100"/>' +
+    '</svg>';
+  if (micBtn) micBtn.before(ring);
+  else if (input) input.after(ring);
+  else inputRow?.appendChild(ring);
+  const ringArc = ring.querySelector(".nova-ring-arc");
+  const pop = document.createElement("div");
+  pop.className = "nova-usage-pop";
+  pop.id = ringId;
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "Chat usage");
+  pop.hidden = true;
+  let popOpen = false;
+
+  function renderRing() {
+    const p = space.percent;
+    ring.setAttribute("aria-label", `Chat space ${p}% used. Show usage`);
+    ring.classList.toggle("is-high", p >= 80);
+    if (ringArc) ringArc.style.strokeDashoffset = String(100 - p);
+    ring.setAttribute("aria-expanded", String(popOpen));
+  }
+
+  function usagePopHtml() {
+    const countPct = Math.floor(space.messages * 100 / space.max_messages);
+    const lengthLimited = space.percent > countPct;
+    let html = `<section class="nova-usage-sec">
+      <h3>Chat space</h3>
+      <p class="nova-usage-pct">${space.percent}% used</p>
+      <div class="nova-usage-bar" role="img" aria-label="${space.percent}% used"><span style="width:${space.percent}%"></span></div>
+      <p class="nova-usage-count">${space.messages} of ${space.max_messages} messages</p>
+      <p class="nova-usage-note">When full, Nova turns older messages into a short summary.</p>
+      ${lengthLimited ? '<p class="nova-usage-note">Long messages fill the space faster.</p>' : ""}
+    </section>`;
+    const ai = window.NovaAi;
+    if (!ai || !ai.configured) return html;
+    const active = (ai.profiles || []).find((p) => p.active);
+    const provider = String(ai.provider || active?.provider || "");
+    const model = String(ai.model || active?.model || "");
+    const counts = (ai.usage || []).find((u) => u.provider === provider && u.model === model) || {};
+    const fmt = (n) => {
+      const v = Number(n);
+      return (Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0).toLocaleString("en-US");
+    };
+    const unreported = Number(counts.unreported || 0);
+    return html + `<section class="nova-usage-sec" aria-label="Active model usage">
+      <h3>Active model</h3>
+      <p class="nova-usage-model">${esc(provider)}${provider && model ? " · " : ""}${esc(model)}</p>
+      <dl class="nova-usage-stats">
+        <div><dt>Requests</dt><dd>${esc(fmt(counts.requests || 0))}</dd></div>
+        <div><dt>Tokens</dt><dd>${esc(fmt(counts.tokens || 0))}</dd></div>
+      </dl>
+      <p class="nova-usage-note">All-time, for this model</p>
+      ${unreported > 0 ? '<p class="nova-usage-note">Some requests didn\'t report tokens, so this total is partial.</p>' : ""}
+    </section>`;
+  }
+
+  function renderPop() {
+    if (!popOpen) return;
+    pop.innerHTML = usagePopHtml();
+  }
+
+  function positionPop() {
+    if (!popOpen) return;
+    const box = inputRow?.closest(".nova-input") || inputRow || ring;
+    const br = box.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const pr = pop.getBoundingClientRect();
+    const w = Math.min(pr.width || 290, Math.max(1, vw - 16));
+    const h = pr.height || 0;
+    let left = br.left + (br.width - w) / 2;
+    left = Math.min(Math.max(8, left), Math.max(8, vw - w - 8));
+    let top = br.top - h - 8;
+    if (top < 8) top = 8;
+    if (h && top + h > vh - 8) top = Math.max(8, vh - h - 8);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function onPopDocClick(e) {
+    if (!popOpen) return;
+    if (pop.contains(e.target) || ring.contains(e.target)) return;
+    closePop();
+  }
+  function onPopKey(e) {
+    if (e.key !== "Escape" || !popOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    closePop({ focusRing: true });
+  }
+  const onAi = () => {
+    if (!popOpen) return;
+    renderPop();
+    positionPop();
+  };
+  function openPop() {
+    if (popOpen) return;
+    if (openPopCloser && openPopCloser !== closePop) openPopCloser();
+    openPopCloser = closePop;
+    popOpen = true;
+    ring.setAttribute("aria-expanded", "true");
+    pop.hidden = false;
+    renderPop();
+    document.body.appendChild(pop);
+    positionPop();
+    document.addEventListener("click", onPopDocClick);
+    window.addEventListener("keydown", onPopKey, true);
+    window.addEventListener("resize", positionPop);
+    window.addEventListener("nova-ai", onAi);
+    if (typeof refreshNovaModels === "function") {
+      Promise.resolve(refreshNovaModels()).then(() => {
+        if (popOpen) { renderPop(); positionPop(); }
+      }).catch(() => {});
+    }
+  }
+  function closePop({ focusRing = false } = {}) {
+    if (!popOpen) return;
+    popOpen = false;
+    pop.hidden = true;
+    ring.setAttribute("aria-expanded", "false");
+    pop.innerHTML = "";
+    pop.remove();
+    document.removeEventListener("click", onPopDocClick);
+    window.removeEventListener("keydown", onPopKey, true);
+    window.removeEventListener("resize", positionPop);
+    window.removeEventListener("nova-ai", onAi);
+    if (openPopCloser === closePop) openPopCloser = null;
+    if (focusRing && ring.isConnected) ring.focus({ preventScroll: true });
+  }
+  ring.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (popOpen) closePop();
+    else openPop();
+  });
+
+  /* ---- message navigator (full page) ---- */
+  let nav = null, navLines = null, navPop = null, navBtn = null;
+  let navItems = [], navOpen = false, navCurrent = -1, navPointerType = "";
+  let navCloseTimer = 0, navRaf = 0, navHighlightTimer = 0, navHighlightEl = null;
+  let navHighlightIndex = -1, navHighlightUntil = 0;
+  let syncNav = () => {}, placeNav = () => {}, positionNavPop = () => {};
+  let closeNav = () => {}, clearNavHighlight = () => {};
+
+  if (navigator) {
+    const chat = find(".nova-chat") || stream.parentElement;
+    nav = document.createElement("nav");
+    nav.className = "nova-nav";
+    nav.setAttribute("aria-label", "Your messages");
+    nav.hidden = true;
+    navLines = document.createElement("div");
+    navLines.className = "nova-nav-lines";
+    navPop = document.createElement("div");
+    navPop.className = "nova-nav-pop";
+    navPop.id = `nova-msg-list-${++novaUiSeq}`;
+    navPop.setAttribute("role", "group");
+    navPop.setAttribute("aria-label", "Messages");
+    navPop.hidden = true;
+    nav.append(navLines, navPop);
+    chat.appendChild(nav);
+    navBtn = find("#novaMsgs");
+    if (navBtn) {
+      navBtn.setAttribute("aria-controls", navPop.id);
+      navBtn.hidden = true;
+      navBtn.setAttribute("aria-expanded", "false");
+    }
+
+    const isPhone = () => window.matchMedia("(max-width: 940px)").matches;
+
+    function closeNavSync() {
+      if (!navOpen) return;
+      navOpen = false;
+      navPop.hidden = true;
+      if (navBtn) navBtn.setAttribute("aria-expanded", "false");
+      document.removeEventListener("click", onNavDocClick);
+      window.removeEventListener("keydown", onNavKey, true);
+      window.removeEventListener("resize", positionNavPop);
+      clearTimeout(navCloseTimer);
+      navCloseTimer = 0;
+    }
+
+    function onNavDocClick(e) {
+      if (!navOpen) return;
+      if (nav.contains(e.target) || (navBtn && navBtn.contains(e.target))) return;
+      closeNavSync();
+    }
+    function onNavKey(e) {
+      if (e.key !== "Escape" || !navOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      const insidePop = navPop.contains(document.activeElement);
+      closeNavSync();
+      if (insidePop) {
+        const line = navLines.querySelector(`.nova-nav-line[data-index="${navCurrent}"]`);
+        const target = isPhone() && navBtn && !navBtn.hidden ? navBtn : (line || navBtn || stream);
+        target?.focus({ preventScroll: true });
+      }
+    }
+
+    function placeNavPop() {
+      if (!navOpen) return;
+      const vw = window.innerWidth || document.documentElement.clientWidth;
+      const vh = window.innerHeight || document.documentElement.clientHeight;
+      const pr = navPop.getBoundingClientRect();
+      const w = Math.min(pr.width || 300, Math.max(1, vw - 16));
+      const h = pr.height || 0;
+      let left, top;
+      if (isPhone()) {
+        const br = (navBtn && !navBtn.hidden ? navBtn : nav).getBoundingClientRect();
+        left = br.left;
+        top = br.bottom + 6;
+      } else {
+        const br = navLines.getBoundingClientRect();
+        left = br.right + 10;
+        top = br.top + (br.height - h) / 2;
+      }
+      left = Math.min(Math.max(8, left), Math.max(8, vw - w - 8));
+      top = Math.min(Math.max(8, top), Math.max(8, vh - h - 8));
+      navPop.style.left = `${Math.round(left)}px`;
+      navPop.style.top = `${Math.round(top)}px`;
+    }
+
+    function updateNavCurrentClasses() {
+      if (!nav) return;
+      navLines.querySelectorAll(".nova-nav-line").forEach((b, i) => {
+        b.classList.toggle("is-current", i === navCurrent);
+      });
+      navPop.querySelectorAll(".nova-nav-item").forEach((b, i) => {
+        if (i === navCurrent) b.setAttribute("aria-current", "true");
+        else b.removeAttribute("aria-current");
+      });
+    }
+
+    function navLabel(el) {
+      const textEl = el.querySelector(".nova-text");
+      let txt = "";
+      if (textEl) {
+        try { txt = textEl.innerText || textEl.textContent || ""; }
+        catch { txt = textEl.textContent || ""; }
+      }
+      txt = txt.replace(/\s+/g, " ").trim();
+      const names = [...el.querySelectorAll(".nova-filechip")]
+        .map((c) => (c.textContent || "").trim()).filter(Boolean).join(", ");
+      if (names && (!txt || txt === NOVA_FILES_TEXT)) txt = names;
+      return txt || names || "Message";
+    }
+
+    function buildNavLines() {
+      const activeIdx = navLines.contains(document.activeElement)
+        ? document.activeElement.dataset.index : null;
+      navLines.replaceChildren(...navItems.map((it, i) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "nova-nav-line";
+        b.dataset.index = String(i);
+        b.setAttribute("aria-label", `Message ${i + 1}: ${it.label}`);
+        b.title = `Message ${i + 1}`;
+        if (i === navCurrent) b.classList.add("is-current");
+        return b;
+      }));
+      if (activeIdx != null) {
+        const b = [...navLines.querySelectorAll(".nova-nav-line")]
+          .find((x) => x.dataset.index === activeIdx);
+        b?.focus({ preventScroll: true });
+      }
+    }
+
+    function buildNavList() {
+      const activeIdx = navPop.contains(document.activeElement)
+        ? document.activeElement.dataset.index : null;
+      navPop.replaceChildren(...navItems.map((it, i) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "nova-nav-item";
+        b.dataset.index = String(i);
+        if (i === navCurrent) b.setAttribute("aria-current", "true");
+        const txt = document.createElement("span");
+        txt.className = "nova-nav-item-txt";
+        txt.textContent = it.label;
+        const num = document.createElement("span");
+        num.className = "nova-nav-item-num";
+        num.textContent = String(i + 1);
+        b.append(txt, num);
+        return b;
+      }));
+      if (activeIdx != null) {
+        const b = [...navPop.querySelectorAll(".nova-nav-item")]
+          .find((x) => x.dataset.index === activeIdx);
+        b?.focus({ preventScroll: true });
+      }
+    }
+
+    function updateCurrent() {
+      if (!nav || nav.hidden || !navItems.length) return;
+      let idx = 0;
+      const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight <= 4;
+      if (atBottom) idx = navItems.length - 1;
+      else {
+        const sr = stream.getBoundingClientRect();
+        const lim = sr.top + 44;
+        for (let i = 0; i < navItems.length; i++) {
+          if (navItems[i].el.getBoundingClientRect().top <= lim) idx = i;
+          else break;
+        }
+      }
+      if (idx === navCurrent) {
+        updateNavCurrentClasses();
+        return;
+      }
+      navCurrent = idx;
+      updateNavCurrentClasses();
+    }
+
+    function cancelNavClose() {
+      clearTimeout(navCloseTimer);
+      navCloseTimer = 0;
+    }
+    function scheduleNavClose() {
+      cancelNavClose();
+      navCloseTimer = setTimeout(() => { navCloseTimer = 0; closeNavSync(); }, 180);
+    }
+
+    function focusNavItem(which) {
+      const items = [...navPop.querySelectorAll(".nova-nav-item")];
+      if (!items.length) return;
+      const target = which === "current"
+        ? (items[Math.max(0, navCurrent)] || items[0]) : items[0];
+      target.focus({ preventScroll: true });
+    }
+
+    function openNav(reason, { focusList = false } = {}) {
+      if (!nav || nav.hidden || navItems.length < 3) return;
+      cancelNavClose();
+      if (navOpen) {
+        if (focusList) focusNavItem(reason === "button" ? "current" : "first");
+        return;
+      }
+      navOpen = true;
+      buildNavList();
+      navPop.hidden = false;
+      if (navBtn) navBtn.setAttribute("aria-expanded", "true");
+      placeNavPop();
+      document.addEventListener("click", onNavDocClick);
+      window.addEventListener("keydown", onNavKey, true);
+      window.addEventListener("resize", positionNavPop);
+      if (focusList) focusNavItem(reason === "button" ? "current" : "first");
+    }
+
+    closeNav = (opts = {}) => {
+      closeNavSync();
+      if (opts.focus) {
+        if (isPhone() && navBtn && !navBtn.hidden) navBtn.focus({ preventScroll: true });
+        else {
+          const line = navLines.querySelector(`.nova-nav-line[data-index="${navCurrent}"]`);
+          (line || stream).focus({ preventScroll: true });
+        }
+      }
+    };
+
+    clearNavHighlight = () => {
+      clearTimeout(navHighlightTimer);
+      navHighlightTimer = 0;
+      if (navHighlightEl) navHighlightEl.classList.remove("nova-msg-target");
+      navHighlightEl = null;
+      navHighlightIndex = -1;
+      navHighlightUntil = 0;
+    };
+
+    function highlightNav(index) {
+      clearNavHighlight();
+      const item = navItems[index];
+      if (!item) return;
+      navHighlightIndex = index;
+      navHighlightUntil = Date.now() + 1500;
+      navHighlightEl = item.el;
+      item.el.classList.add("nova-msg-target");
+      navHighlightTimer = setTimeout(() => {
+        if (navHighlightEl) navHighlightEl.classList.remove("nova-msg-target");
+        navHighlightEl = null;
+        navHighlightIndex = -1;
+        navHighlightUntil = 0;
+        navHighlightTimer = 0;
+      }, 1500);
+    }
+
+    function chooseNav(index) {
+      const item = navItems[index];
+      if (!item) return;
+      const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const sr = stream.getBoundingClientRect();
+      const elTop = item.el.getBoundingClientRect().top - sr.top + stream.scrollTop;
+      const maxTop = Math.max(0, stream.scrollHeight - stream.clientHeight);
+      const top = Math.max(0, Math.min(maxTop, elTop - 24));
+      try { stream.scrollTo({ top, behavior: reduced ? "auto" : "smooth" }); }
+      catch { stream.scrollTop = top; }
+      if (reduced) updateCurrent();
+      highlightNav(index);
+      closeNavSync();
+      stream.focus({ preventScroll: true });
+    }
+
+    placeNav = () => {
+      if (!nav || nav.hidden || !navLines) return;
+      if (isPhone()) return;
+      const parent = nav.offsetParent || chat;
+      const cr = parent.getBoundingClientRect();
+      const sr = stream.getBoundingClientRect();
+      const h = navLines.offsetHeight || 0;
+      const centerY = (sr.top - cr.top) + stream.clientHeight / 2;
+      nav.style.top = `${Math.round(Math.max(8, centerY - h / 2))}px`;
+    };
+    positionNavPop = placeNavPop;
+
+    syncNav = () => {
+      if (!nav) return;
+      navItems = [...stream.querySelectorAll(".nova-msg.me")].map((el) => ({
+        el, label: navLabel(el),
+      }));
+      const show = navItems.length >= 3;
+      nav.hidden = !show;
+      if (navBtn) navBtn.hidden = !show;
+      root.classList.toggle("nova-nav-on", show);
+      if (!show) {
+        closeNavSync();
+        navLines.replaceChildren();
+        navPop.replaceChildren();
+        return;
+      }
+      buildNavLines();
+      nav.classList.toggle("is-dense", navItems.length > 12);
+      if (navOpen) {
+        buildNavList();
+        placeNavPop();
+      } else {
+        navPop.hidden = true;
+      }
+      if (navHighlightIndex >= 0 && Date.now() < navHighlightUntil) {
+        const item = navItems[navHighlightIndex];
+        if (item) { item.el.classList.add("nova-msg-target"); navHighlightEl = item.el; }
+        else clearNavHighlight();
+      }
+      placeNav();
+      updateCurrent();
+    };
+
+    navLines.addEventListener("mouseenter", () => { openNav("hover"); });
+    navLines.addEventListener("mouseleave", scheduleNavClose);
+    navLines.addEventListener("focusin", (e) => {
+      if (e.target.closest(".nova-nav-line")) openNav("focus");
+    });
+    navLines.addEventListener("pointerdown", (e) => {
+      navPointerType = e.pointerType || "";
+    });
+    navLines.addEventListener("pointercancel", () => { navPointerType = ""; });
+    navLines.addEventListener("click", (e) => {
+      const line = e.target.closest(".nova-nav-line");
+      if (!line) return;
+      const pointer = navPointerType;
+      navPointerType = "";
+      if (pointer === "mouse") {
+        const idx = Number(line.dataset.index);
+        if (Number.isInteger(idx)) chooseNav(idx);
+        return;
+      }
+      openNav(pointer ? "touch" : "click");
+    });
+    navLines.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (!e.target.closest(".nova-nav-line")) return;
+      navPointerType = "";
+      e.preventDefault();
+      openNav("key", { focusList: true });
+    });
+    navPop.addEventListener("mouseenter", cancelNavClose);
+    navPop.addEventListener("mouseleave", scheduleNavClose);
+    navPop.addEventListener("click", (e) => {
+      const b = e.target.closest(".nova-nav-item");
+      if (!b) return;
+      const i = Number(b.dataset.index);
+      if (Number.isInteger(i)) chooseNav(i);
+    });
+    nav.addEventListener("focusout", () => {
+      setTimeout(() => {
+        if (!navOpen) return;
+        if (nav.contains(document.activeElement)) return;
+        if (navBtn && navBtn.contains(document.activeElement)) return;
+        closeNavSync();
+      }, 0);
+    });
+    if (navBtn) {
+      navBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (navOpen) closeNavSync();
+        else openNav("button", { focusList: true });
+      });
+    }
+    stream.addEventListener("scroll", () => {
+      if (!nav || nav.hidden) return;
+      if (navRaf) return;
+      navRaf = requestAnimationFrame(() => { navRaf = 0; updateCurrent(); });
+    }, { passive: true });
+  }
+
+  const onWindowResize = () => {
+    if (popOpen) positionPop();
+    if (navigator) { placeNav(); if (navOpen) positionNavPop(); }
+  };
+  window.addEventListener("resize", onWindowResize);
 
   const intro = () => `<div class="nova-intro">${window.NovaFur.html(botSize, "nova-intro-bot")}
     <h2>What can I help you with?</h2><div class="nova-prompts">${
@@ -761,6 +1303,16 @@ function novaView(root, { botSize, onPaint, onLeave }) {
     const S = NovaChat.state, f = S.flight, here = f && NovaChat.mine(f);
     const working = here ? (f.settling ? "Checking what happened to your last message…" : f.doing || "Nova is thinking…")
       : S.chat?.pending ? "Nova is working on a message from another tab…" : "";
+    const nextKey = S.chat?.id || 0;
+    const adopted = key === 0 && nextKey !== 0 && S.chat?.id === nextKey && S.landedNew === nextKey;
+    const chatChanged = key !== null && nextKey !== key;
+    if (chatChanged && !adopted) {
+      voice?.stop?.({ silent: true, clearMessage: true });
+      closePop();
+      closeNav();
+      clearNavHighlight();
+    }
+    let repainted = false;
     if (what !== "status") {
       let html;
       const atEnd = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
@@ -786,7 +1338,9 @@ function novaView(root, { botSize, onPaint, onLeave }) {
         if (same) [...stream.querySelectorAll("details")].forEach((d, i) => { if (open[i] != null) d.open = open[i]; });
         window.NovaFur.paint(stream);
         stream.scrollTop = stay ? top : stream.scrollHeight;
+        repainted = true;
       }
+      if (repainted || chatChanged) syncNav();
       const files = NovaChat.files();
       if (tray) {
         const trayHtml = files.length ? novaTrayHtml(files) : "";
@@ -803,10 +1357,16 @@ function novaView(root, { botSize, onPaint, onLeave }) {
       chip.hidden = !S.context;
       if (S.context) chip.innerHTML = `<span>About: ${esc(S.context.name)}</span>
         <button type="button" class="nova-x" data-context-x aria-label="Stop using this campaign">${wic("x")}</button>`;
-      if (input && document.activeElement !== input || key !== (S.chat?.id || 0) || !NovaChat.text() || !input?.value) {
-        if (input) input.value = NovaChat.text();
+      if (input) {
+        if (adopted && input.value && NovaChat.text() !== input.value) NovaChat.draft(input.value);
+        const want = NovaChat.text();
+        if ((document.activeElement !== input || key !== nextKey || !want || !input.value)
+            && input.value !== want) input.value = want;
       }
-      key = S.chat?.id || 0;
+      key = nextKey;
+      space = normSpace(S.chat?.space);
+      renderRing();
+      if (popOpen) { renderPop(); positionPop(); }
       size();
       onPaint?.(S);
       if (atEnd) stream.scrollTop = stream.scrollHeight;    // the notice or chip took some room
@@ -826,9 +1386,11 @@ function novaView(root, { botSize, onPaint, onLeave }) {
     if ((b = at("[data-drop]"))) { NovaChat.dropFile(b.dataset.drop); input?.focus(); return; }
     if ((b = at("[data-prompt]"))) {
       if (!input) return;
-      input.value = b.dataset.prompt; NovaChat.draft(input.value); size(); input.focus();
-    } else if ((b = at("[data-say]"))) NovaChat.send({ text: b.dataset.say });
-    else if ((b = at("[data-go]"))) {
+      input.value = b.dataset.prompt; NovaChat.draft(input.value); voice?.edit?.(); size(); input.focus();
+    } else if ((b = at("[data-say]"))) {
+      voice?.stop?.({ silent: true, clearMessage: true });
+      NovaChat.send({ text: b.dataset.say });
+    } else if ((b = at("[data-go]"))) {
       const last = S.chat?.messages.at(-1);
       const a = last?.actions?.[b.dataset.go];
       if (a) {
@@ -908,9 +1470,10 @@ function novaView(root, { botSize, onPaint, onLeave }) {
     });
     form.onsubmit = (e) => {
       e.preventDefault();
-      const text = input.value.trim();
       const files = NovaChat.files();
       if (NovaChat.state.flight || !NovaChat.state.ready || files.some((a) => a.busy)) return;
+      voice?.stop?.({ silent: true, clearMessage: true });
+      const text = input.value.trim();
       if (!text && !files.length) return;
       input.value = "";
       const fields = { text: text || NOVA_FILES_TEXT };
@@ -918,9 +1481,35 @@ function novaView(root, { botSize, onPaint, onLeave }) {
       NovaChat.send(fields, { typed: true, draft: text });
     };
   }
-  NovaChat.attach({ alive: () => root.isConnected, paint });
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    closePop();
+    closeNav();
+    clearNavHighlight();
+    clearTimeout(navCloseTimer);
+    cancelAnimationFrame(navRaf);
+    navRaf = 0;
+    pop.remove();
+    window.removeEventListener("resize", onWindowResize);
+    novaLiveViews.delete(viewEntry);
+  };
+  const viewEntry = { root, dispose };
+  novaLiveViews.add(viewEntry);
+  pruneNovaViews();
+  NovaChat.attach({
+    alive: () => {
+      if (!root.isConnected) dispose();
+      return !disposed && root.isConnected;
+    },
+    paint,
+  });
   paint();
-  return { input, paint };
+  return {
+    input, paint, voice,
+    closeOverlays: () => { closePop(); closeNav(); },
+  };
 }
 
 const NOVA_FILES_TEXT = "Analyze these files and work out my ideal customer.";
@@ -964,6 +1553,7 @@ NV.assistant = async (el) => {
       <header class="nova-bar">
         <button type="button" class="btn sm" id="novaToggle" aria-controls="novaHistory">History</button>
         <strong id="novaTitle">Nova</strong>
+        <button type="button" class="btn sm nova-msgs" id="novaMsgs" hidden aria-haspopup="true" aria-expanded="false">Messages</button>
         <button type="button" class="btn sm" id="novaMemory">Memory</button>
         <details class="nova-options" hidden>
           <summary class="btn sm" aria-label="Chat options">•••</summary>
@@ -989,13 +1579,15 @@ NV.assistant = async (el) => {
   const paintList = () => {
     find("#novaList").innerHTML = novaThreadsHtml(NovaChat.state, search.value);
   };
-  const { input } = novaView(shell, { botSize: 120, onPaint(S) {
+  const { input, voice, closeOverlays } = novaView(shell, { botSize: 120, navigator: true, onPaint(S) {
     find("#novaTitle").textContent = S.chat?.title || "New chat";
     options.hidden = !S.chat;
     paintList();
     window.BgFx?.sync();
   } });
   const go = async (id) => {
+    voice?.stop?.({ silent: true, clearMessage: true });
+    closeOverlays?.();
     if (small()) historyOpen(false);
     await NovaChat.open(id);
     if (!small() && shell.isConnected) input?.focus();
@@ -1095,10 +1687,13 @@ NV.assistant = async (el) => {
     };
     histBtn.onclick = () => history(hist.hidden);
     find.oninput = paintHist;
+    let voice = null;
     hist.onclick = async (e) => {
       const b = e.target.closest("[data-thread]");
       if (!b) return;
       history(false);
+      voice?.stop?.({ silent: true, clearMessage: true });
+      view?.closeOverlays?.();
       await NovaChat.open(Number(b.dataset.thread));
       if (!panel.hidden) input.focus();
     };
@@ -1107,6 +1702,10 @@ NV.assistant = async (el) => {
     });
 
     const toggle = (open = panel.hidden) => {
+      if (!open) {
+        voice?.stop?.({ silent: true, clearMessage: true });
+        view?.closeOverlays?.();
+      }
       const had = panel.contains(document.activeElement);
       panel.hidden = !open;
       if (!open) history(false);
@@ -1116,15 +1715,17 @@ NV.assistant = async (el) => {
         const s = $w("[data-stream]"); s.scrollTop = s.scrollHeight; }
       else if (had) (fab.offsetParent ? fab : phone).focus();
     };
-    const { input } = novaView(panel, { botSize: 72, onLeave: () => toggle(false), onPaint(S) {
+    const view = novaView(panel, { botSize: 72, onLeave: () => toggle(false), onPaint(S) {
       $w("[data-title]").textContent = S.chat?.title || "New chat";
       paintHist();
     } });
+    const input = view.input;
+    voice = view.voice;
     toggle(false);
     phone.onclick = fab.onclick = () => toggle();
     $w("#novaWClose").onclick = () => toggle(false);
     $w("#novaWFull").onclick = () => toggle(false);
-    $w("#novaWNew").onclick = () => { NovaChat.open(null); input.focus(); };
+    $w("#novaWNew").onclick = () => { voice?.stop?.({ silent: true, clearMessage: true }); view?.closeOverlays?.(); NovaChat.open(null); input.focus(); };
     $w("#novaWMemory").onclick = () => { toggle(false); openNovaMemory(); };
     panel.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;

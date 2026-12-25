@@ -351,6 +351,103 @@ class StaticServingTest(ServerTestBase):
         self.assertEqual(int(headers["Content-Length"]), len(raw2))
 
 
+class LegalPagesTest(ServerTestBase):
+    """The public Terms and Privacy pages, reachable without a session.
+    Their clean addresses are exact aliases only, so traversal protection and
+    the API auth gate stay exactly as before."""
+
+    AUTO_AUTH = False
+
+    PAGES = [
+        ("/terms", "/privacy", b"<h1>Terms and Conditions</h1>"),
+        ("/terms/", "/privacy", b"<h1>Terms and Conditions</h1>"),
+        ("/privacy", "/terms", b"<h1>Privacy Policy</h1>"),
+        ("/privacy/", "/terms", b"<h1>Privacy Policy</h1>"),
+    ]
+
+    def test_legal_pages_served_without_signin(self):
+        for path, other, heading in self.PAGES:
+            status, raw, _, ctype = self.get(path, want_raw=True)
+            self.assertEqual(status, 200, path)
+            self.assertIn("text/html", ctype, path)
+            self.assertIn(heading, raw, path)
+            self.assertIn(b'lang="en"', raw, path)
+            self.assertIn(b'name="viewport"', raw, path)
+            self.assertIn(b"Last updated: 26 December 2026", raw, path)
+            self.assertIn(b'href="/css/legal.css"', raw, path)
+            self.assertIn(b'src="/js/legal.js"', raw, path)
+            self.assertIn(f'href="{other}"'.encode(), raw, path)
+            self.assertIn(b'<a class="legal-back" href="/">Back to Outreach</a>', raw, path)
+            # No inline scripts or handlers; no email address or mailto link.
+            self.assertNotIn(b"<script>", raw, path)
+            self.assertNotIn(b" onclick=", raw.lower(), path)
+            self.assertNotIn(b"mailto:", raw.lower(), path)
+            self.assertNotIn(b"@", raw, path)
+
+    def test_legal_pages_head_works(self):
+        for path, _, _ in self.PAGES:
+            status, raw, headers, ctype = self.request(
+                "HEAD", path, want_raw=True)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(raw, b"", path)
+            self.assertIn("text/html", ctype, path)
+            self.assertGreater(int(headers.get("Content-Length") or 0), 0, path)
+
+    def test_private_apis_still_need_signin(self):
+        for path in ("/api/companies", "/api/contacts", "/api/dashboard",
+                     "/api/mailboxes", "/api/assistant/threads", "/api/ai/key"):
+            status, body, _, _ = self.get(path)
+            self.assertEqual(status, 401, path)
+            self.assertIn("authentication", body["error"], path)
+
+    def test_traversal_still_refused(self):
+        for path in (
+            "/terms/../../outreach/server.py",
+            "/privacy/../../outreach/server.py",
+            "/terms/%2e%2e/%2e%2e/outreach/server.py",
+            "/privacy/%2e%2e/%2e%2e/outreach/server.py",
+            "/%2e%2e/%2e%2e/outreach/server.py",
+            "/terms/..%2f..%2foutreach%2fserver.py",
+            "/privacy/%2e%2e%5coutreach%5cserver.py",
+        ):
+            status, raw, _, _ = self.get(path, want_raw=True)
+            self.assertIn(status, (400, 403, 404), path)
+            self.assertNotIn(b"ThreadingHTTPServer", raw, path)
+
+    def test_legal_links_and_assets_present(self):
+        status, css, _, _ = self.get("/css/legal.css", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b"prefers-color-scheme", css)
+        self.assertIn(b"[data-theme=\"dark\"]", css)
+        status, js, _, _ = self.get("/js/legal.js", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b'localStorage.getItem("outreach.ui.lasttheme")', js)
+        self.assertIn(b"setAttribute(\"data-theme\"", js)
+        status, appjs, _, _ = self.get("/js/app.js", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b'By creating an account, you agree to the', appjs)
+        self.assertIn(b'<p class="login-legal">', appjs)
+        self.assertIn(b'href="/terms" target="_blank" rel="noopener noreferrer"', appjs)
+        self.assertIn(b'href="/privacy" target="_blank" rel="noopener noreferrer"', appjs)
+        status, appcss, _, _ = self.get("/css/app.css", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b".login-legal", appcss)
+        self.assertIn(b".login-terms", appcss)
+        status, newjs, _, _ = self.get("/js/new.js", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b'<div class="nav-legal">', newjs)
+        self.assertIn(b'href="/terms" target="_blank" rel="noopener noreferrer"', newjs)
+        self.assertIn(b'href="/privacy" target="_blank" rel="noopener noreferrer"', newjs)
+        self.assertIn(b'"Sent (simulated)"', newjs)
+        status, newcss, _, _ = self.get("/css/new.css", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b".nav-legal", newcss)
+        status, updates, _, _ = self.get("/js/updates.js", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b'id: "2026-12-26c"', updates)
+        self.assertIn(b"Terms and Conditions and a Privacy Policy", updates)
+
+
 class HostOriginHardeningTest(ServerTestBase):
     def test_get_with_untrusted_host_rejected(self):
         status, body, _, _ = self.get("/", host=f"evil.example:{self.port}")

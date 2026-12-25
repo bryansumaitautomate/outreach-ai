@@ -2,6 +2,21 @@
    To announce something, add an entry at the TOP of UPDATES, in plain words a
    member would use. `items` are [kind, text, optional link]; kind is new|better|fixed. */
 const UPDATES = [
+  { id: "2026-12-26d", date: "26 December 2026", title: "See how full a chat is and jump between your messages", items: [
+    ["new", "A small ring in Nova's message box shows how full the current chat is. Click it to see the chat's space and your model's all-time requests and tokens.", "#/assistant"],
+    ["new", "On the Nova page, the lines at the left of the chat mark the messages you sent. Hover or click them to open a list and jump to any message. On phones, tap Messages in the header.", "#/assistant"],
+  ] },
+  { id: "2026-12-26c", date: "26 December 2026", title: "Terms and Privacy Policy", items: [
+    ["new", "Terms and Conditions and a Privacy Policy are now available from the sign-in page and the sidebar."],
+  ] },
+  { id: "2026-12-26b", date: "26 December 2026", title: "A simpler Home page", items: [
+    ["new", "Home is simpler. What needs you comes first, followed by clear results and your campaigns. New accounts get a short setup checklist instead of zeros and an empty chart."],
+    ["better", "The sent count now includes emails that got a reply or bounced, so it no longer drops when someone replies."],
+    ["fixed", "The Reject and Delete buttons on Review now line up with the email above them."],
+  ] },
+  { id: "2026-12-26a", date: "26 December 2026", title: "Type with your voice in Nova", items: [
+    ["new", "Tap the mic in Nova and talk. Your words appear in the message box as you speak. Choose English or Filipino; nothing is sent until you press Send.", "#/assistant"],
+  ] },
   { id: "2026-12-25d", date: "25 December 2026", title: "Add people straight to a campaign", items: [
     ["new", "Add people straight to a campaign page: type or paste email addresses, upload a CSV file, or pick from Contacts. No list needed.", "#/campaigns"],
     ["new", "When you upload a CSV file, match each column to a ready-made field or your own custom variable, such as pain_point. Use it in an email as {{pain_point}}."],

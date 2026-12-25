@@ -23,7 +23,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from . import api, config, db as dbmod, filetext, models, scheduler, timezones
+from . import api, assistant, config, db as dbmod, filetext, models, scheduler, timezones
 from .api import ApiError
 
 LEASE = 180             # seconds without progress before a turn counts as cut off
@@ -90,8 +90,9 @@ def _thread(conn, scope, thread_id):
 
 
 def _view(conn, scope, row):
+    messages = json.loads(row["messages"])
     out = {"id": row["id"], "title": row["title"], "revision": row["revision"],
-           "messages": json.loads(row["messages"])}
+           "messages": messages, "space": assistant.chat_space(messages)}
     if any(r.get("proposal") for m in out["messages"] for r in m.get("results") or []):
         out["proposals"] = {str(p["id"]): _card(p) for p in conn.execute(
             "SELECT * FROM nova_proposals WHERE thread_id=? AND user_id=? AND workspace=?",

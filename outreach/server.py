@@ -35,6 +35,15 @@ STATIC_TYPES = {
     ".md": "text/plain; charset=utf-8",
 }
 
+# Clean public addresses for the standalone legal pages. Exact matches only,
+# so path-traversal protection still applies to every other static request.
+STATIC_ALIASES = {
+    "/terms": "/terms.html",
+    "/terms/": "/terms.html",
+    "/privacy": "/privacy.html",
+    "/privacy/": "/privacy.html",
+}
+
 # (method, regex, handler, needs-id-group-names)
 ROUTES = [
     ("GET",    r"^/api/meta$", api.meta),
@@ -510,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.command in ("GET", "HEAD"):
-            self._serve_static(path)
+            self._serve_static(STATIC_ALIASES.get(path, path))
         else:
             self._json(405, {"error": "method not allowed"})
 

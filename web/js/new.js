@@ -296,7 +296,12 @@
     <button class="nav-collapse" id="navCollapse" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9.5" y1="4" x2="9.5" y2="20"/></svg>
       <span class="nav-collapse-lbl">Collapse</span>
-    </button>`;
+    </button>
+    <div class="nav-legal">
+      <a href="/terms" target="_blank" rel="noopener noreferrer">Terms</a>
+      <span aria-hidden="true">·</span>
+      <a href="/privacy" target="_blank" rel="noopener noreferrer">Privacy</a>
+    </div>`;
 
   let _mode = "new";
   let _builtMode = null;
@@ -599,98 +604,186 @@ function emptyState(icon, title, body, ctaHtml) {
    ===================================================================== */
 NV.home = async (el) => {
   const [mbR, dashR, campsR] = await Promise.all([
-    api("/api/mailboxes").catch(() => ({ mailboxes: [] })),
-    api("/api/dashboard").catch(() => ({ metrics: {}, review_queue_count: 0 })),
-    api("/api/campaigns").catch(() => ({ campaigns: [] })),
+    api("/api/mailboxes").then((r) => r.mailboxes || []).catch(() => null),
+    api("/api/dashboard").catch(() => null),
+    api("/api/campaigns").catch(() => null),
   ]);
-  const mbx = mbR.mailboxes || [];
+  // A failed dashboard must never look like a brand-new, empty account.
+  if (!dashR || !campsR) {
+    el.innerHTML = wrap(`<div class="w-dash-card w-dash-error">
+      <p>Couldn't load your dashboard.</p>
+      <button type="button" class="btn" id="dashRetry">Try again</button>
+    </div>`);
+    const retry = $("#dashRetry", el);
+    if (retry) retry.addEventListener("click", () => { if (window.__navigate) window.__navigate(); });
+    return;
+  }
   const m = dashR.metrics || {};
   const funnel = m.funnel || {};
   const pending = dashR.review_queue_count || 0;
-  const camps = campsR.campaigns || [];
+  const camps = Array.isArray(campsR.campaigns) ? campsR.campaigns : [];
   paintCampaignAlerts(camps);
-  const alerts = campaignProblems(camps).slice(0, 3).map(([c, text]) => `
-    <div class="w-note bad w-note-cta" role="status">${wic("send")}<div><strong>${esc(c.name)}</strong> ${esc(text)}</div>
-      <a class="btn sm" href="#/campaign/${c.id}">See why</a></div>`).join("");
+
   const contacts = m.contacts || 0;
-  const sent = funnel.sent || 0, replied = funnel.replied || 0, bounced = funnel.bounced || 0;
+  const replied = funnel.replied || 0;
+  const bounced = funnel.bounced || 0;
+  const sentTotal = (funnel.sent || 0) + replied + bounced;
+  const replyRate = (m.reply_rate != null)
+    ? m.reply_rate : (sentTotal ? Math.round((replied / sentTotal) * 100) : 0);
 
+  // A failed mailbox request is "unknown", not "none connected".
+  const mbxKnown = Array.isArray(mbR);
+  const mbx = mbxKnown ? mbR : [];
   const hasMbx = mbx.length > 0;
-  // Either way of sending counts: a verified mailbox or a connected domain.
   const verified = LIVE || mbx.some((x) => x.smtp_verified_at);
-  const anyCampaign = camps.length > 0;
-  const campNoDrafts = camps.find((c) => (c.message_count || 0) === 0);
+  const newestCamp = camps.reduce((a, c) => (!a || (c.id || 0) > (a.id || 0)) ? c : a, null);
+  const step4Action = pending > 0
+    ? { label: `Review ${pending}`, href: "#/review" }
+    : { label: "Open campaign", href: newestCamp ? `#/campaign/${esc(newestCamp.id)}` : "#/campaigns" };
 
-  // Single most-relevant next action.
-  let next;
-  if (!verified && !hasMbx) {
-    next = { ic: "mail", title: "Connect a sender", href: "#/mailbox", cta: "Connect mailbox",
-      desc: "Outreach sends from your own mailbox or your own domain. Connect a mailbox here, or a domain under Sending domains." };
-  } else if (!verified) {
-    next = { ic: "mail", title: "Verify your mailbox", href: "#/mailbox", cta: "Verify now",
-      desc: "Your mailbox is added but not verified. Verify it so you can send and check replies." };
-  } else if (contacts === 0) {
-    next = { ic: "users", title: "Add your first contacts", href: "#/contacts", cta: "Add contacts",
-      desc: "Add the people you want to reach — by hand, by CSV import, or by finding companies." };
-  } else if (!anyCampaign) {
-    next = { ic: "send", title: "Create your first campaign", href: "#/campaigns", cta: "New campaign",
-      desc: "A campaign turns your contacts into email drafts you review before anything sends." };
-  } else if (pending > 0) {
-    next = { ic: "review", title: `Review ${pending} draft${pending > 1 ? "s" : ""}`, href: "#/review", cta: `Review ${pending}`,
-      desc: "Drafts are waiting for your approval. Nothing is sent until you approve it." };
-  } else if (campNoDrafts) {
-    next = { ic: "send", title: `Generate drafts for “${esc(campNoDrafts.name)}”`, href: `#/campaign/${campNoDrafts.id}`, cta: "Open campaign",
-      desc: "This campaign has no drafts yet. Open it to create drafts for your contacts." };
-  } else if (sent > 0) {
-    next = { done: true, ic: "check", title: "You’re all caught up", href: "#/campaigns", cta: "View results",
-      desc: `${sent} sent · ${replied} replied · ${bounced} bounced. Open a campaign to see the details.` };
-  } else {
-    next = { ic: "send", title: "Generate drafts", href: "#/campaigns", cta: "Open campaigns",
-      desc: "Open a campaign and create drafts for your contacts." };
-  }
-
-  // Getting-started progress (real state).
   const steps = [
-    { done: verified, label: "Connect a mailbox or sending domain", href: "#/mailbox" },
-    { done: contacts > 0, label: "Add contacts to reach", href: "#/contacts" },
-    { done: anyCampaign, label: "Create a campaign", href: "#/campaigns" },
-    { done: sent > 0 || replied > 0, label: "Review, approve & activate", href: "#/review" },
+    {
+      done: verified,
+      label: "Connect a mailbox or sending domain",
+      action: mbxKnown && hasMbx
+        ? { label: "Verify now", href: "#/mailbox" }
+        : mbxKnown ? { label: "Connect", href: "#/mailbox" }
+          : { label: "Open mailbox", href: "#/mailbox" },
+      help: mbxKnown && hasMbx
+        ? "Your mailbox is added but not verified yet. Verify it so you can send and check replies."
+        : mbxKnown
+          ? "Connect your own mailbox or sending domain so approved emails can go out."
+          : "Open My Mailbox to check whether a mailbox or sending domain is connected.",
+    },
+    {
+      done: contacts > 0,
+      label: "Add contacts",
+      action: { label: "Add contacts", href: "#/contacts" },
+      help: "Add the people you want to reach, by hand, from a CSV file or from Find prospects.",
+    },
+    {
+      done: camps.length > 0,
+      label: "Create a campaign",
+      action: { label: "New campaign", href: "#/campaigns" },
+      help: "A campaign turns your contacts into drafts you review before anything sends.",
+    },
+    {
+      done: sentTotal > 0,
+      label: "Review, approve and activate",
+      action: step4Action,
+      help: pending > 0
+        ? "Drafts are waiting for your approval. Nothing sends until you approve them."
+        : "Open your campaign to create drafts and get it ready to send.",
+    },
   ];
   const doneCount = steps.filter((s) => s.done).length;
-  const allDone = doneCount === steps.length;
-  const progressPct = Math.round((doneCount / steps.length) * 100);
-  const sentLabel = LIVE ? "Sent" : "Sent (sim)";
+  const setupMode = sentTotal === 0 && doneCount < steps.length;
+  const stepPct = Math.round((doneCount / steps.length) * 100);
+
+  // Heading: greeting + date, escaped once by wHead (title) and here (sub).
   const firstName = ME && ME.display_name ? ME.display_name.split(" ")[0] : "";
   const hour = new Date().getHours();
   const greet = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
-
   const dateLine = new Date().toLocaleDateString(undefined,
     { weekday: "long", month: "long", day: "numeric" });
+  const headHtml = wHead(`${greet}${firstName ? ", " + firstName : ""}`, esc(dateLine));
 
-  // Hero — the single next action, prominent and calm.
-  const hero = `
-    <div class="w-hero2 ${next.done ? "done" : ""}">
-      <div class="w-hero2-main">
-        <span class="w-hero2-eyebrow">${next.done ? "All caught up" : "Your next step"}</span>
-        <h2 class="w-hero2-title">${esc(next.title)}</h2>
-        <p class="w-hero2-desc">${esc(next.desc)}</p>
-        <a class="btn primary w-hero2-cta" href="${next.href}">${esc(next.cta)} →</a>
+  const problems = campaignProblems(camps);
+  const problemIds = new Set(problems.map(([c]) => String(c.id)));
+  const problemRows = problems.slice(0, 3).map(([c, text]) => ({
+    dot: "bad",
+    html: `“${esc(c.name || "Campaign")}” ${esc(text)}`,
+    label: "See why",
+    href: `#/campaign/${esc(c.id)}`,
+  }));
+  if (problems.length > 3) {
+    const more = problems.length - 3;
+    problemRows.push({
+      dot: "bad",
+      html: `${more} more campaign${more === 1 ? "" : "s"} need${more === 1 ? "s" : ""} attention`,
+      label: "See all",
+      href: "#/campaigns",
+    });
+  }
+  const todoList = (rows) => `<ul class="w-dash-todo">${rows.map((r) => `
+    <li class="w-dash-todo-item">
+      <span class="w-dash-dot is-${r.dot}" aria-hidden="true"></span>
+      <span class="w-dash-todo-txt">${r.html}</span>
+      <a class="w-dash-act" href="${r.href}">${esc(r.label)}</a>
+    </li>`).join("")}</ul>`;
+
+  // To do rows for normal mode, in priority order.
+  const todoRows = [];
+  if (!setupMode) {
+    todoRows.push(...problemRows);
+    if (!verified && mbxKnown) {
+      if (hasMbx) {
+        todoRows.push({ dot: "warn", html: "Your mailbox isn't verified yet.",
+          label: "Verify", href: "#/mailbox" });
+      } else {
+        todoRows.push({ dot: "warn", html: "No sender is connected, so nothing can send.",
+          label: "Connect", href: "#/mailbox" });
+      }
+    }
+    if (pending > 0) {
+      todoRows.push({
+        dot: "info",
+        html: pending === 1 ? "1 email needs your review" : `${pending} emails need your review`,
+        label: "Review", href: "#/review",
+      });
+    }
+    camps.filter((c) => {
+      if (c.status === "active" || c.status === "completed" || problemIds.has(String(c.id))) return false;
+      const s = c.stats || {};
+      return ((s.approved || 0) + (s.scheduled || 0)) > 0;
+    }).slice(0, 2).forEach((c) => {
+      const s = c.stats || {};
+      const n = (s.approved || 0) + (s.scheduled || 0);
+      const why = c.status === "paused" ? "it is paused" : "it hasn't been started";
+      todoRows.push({
+        dot: "warn",
+        html: `“${esc(c.name || "Campaign")}” has ${n} approved email${n === 1 ? "" : "s"} waiting because ${why}`,
+        label: "Open", href: `#/campaign/${esc(c.id)}`,
+      });
+    });
+    camps.filter((c) =>
+      c.status !== "completed" && (c.message_count || 0) === 0 && !problemIds.has(String(c.id))
+    ).slice(0, 2).forEach((c) => {
+      todoRows.push({
+        dot: "muted",
+        html: `“${esc(c.name || "Campaign")}” has no drafts yet`,
+        label: "Open", href: `#/campaign/${esc(c.id)}`,
+      });
+    });
+  }
+
+  // Get started card (setup mode only).
+  let firstOpen = true;
+  const stepsHtml = steps.map((s, i) => {
+    const isNext = !s.done && firstOpen;
+    if (isNext) firstOpen = false;
+    return `<li class="w-dash-step${s.done ? " is-done" : ""}${isNext ? " is-next" : ""}">
+      <span class="w-dash-step-mark" aria-hidden="true">${s.done ? wic("check") : (i + 1)}</span>
+      <span class="w-dash-step-main">
+        <span class="w-dash-step-lbl">${esc(s.label)}${s.done ? '<span class="w-dash-sr"> (done)</span>' : ""}</span>
+        ${isNext ? `<span class="w-dash-step-help">${esc(s.help)}</span>` : ""}
+      </span>
+      ${isNext ? `<a class="btn primary w-dash-step-btn" href="${s.action.href}">${esc(s.action.label)}</a>` : ""}
+    </li>`;
+  }).join("");
+  const setupCard = setupMode ? `
+    <section class="w-dash-card w-dash-setup" aria-labelledby="dashSetupTitle">
+      <div class="w-dash-setup-head">
+        <h2 id="dashSetupTitle" class="w-dash-card-title">Get started</h2>
+        <span class="w-dash-count">${doneCount} of ${steps.length} done</span>
       </div>
-      <span class="w-hero2-ic">${wic(next.ic)}</span>
-    </div>`;
+      <div class="w-dash-progress" role="progressbar" aria-label="Setup progress" aria-valuemin="0" aria-valuemax="${steps.length}" aria-valuenow="${doneCount}">
+        <span style="width:${stepPct}%"></span>
+      </div>
+      <ol class="w-dash-steps">${stepsHtml}</ol>
+    </section>` : "";
 
-  // Four quiet stat chips.
-  const stat = (n, k, href, tone) => `
-    <a class="w-stat2 ${tone || ""}" href="${href}">
-      <span class="w-stat2-n">${n}</span><span class="w-stat2-k">${esc(k)}</span></a>`;
-  const statsRow = `<div class="w-stats2">
-    ${stat(contacts, "Contacts", "#/contacts", "")}
-    ${stat(pending, pending === 1 ? "Needs review" : "Need review", "#/review", pending ? "warn" : "")}
-    ${stat(sent, sentLabel, "#/campaigns", "")}
-    ${stat(replied, "Replied", "#/campaigns", replied ? "ok" : "")}
-  </div>`;
-
-  // Richer: a real 14-day send sparkline + headline rates.
+  // Results card (only once something has been sent).
   const days = [];
   const today = new Date();
   for (let i = 13; i >= 0; i--) {
@@ -700,77 +793,86 @@ NV.home = async (el) => {
   const byDay = m.sent_by_day || {};
   const maxDay = Math.max(1, ...days.map((k) => byDay[k] || 0));
   const total14 = days.reduce((s, k) => s + (byDay[k] || 0), 0);
-  const replyRate = (m.reply_rate != null) ? m.reply_rate : (sent ? Math.round((replied / sent) * 100) : 0);
-  const bars = days.map((k) => {
+  const barsHtml = days.map((k) => {
     const n = byDay[k] || 0;
-    const h = n ? Math.max(10, Math.round(100 * n / maxDay)) : 0;
-    return `<span class="w-spark-col" title="${esc(fmtDay(k))}: ${n} ${LIVE ? "sent" : "simulated"}">
-      <span class="w-spark-bar${n ? "" : " z"}" style="height:${h}%"></span></span>`;
+    const h = n ? Math.max(8, Math.round(100 * n / maxDay)) : 0;
+    return `<span class="w-dash-barcol"><span class="w-dash-bar${n ? "" : " is-zero"}" style="height:${h}%" title="${esc(fmtDay(k))}: ${n} ${LIVE ? "sent" : "simulated"}"></span></span>`;
   }).join("");
-  const activityCard = `
-    <div class="w-card2">
-      <div class="w-card2-head"><h3>Activity</h3><span class="w-faint">last 14 days</span></div>
-      <div class="w-spark">${bars}</div>
-      <div class="w-spark-foot">
-        <span><strong>${total14}</strong> ${LIVE ? "sent" : "simulated"}</span>
-        <span><strong>${replyRate}%</strong> reply rate</span>
-        <span><strong>${bounced}</strong> bounced</span>
+  const chartHtml = total14
+    ? `<div class="w-dash-chart" role="img" aria-label="Emails sent, last 14 days: ${total14} total">${barsHtml}</div>`
+    : `<p class="w-dash-chart-empty">Nothing sent in the last 14 days</p>`;
+  const resultsCard = sentTotal > 0 ? `
+    <section class="w-dash-card w-dash-results" aria-labelledby="dashResultsTitle">
+      <h2 id="dashResultsTitle" class="w-dash-card-title">Results</h2>
+      <div class="w-dash-stats">
+        <div class="w-dash-stat"><span class="w-dash-stat-n">${sentTotal}</span><span class="w-dash-stat-k">${LIVE ? "Sent" : "Sent (simulated)"}</span></div>
+        <div class="w-dash-stat"><span class="w-dash-stat-n">${replied}</span><span class="w-dash-stat-k">Replied</span></div>
+        <div class="w-dash-stat"><span class="w-dash-stat-n">${replyRate}%</span><span class="w-dash-stat-k">Reply rate</span></div>
+        <div class="w-dash-stat"><span class="w-dash-stat-n">${bounced}</span><span class="w-dash-stat-k">Bounced</span></div>
       </div>
-    </div>`;
+      <p class="w-dash-chart-cap">Emails sent, last 14 days</p>
+      ${chartHtml}
+    </section>` : "";
 
-  // Campaigns at a glance (cleaner card).
-  const campRows = camps.slice(0, 5).map((c) => `
-    <a class="w-camprow" href="#/campaign/${c.id}">
-      <span class="w-grow"><span class="w-li-main">${esc(c.name || "Campaign")}</span>
-        <span class="w-li-sub">${c.message_count || 0} draft${(c.message_count || 0) === 1 ? "" : "s"} · ${c.step_count || 0} step${(c.step_count || 0) === 1 ? "" : "s"}</span></span>
-      ${campaignStatusPill(c.status)}
-      <span class="w-camprow-go">${wic("chevron")}</span>
-    </a>`).join("");
-  const campaignsCard = anyCampaign ? `
-    <div class="w-card2">
-      <div class="w-card2-head"><h3>Campaigns</h3><a class="w-link" href="#/campaigns">All →</a></div>
-      <div class="w-camplist">${campRows}</div>
-    </div>` : "";
-
-  // Getting started — compact, only while incomplete.
-  const checklist = steps.map((s) => `
-    <li class="w-check ${s.done ? "on" : ""}">
-      <span class="w-check-box">${s.done ? wic("check") : ""}</span>
-      <a class="w-grow" href="${s.href}">${esc(s.label)}</a>
+  // Campaigns card: 5 newest.
+  const campSummary = (c) => {
+    const s = c.stats || {};
+    const sent = (s.sent || 0) + (s.replied || 0) + (s.bounced || 0);
+    const drafts = c.message_count || 0;
+    if (sent > 0) return `${sent} sent · ${s.replied || 0} replied`;
+    if (drafts > 0) return `${drafts} draft${drafts === 1 ? "" : "s"}`;
+    return "No drafts yet";
+  };
+  const campRowsHtml = camps.slice(0, 5).map((c) => `
+    <li class="w-dash-camp-item">
+      <a class="w-dash-camp-link" href="#/campaign/${esc(c.id)}">
+        <span class="w-dash-camp-main">
+          <span class="w-dash-camp-name">${esc(c.name || "Campaign")}</span>
+          <span class="w-dash-camp-sub">${esc(campSummary(c))}</span>
+        </span>
+        ${campaignStatusPill(c.status)}
+      </a>
     </li>`).join("");
-  const gsCard = !allDone ? `
-    <div class="w-card2">
-      <div class="w-card2-head"><h3>Getting started</h3><span class="w-faint">${doneCount}/${steps.length}</span></div>
-      <div class="w-meter" style="margin:2px 0 14px"><span style="width:${progressPct}%"></span></div>
-      <ul class="w-checklist">${checklist}</ul>
-    </div>` : "";
-
-  // When fully set up, the side column shows a quiet "what's next" card.
-  const sideDone = `
-    <div class="w-card2">
-      <div class="w-card2-head"><h3>Shortcuts</h3></div>
-      <ul class="w-checklist">
-        <li class="w-check on"><span class="w-check-box">${wic("review")}</span><a class="w-grow" href="#/review">Review queue</a></li>
-        <li class="w-check on"><span class="w-check-box">${wic("users")}</span><a class="w-grow" href="#/contacts">Add contacts</a></li>
-        <li class="w-check on"><span class="w-check-box">${wic("shield")}</span><a class="w-grow" href="#/domain">Sending domains</a></li>
-      </ul>
-    </div>`;
-
-  el.innerHTML = wrap(`
-    ${wHead(`${greet}${firstName ? ", " + esc(firstName) : ""}`, esc(dateLine))}
-    ${alerts ? `<div class="w-problems">${alerts}</div>` : ""}
-    ${hero}
-    ${statsRow}
-    <div class="w-home-cols">
-      <div class="w-home-main">
-        ${activityCard}
-        ${campaignsCard}
+  const campsCard = camps.length ? `
+    <section class="w-dash-card w-dash-camps" aria-labelledby="dashCampsTitle">
+      <div class="w-dash-card-head">
+        <h2 id="dashCampsTitle" class="w-dash-card-title">Campaigns</h2>
+        <a class="w-dash-more" href="#/campaigns">See all</a>
       </div>
-      <div class="w-home-side">
-        ${allDone ? sideDone : gsCard}
+      <ul class="w-dash-camp-list">${campRowsHtml}</ul>
+    </section>` : "";
+
+  if (setupMode) {
+    el.innerHTML = wrap(`
+      ${headHtml}
+      ${problemRows.length ? `<section class="w-dash-card w-dash-todo-card">${todoList(problemRows)}</section>` : ""}
+      ${setupCard}
+      ${campsCard}
+    `);
+  } else {
+    el.innerHTML = wrap(`
+      <div class="w-dash-head">
+        ${headHtml}
+        <button type="button" class="btn primary w-dash-new" id="dashNewCampaign">New campaign</button>
       </div>
-    </div>
-  `);
+      <section class="w-dash-card w-dash-todo-card" aria-labelledby="dashTodoTitle">
+        <div class="w-dash-card-head"><h2 id="dashTodoTitle" class="w-dash-card-title">To do</h2></div>
+        ${todoRows.length ? todoList(todoRows)
+          : `<div class="w-dash-caught">${wic("check")}<span>You're all caught up.</span></div>`}
+      </section>
+      ${resultsCard}
+      ${campsCard}
+    `);
+    const newBtn = $("#dashNewCampaign", el);
+    if (newBtn) newBtn.addEventListener("click", async () => {
+      if (typeof openNewCampaign !== "function") { location.hash = "#/campaigns"; return; }
+      newBtn.disabled = true;
+      try {
+        const snd = await api("/api/senders").catch(() => ({ senders: [], domains: [] }));
+        openNewCampaign(snd.senders || [], snd.domains || []);
+      } finally { newBtn.disabled = false; }
+    });
+  }
 };
 NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
 
@@ -780,130 +882,446 @@ NV.dashboard = NV.home;   // existing #/dashboard links land on the new Home
    sends email and never bypasses review — drafts land in the Review queue.
    Only navigation actions reach the UI, as links.
    ===================================================================== */
+const NOVA_VOICE_LANG_KEY = "outreach.ui.novaVoiceLang";
+const NOVA_VOICE_TEXT = {
+  blocked: "Your microphone is blocked. Allow it in your browser's site settings, then try again.",
+  audio: "No microphone was found.",
+  network: "Voice typing needs an internet connection. Check it and try again.",
+  language: "Your browser can't listen in that language. Try the other one.",
+  unsupported: "Voice typing doesn't work in this browser. Try Chrome, Edge or Safari.",
+  quiet: "Stopped listening because it was quiet. Tap the mic to continue.",
+  full: "Your message is full (4,000 characters).",
+  stopped: "Voice typing stopped. Tap the mic to try again.",
+};
+let activeNovaVoice = null;
+
 function wireNovaVoice(input) {
-  if (!input) return;
+  if (!input) return { stop() {}, edit() {} };
+  const noop = () => {};
   const mic = document.createElement("button");
   mic.type = "button";
   mic.className = "nova-mic";
-  mic.title = "Record voice";
+  mic.setAttribute("aria-pressed", "false");
+  mic.title = "Type with your voice";
   mic.setAttribute("aria-label", mic.title);
   mic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>';
   input.after(mic);
-  mic.onclick = () => {
-    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
-      return toast("Recording needs a supported browser on HTTPS or localhost.", "bad");
-    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const dialog = document.createElement("dialog");
-    dialog.className = "nova-voice";
-    dialog.setAttribute("aria-label", "Voice recorder");
-    dialog.innerHTML = `<h3>Voice recorder</h3>
-      <p class="w-hint">Audio stays in this browser until you download it or close this recorder.</p>
-      ${Speech ? '<label><input type="checkbox" checked> Transcribe with browser speech recognition</label><p class="w-hint">Your browser may send audio to its speech service. Only text you send goes to Nova.</p>' : '<p class="w-hint">This browser supports recording only. Use keyboard dictation for text.</p>'}
-      <div class="w-row"><button class="btn primary" data-record>Start recording</button>
-        <span data-time>0:00</span></div>
-      <p role="status"></p>
-      <audio controls hidden></audio><a class="w-link" hidden>Download recording</a>
-      <textarea rows="4" hidden aria-label="Voice transcript" maxlength="4000"></textarea>
-      <div class="modal-actions"><button class="btn" data-close>Close</button>
-        <button class="btn primary" data-use hidden>Insert text</button></div>`;
-    document.body.appendChild(dialog);
-    const find = s => dialog.querySelector(s);
-    const record = find("[data-record]"), audio = find("audio"), download = find("a");
-    const transcript = find("textarea"), use = find("[data-use]"), status = find("[role=status]");
-    let stream, recorder, recognition, timer, url;
-    const chunks = [];
-    const endTracks = () => stream?.getTracks().forEach(t => t.stop());
-    function stop() {
-      clearInterval(timer);
-      if (recorder?.state === "recording") recorder.stop();
-      recognition?.stop();
-      endTracks();
+
+  const row = document.createElement("div");
+  row.className = "nova-dictation";
+  row.hidden = true;
+  row.innerHTML = `<div class="nova-dictation-head">
+      <span class="nova-dictation-state" data-voice-state hidden></span>
+      <div class="nova-dictation-langs" role="group" aria-label="Voice typing language">
+        <button type="button" class="nova-dictation-lang" data-voice-lang="en" aria-pressed="false">English</button>
+        <button type="button" class="nova-dictation-lang" data-voice-lang="fil" aria-pressed="false">Filipino</button>
+      </div>
+    </div>
+    <p class="nova-dictation-note">Your browser may send your voice to its own speech service.</p>
+    <p class="nova-dictation-msg" data-voice-msg hidden></p>`;
+  const form = input.closest("form");
+  if (form) form.after(row);
+  else (input.parentElement || document.body).appendChild(row);
+  const live = document.createElement("span");
+  live.className = "nova-sr";
+  live.setAttribute("role", "status");
+  live.setAttribute("aria-live", "polite");
+  row.after(live);
+  const stateEl = row.querySelector("[data-voice-state]");
+  const msgEl = row.querySelector("[data-voice-msg]");
+  const langBtns = [...row.querySelectorAll("[data-voice-lang]")];
+
+  function readLang() {
+    try {
+      const saved = localStorage.getItem(NOVA_VOICE_LANG_KEY);
+      if (saved === "en" || saved === "fil") return saved;
+    } catch (e) { /* ignore */ }
+    const nav = String(navigator.language || "").toLowerCase();
+    return nav.startsWith("fil") || nav.startsWith("tl") ? "fil" : "en";
+  }
+  let langChoice = readLang();
+  let listening = false, session = null;
+  let restartTimer = 0, silenceTimer = 0, quickEnds = 0;
+  let base = input.value, owned = input.value, phrase = "", message = "";
+  let selfInput = false, observer = null, globals = false;
+
+  function recognitionLang() {
+    if (langChoice === "fil") return "fil-PH";
+    const nav = String(navigator.language || "");
+    return nav.toLowerCase().startsWith("en") ? nav : "en-US";
+  }
+  function announce(text) { live.textContent = text; }
+  function updateUI() {
+    mic.classList.toggle("is-listening", listening);
+    mic.setAttribute("aria-pressed", String(listening));
+    const label = listening ? "Stop listening" : "Type with your voice";
+    mic.title = label;
+    mic.setAttribute("aria-label", label);
+    stateEl.hidden = !listening;
+    stateEl.textContent = listening ? "Listening…" : "";
+    for (const b of langBtns) {
+      const on = b.dataset.voiceLang === langChoice;
+      b.setAttribute("aria-pressed", String(on));
+      b.classList.toggle("is-on", on);
     }
-    const close = () => dialog.close();
-    dialog.onclose = () => {
-      stop();
-      if (url) URL.revokeObjectURL(url);
-      window.removeEventListener("hashchange", close);
-      window.removeEventListener("pagehide", close);
-      dialog.remove();
-    };
-    window.addEventListener("hashchange", close);
-    window.addEventListener("pagehide", close);
-    find("[data-close]").onclick = close;
-    use.onclick = () => {
-      const text = [input.value.trim(), transcript.value.trim()].filter(Boolean).join(" ");
-      if (text.length > 4000) { status.textContent = "Shorten the transcript to fit 4,000 characters."; return; }
-      input.value = text;
-      input.dispatchEvent(new Event("input", {bubbles: true}));
-      close(); input.focus();
-    };
-    record.onclick = async () => {
-      if (recorder?.state === "recording") { stop(); return; }
-      record.disabled = true;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({audio: true});
-        if (!dialog.open) { endTracks(); return; }
-        recorder = new MediaRecorder(stream);
-        recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-        recorder.onstop = () => {
-          clearInterval(timer); endTracks();
-          if (!dialog.open) return;
-          record.hidden = true;
-          if (!chunks.length) { status.textContent = "No audio captured. Reopen the recorder to retry."; return; }
-          const type = recorder.mimeType || chunks[0].type;
-          url = URL.createObjectURL(new Blob(chunks, {type}));
-          audio.src = download.href = url;
-          download.download = "nova-voice." + (type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm");
-          audio.hidden = download.hidden = false;
-          if (recognition) transcript.hidden = use.hidden = false;
-        };
-        recorder.start();
-        record.disabled = false;
-        record.textContent = "Stop recording";
-        const start = Date.now();
-        timer = setInterval(() => {
-          const seconds = Math.floor((Date.now() - start) / 1000);
-          find("[data-time]").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-        }, 500);
-        const check = find("input");
-        if (check) check.disabled = true;
-        if (check?.checked) {
-          try {
-            recognition = new Speech();
-            recognition.continuous = true;
-            recognition.interimResults = true;
-            recognition.lang = navigator.language;
-            recognition.onresult = e => {
-              if (transcript.dataset.edited) return;
-              transcript.value = Array.from(e.results, r => r[0].transcript).join(" ");
-              transcript.hidden = false;
-            };
-            transcript.oninput = () => { transcript.dataset.edited = "yes"; };
-            recognition.onerror = () => { status.textContent = "Speech recognition stopped. Your recording is separate."; };
-            recognition.start();
-          } catch { status.textContent = "Transcription unavailable. Recording audio only."; }
-        }
-      } catch {
-        endTracks(); record.disabled = false;
-        status.textContent = "Could not start recording. Check microphone access and try again.";
-      }
-    };
-    dialog.showModal();
+    msgEl.hidden = !message;
+    msgEl.textContent = message;
+    row.hidden = !listening && !message;
+  }
+  function showMessage(text) {
+    message = text || "";
+    updateUI();
+    if (text) announce(text);
+  }
+  function detachRec(rec) {
+    try {
+      rec.onresult = noop;
+      rec.onerror = noop;
+      rec.onend = noop;
+      rec.onstart = noop;
+    } catch (e) { /* ignore */ }
+  }
+  function dropSession(abort) {
+    const s = session;
+    session = null;
+    if (!s) return;
+    detachRec(s.rec);
+    if (abort) {
+      try { if (typeof s.rec.abort === "function") s.rec.abort(); } catch (e) { /* ignore */ }
+    }
+  }
+  function inputUnavailable() {
+    if (!input.isConnected || document.hidden) return true;
+    for (let el = input; el && el.nodeType === 1; el = el.parentElement) {
+      if (el.hidden) return true;
+      let cs = null;
+      try { cs = getComputedStyle(el); } catch (e) { /* ignore */ }
+      if (cs && (cs.display === "none" || cs.visibility === "hidden")) return true;
+    }
+    return false;
+  }
+  function resetSilence() {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => {
+      silenceTimer = 0;
+      if (!listening) return;
+      stopListening({ silent: true });
+      showMessage(NOVA_VOICE_TEXT.quiet);
+    }, 30000);
+  }
+  function clearTimers() {
+    clearTimeout(restartTimer);
+    restartTimer = 0;
+    clearTimeout(silenceTimer);
+    silenceTimer = 0;
+  }
+  const onKeyDown = (e) => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    stopListening();
   };
+  const onVisibility = () => {
+    if (document.hidden) stopListening({ silent: true });
+  };
+  const onPageHide = () => stopListening({ silent: true });
+  const onNavigate = () => stopListening({ silent: true });
+  const checkAlive = () => {
+    if (listening && inputUnavailable()) stopListening({ silent: true });
+  };
+  function addGlobals() {
+    if (globals) return;
+    globals = true;
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("hashchange", onNavigate);
+    if (typeof MutationObserver === "function") {
+      observer = new MutationObserver(checkAlive);
+      try {
+        observer.observe(document.body, {
+          childList: true, subtree: true, attributes: true,
+          attributeFilter: ["hidden", "class", "style"],
+        });
+      } catch (e) { observer = null; }
+    }
+  }
+  function removeGlobals() {
+    if (!globals) return;
+    globals = false;
+    document.removeEventListener("keydown", onKeyDown, true);
+    document.removeEventListener("visibilitychange", onVisibility);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("hashchange", onNavigate);
+    if (observer) { observer.disconnect(); observer = null; }
+  }
+  function stopListening(opts) {
+    const o = opts || {};
+    const was = listening;
+    listening = false;
+    clearTimers();
+    dropSession(true);
+    if (activeNovaVoice === voiceApi) activeNovaVoice = null;
+    base = input.value;
+    owned = input.value;
+    phrase = "";
+    removeGlobals();
+    if (o.clearMessage) message = "";
+    updateUI();
+    if (was && !o.silent && !o.clearMessage) announce("Stopped listening.");
+  }
+  function startListening() {
+    if (listening) return;
+    if (inputUnavailable()) return;
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Speech) {
+      showMessage(NOVA_VOICE_TEXT.unsupported);
+      return;
+    }
+    if (activeNovaVoice && activeNovaVoice !== voiceApi) {
+      activeNovaVoice.stop({ silent: true, clearMessage: true });
+    }
+    message = "";
+    listening = true;
+    quickEnds = 0;
+    base = input.value;
+    owned = input.value;
+    phrase = "";
+    activeNovaVoice = voiceApi;
+    addGlobals();
+    updateUI();
+    announce("Listening. Speak now.");
+    resetSilence();
+    startSession();
+  }
+  function startSession() {
+    if (!listening) return;
+    if (inputUnavailable()) { stopListening({ silent: true }); return; }
+    clearTimeout(restartTimer);
+    restartTimer = 0;
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Speech) {
+      stopListening({ silent: true });
+      showMessage(NOVA_VOICE_TEXT.unsupported);
+      return;
+    }
+    base = input.value;
+    owned = input.value;
+    phrase = "";
+    let rec;
+    try { rec = new Speech(); }
+    catch (e) {
+      stopListening({ silent: true });
+      showMessage(NOVA_VOICE_TEXT.unsupported);
+      return;
+    }
+    const s = { rec, startAt: Date.now(), hadResult: false };
+    try {
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      rec.lang = recognitionLang();
+    } catch (e) { /* ignore */ }
+    rec.onresult = (e) => { if (session === s && listening) onResult(s, e); };
+    rec.onerror = (e) => { if (session === s && listening) onError(s, e); };
+    rec.onend = () => { if (session === s && listening) finishSession(s, false); };
+    session = s;
+    try {
+      rec.start();
+    } catch (err) {
+      if (session !== s) return;
+      const code = String((err && (err.error || err.name)) || "");
+      if (code === "NotAllowedError" || code === "SecurityError") failWith(NOVA_VOICE_TEXT.blocked);
+      else if (code === "NotSupportedError") failWith(NOVA_VOICE_TEXT.unsupported);
+      else finishSession(s, true);
+    }
+  }
+  function scheduleRestart() {
+    clearTimeout(restartTimer);
+    restartTimer = setTimeout(() => {
+      restartTimer = 0;
+      if (!listening) return;
+      if (inputUnavailable()) { stopListening({ silent: true }); return; }
+      startSession();
+    }, 250);
+  }
+  function failWith(text) {
+    stopListening({ silent: true });
+    showMessage(text);
+  }
+  function finishSession(s, abort) {
+    if (session !== s) return;
+    session = null;
+    detachRec(s.rec);
+    if (abort) {
+      try { if (typeof s.rec.abort === "function") s.rec.abort(); } catch (e) { /* ignore */ }
+    }
+    if (!listening) return;
+    const quick = !s.hadResult && (Date.now() - s.startAt) < 1000;
+    if (quick) {
+      quickEnds += 1;
+      if (quickEnds >= 5) {
+        stopListening({ silent: true });
+        showMessage(NOVA_VOICE_TEXT.stopped);
+        return;
+      }
+    } else {
+      quickEnds = 0;
+    }
+    scheduleRestart();
+  }
+  function startsWithWholeWord(text, prefix) {
+    const t = text.toLowerCase(), p = prefix.toLowerCase();
+    if (!t.startsWith(p)) return false;
+    if (t.length === p.length) return true;
+    return !/[\p{L}\p{N}]/u.test(t.charAt(p.length));
+  }
+  function phraseFromResults(results) {
+    const parts = [];
+    if (!results) return "";
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      const alt = r && r[0];
+      const text = String((alt && alt.transcript) || "").trim();
+      if (!text) continue;
+      if (parts.length && startsWithWholeWord(text, parts[parts.length - 1])) {
+        parts[parts.length - 1] = text;
+      } else {
+        parts.push(text);
+      }
+    }
+    return parts.join(" ");
+  }
+  function onResult(s, e) {
+    if (session !== s || !listening) return;
+    if (inputUnavailable()) { stopListening({ silent: true }); return; }
+    resetSilence();
+    s.hadResult = true;
+    quickEnds = 0;
+    const next = phraseFromResults(e.results);
+    if (input.value !== owned) {
+      base = input.value;
+      owned = input.value;
+      phrase = "";
+      dropSession(true);
+      scheduleRestart();
+      return;
+    }
+    renderPhrase(next);
+  }
+  function onError(s, e) {
+    if (session !== s) return;
+    const code = String((e && e.error) || "");
+    if (code === "no-speech" || code === "aborted") {
+      finishSession(s, true);
+      return;
+    }
+    if (code === "not-allowed" || code === "service-not-allowed") { failWith(NOVA_VOICE_TEXT.blocked); return; }
+    if (code === "audio-capture") { failWith(NOVA_VOICE_TEXT.audio); return; }
+    if (code === "network") { failWith(NOVA_VOICE_TEXT.network); return; }
+    if (code === "language-not-supported") { failWith(NOVA_VOICE_TEXT.language); return; }
+    failWith(NOVA_VOICE_TEXT.stopped);
+  }
+  function joinBase(b, t) {
+    if (!t) return b;
+    if (!b) return t;
+    return b + (/\s$/.test(b) ? "" : " ") + t;
+  }
+  function writeValue(value) {
+    owned = value;
+    if (input.value === value) return;
+    input.value = value;
+    selfInput = true;
+    try {
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    } finally {
+      selfInput = false;
+    }
+    try { input.scrollTop = input.scrollHeight; } catch (e) { /* ignore */ }
+  }
+  function renderPhrase(text) {
+    if (text === phrase) return;
+    const joined = joinBase(base, text);
+    if (joined.length > 4000) {
+      writeValue(joined.slice(0, 4000));
+      base = input.value;
+      owned = input.value;
+      phrase = "";
+      stopListening({ silent: true });
+      showMessage(NOVA_VOICE_TEXT.full);
+      return;
+    }
+    phrase = text;
+    writeValue(joined);
+  }
+  function rebase() {
+    base = input.value;
+    owned = input.value;
+    phrase = "";
+    dropSession(true);
+    scheduleRestart();
+  }
+  function onUserInput() {
+    if (selfInput || !listening) return;
+    if (input.value === owned) return;
+    rebase();
+  }
+  function externalEdit() {
+    if (!listening || input.value === owned) return;
+    rebase();
+  }
+  function setLang(next) {
+    if (next !== "en" && next !== "fil") return;
+    const changed = next !== langChoice;
+    langChoice = next;
+    try { localStorage.setItem(NOVA_VOICE_LANG_KEY, langChoice); } catch (e) { /* ignore */ }
+    updateUI();
+    if (changed && listening) {
+      base = input.value;
+      owned = input.value;
+      phrase = "";
+      dropSession(true);
+      clearTimeout(restartTimer);
+      restartTimer = 0;
+      startSession();
+    }
+  }
+
+  const voiceApi = { stop: stopListening, edit: externalEdit };
+  mic.onclick = () => {
+    if (listening) {
+      message = "";
+      stopListening();
+      return;
+    }
+    message = "";
+    updateUI();
+    startListening();
+  };
+  for (const b of langBtns) b.addEventListener("click", () => setLang(b.dataset.voiceLang));
+  input.addEventListener("input", onUserInput);
+  updateUI();
+  return voiceApi;
 }
 
 function novaProfileOptions(ai) {
   const profiles = ai.profiles?.length ? ai.profiles : [ai];
   return profiles.map(p => `<option value="${p.id || ""}" ${p.active ? "selected" : ""}>${esc(p.provider)} · ${esc(p.model)} · …${esc(p.hint)}</option>`).join("");
 }
+let novaAiSeq = 0;
+window.NovaAi = window.NovaAi || null;
 function novaUsage(u) {
   return `${u?.requests || 0} requests · ${Number(u?.tokens || 0).toLocaleString()} tokens${u?.unreported ? " (partial)" : ""}`;
 }
 async function refreshNovaModels() {
   const bars = $$(".nova-models");
-  if (!bars.length) return;
+  const seq = ++novaAiSeq;
   try {
     const ai = await api("/api/ai/key");
+    if (seq !== novaAiSeq) return window.NovaAi || ai;
+    window.NovaAi = ai;
+    try { window.dispatchEvent(new CustomEvent("nova-ai", { detail: ai })); } catch (e) { /* ignore */ }
     const settings = document.getElementById("aiSetupPanel");
     const active = ai.profiles?.find(p => p.active);
     if (settings && active && settings.dataset.profile !== String(active.id)) {
@@ -914,9 +1332,7 @@ async function refreshNovaModels() {
     for (const bar of bars) {
       if (!ai.configured) { bar.hidden = true; continue; }
       bar.hidden = false;
-      const counts = ai.usage?.find(u => u.provider === ai.provider && u.model === ai.model);
-      bar.innerHTML = `<select aria-label="Active AI profile">${novaProfileOptions(ai)}</select>
-        <span title="All-time usage for this provider and model. Partial totals exclude missing token counts.">${novaUsage(counts)}</span>`;
+      bar.innerHTML = `<select aria-label="Active AI profile">${novaProfileOptions(ai)}</select>`;
       const picker = bar.querySelector("select");
       picker.disabled = (ai.profiles?.length || 0) < 2;
       picker.onchange = async () => {
@@ -928,7 +1344,8 @@ async function refreshNovaModels() {
         await refreshNovaModels();
       };
     }
-  } catch { bars.forEach(bar => bar.hidden = true); }
+    return ai;
+  } catch { bars.forEach(bar => bar.hidden = true); return window.NovaAi; }
 }
 
 async function openNovaMemory() {
@@ -3804,7 +4221,7 @@ NV.review = async (el) => {
           <div class="hdr"><span class="k">Subject</span><span class="v">${esc(m.subject || "")}</span></div>
           <div class="msgbody">${esc(m.body || "")}</div>
         </div>${followupPreview(laterFor(m))}
-        <div class="w-row" style="gap:8px;justify-content:flex-end;padding:10px 0 4px">
+        <div class="w-draft-acts">
           <button class="btn sm" data-rv="reject" data-mid="${m.id}">Reject</button>${delBtn(m)}
         </div></div></div>
       </div>`;

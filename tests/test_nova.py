@@ -1151,3 +1151,54 @@ class NovaReviewRound1Test(NovaTestBase):
         finally:
             models.set_actor(None)
         self.assertEqual((ids, added, unusable, suppressed), ([], [], [], []))
+
+
+class NovaChatSpaceTest(NovaTestBase):
+    """The chat-space meter matches the compaction limits and counts."""
+
+    def _msgs(self, n, content="x"):
+        return [{"role": "user" if i % 2 == 0 else "assistant", "content": content}
+                for i in range(n)]
+
+    def test_empty_chat_is_zero_percent(self):
+        self.assertEqual(assistant.chat_space([]), {
+            "messages": 0, "max_messages": assistant.COMPACT_MAX_MESSAGES, "percent": 0})
+        self.assertEqual(assistant.chat_space(None)["percent"], 0)
+
+    def test_count_limited(self):
+        n = assistant.COMPACT_MAX_MESSAGES // 2
+        space = assistant.chat_space(self._msgs(n))
+        self.assertEqual(space["messages"], n)
+        self.assertEqual(space["max_messages"], assistant.COMPACT_MAX_MESSAGES)
+        self.assertEqual(space["percent"], int(n * 100 / assistant.COMPACT_MAX_MESSAGES))
+
+    def test_length_limited(self):
+        space = assistant.chat_space([
+            {"role": "user", "content": "x" * (assistant.COMPACT_MAX_CHARS // 2)}])
+        self.assertEqual(space["messages"], 1)
+        self.assertEqual(space["percent"], 50)
+        self.assertGreater(space["percent"],
+                           int(space["messages"] * 100 / assistant.COMPACT_MAX_MESSAGES))
+
+    def test_percent_is_capped_at_100(self):
+        many = self._msgs(assistant.COMPACT_MAX_MESSAGES + 10)
+        self.assertEqual(assistant.chat_space(many)["percent"], 100)
+        huge = [{"role": "user", "content": "x" * (assistant.COMPACT_MAX_CHARS * 2)}]
+        self.assertEqual(assistant.chat_space(huge)["percent"], 100)
+
+    def test_summary_is_not_counted(self):
+        msgs = [{"role": "assistant", "kind": assistant.SUMMARY_KIND,
+                 "content": "s" * assistant.COMPACT_MAX_CHARS, "compacted": 30}]
+        msgs += self._msgs(2)
+        space = assistant.chat_space(msgs)
+        self.assertEqual(space["messages"], 2)
+        self.assertEqual(space["percent"], int(2 * 100 / assistant.COMPACT_MAX_MESSAGES))
+
+    def test_chat_response_includes_space(self):
+        chat = self.ok("hello")
+        expected = assistant.chat_space(chat["messages"])
+        self.assertEqual(chat["space"], expected)
+        fetched = self.get(f"{PATH}/{chat['id']}")[1]
+        self.assertEqual(fetched["space"], expected)
+        self.assertEqual(fetched["space"]["messages"], 2)
+        self.assertEqual(fetched["space"]["max_messages"], assistant.COMPACT_MAX_MESSAGES)

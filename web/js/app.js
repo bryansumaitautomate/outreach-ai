@@ -2405,9 +2405,11 @@ views.login = async (el) => {
           <p class="login-sub">${sub}</p>
           <form id="lg_form" novalidate>
             ${form}
+            ${isReg ? `<p class="login-terms">By creating an account, you agree to the <a href="/terms" target="_blank" rel="noopener noreferrer">Terms and Conditions</a> and <a href="/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</p>` : ""}
             <button type="submit" class="btn primary login-submit" id="lg_go">${
               isReg ? "Create account" : "Sign in"}</button>
           </form>
+          <p class="login-legal"><a href="/terms" target="_blank" rel="noopener noreferrer">Terms</a><span aria-hidden="true">·</span><a href="/privacy" target="_blank" rel="noopener noreferrer">Privacy</a></p>
           ${toggle}
         </div>
       </div>`;

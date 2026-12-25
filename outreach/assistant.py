@@ -460,12 +460,28 @@ def _is_summary(msg) -> bool:
     return isinstance(msg, dict) and msg.get("kind") == SUMMARY_KIND
 
 
-def needs_compaction(messages: list) -> bool:
+def _compaction_counts(messages: list) -> tuple[int, int]:
+    """Live (non-summary) message count and characters, shared by the trigger
+    and the chat-space meter so they can't drift apart."""
     live = [m for m in (messages or []) if isinstance(m, dict) and not _is_summary(m)]
-    if len(live) <= COMPACT_KEEP:
-        return False
     chars = sum(len(str(m.get("content") or "")) for m in live)
-    return len(live) > COMPACT_MAX_MESSAGES or chars > COMPACT_MAX_CHARS
+    return len(live), chars
+
+
+def needs_compaction(messages: list) -> bool:
+    count, chars = _compaction_counts(messages)
+    if count <= COMPACT_KEEP:
+        return False
+    return count > COMPACT_MAX_MESSAGES or chars > COMPACT_MAX_CHARS
+
+
+def chat_space(messages: list) -> dict:
+    """How full the current chat is: 0-100, the larger of its message count
+    and text size against the compaction limits."""
+    count, chars = _compaction_counts(messages)
+    percent = max(count * 100 / COMPACT_MAX_MESSAGES, chars * 100 / COMPACT_MAX_CHARS)
+    return {"messages": count, "max_messages": COMPACT_MAX_MESSAGES,
+            "percent": min(100, int(percent))}
 
 
 def _files_suffix(msg) -> str:
