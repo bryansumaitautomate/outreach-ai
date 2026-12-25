@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 
-from . import drafter, models
+from . import drafter, models, personalize
 
 PERSONA = "Nova"
 
@@ -170,7 +170,10 @@ _SYSTEM = (
     "For 'create step 1', use create_first_step on the campaign in conversation "
     "or the open_campaign_id if unambiguous. Never just navigate. If unclear ask which. "
     "Write usable copy from context, without invented claims or placeholders except "
-    "{{first_name}}, {{company}}, {{sender_name}}. Only when step_count is zero. "
+    "the allowed template tokens from \"allowed_tokens\" in the snapshot (for example "
+    "{{first_name}}, {{company}}, {{sender_name}}, or a custom variable listed there). "
+    "A token may have a backup word: {{first_name|there}}, or {{token|}} to render blank. "
+    "Only when step_count is zero. "
     "If drafts were requested, chain generate_drafts immediately after creating "
     "the missing step. Do not promise future work. Drafts need no sender or activation.\n"
     '  {"type":"show_drafts","campaign_id":<int>} '
@@ -321,6 +324,9 @@ def _snapshot(conn, text="", open_campaign=None) -> dict:
             "company": ct.get("company_name") or "",
         })
     senders, domains = _sending_identities(conn)
+    custom_variables = models.custom_variable_names(conn)
+    allowed_tokens = list(personalize.KNOWN_TOKENS) + [
+        n for n in custom_variables if n not in personalize.KNOWN_TOKENS]
     return {
         "contacts": m.get("contacts", 0),
         "companies": m.get("companies", 0),
@@ -335,6 +341,9 @@ def _snapshot(conn, text="", open_campaign=None) -> dict:
         "people_truncated": m.get("contacts", 0) > len(people),
         "campaigns_truncated": len(all_camps) > len(camps),
         "lists_truncated": len(all_lists) > len(lists),
+        "custom_variables": custom_variables,
+        "allowed_tokens": allowed_tokens,
+        "template_backup_syntax": "{{first_name|there}} ({{token|}} renders blank)",
         "setup_status": {"sender_ready": bool(senders),
                          "domain_saved": bool(domains),
                          "contacts_added": bool(m.get("contacts", 0)),
@@ -1166,11 +1175,17 @@ def _write_first_step(conn, snapshot, messages, target, client):
     create_first_step action (or None). Keeps the validated target; only the
     subject/body come from the model."""
     try:
+        snapshot = snapshot or {}
+        tokens = snapshot.get("allowed_tokens") or list(personalize.KNOWN_TOKENS)
+        custom = snapshot.get("custom_variables") or []
+        token_text = ", ".join("{{" + str(t) + "}}" for t in tokens) + "".join(
+            ", {{" + str(t) + "}}" for t in custom if str(t) not in tokens)
         copy = drafter.complete_json(conn,
             f"Write step 1 for campaign id {target['id']}. Return only JSON "
             'with "subject" and "body" strings. Use the conversation and relevant '
-            "preferences, never invent claims. Allowed tokens: {{first_name}}, "
-            "{{company}}, {{sender_name}}. No actions or sending.",
+            "preferences, never invent claims. Allowed tokens: " + token_text +
+            ". A token may carry a backup word like {{first_name|there}}; "
+            "{{token|}} renders blank. No actions or sending.",
             _prompt(snapshot, messages), client=client)
     except drafter.DraftError:
         return None

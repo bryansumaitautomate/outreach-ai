@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     phone         TEXT,
     linkedin      TEXT,
     location      TEXT,
+    custom        TEXT NOT NULL DEFAULT '{}',   -- JSON object: variable name -> text
     owner_email   TEXT,   -- owning member; reads scoped to the acting member
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(email)
@@ -63,6 +64,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
     owner_email       TEXT,
     -- Why the worker could not send for this campaign at all, if it couldn't.
     send_problem      TEXT,
+    -- 1 once anyone was added to this campaign directly; never reset.
+    own_people        INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -407,3 +410,13 @@ CREATE TABLE IF NOT EXISTS campaign_removed (
     removed_at  TEXT NOT NULL,
     PRIMARY KEY (campaign_id, contact_id)
 );
+
+-- People added straight to one campaign (not a list). Kept when someone is
+-- removed via campaign_removed.
+CREATE TABLE IF NOT EXISTS campaign_people (
+    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    contact_id  INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    added_at    TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_people_contact ON campaign_people(contact_id);

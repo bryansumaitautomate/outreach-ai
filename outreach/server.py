@@ -68,8 +68,13 @@ ROUTES = [
     ("PUT",    r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_update),
     ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)$", api.campaign_delete),
     ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)/preview$", api.campaign_preview),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/preview$", api.campaign_preview_post),
     ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)/followups$", api.campaign_followups),
     ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)/followups$", api.campaign_followups_withdraw),
+    ("GET",    r"^/api/campaigns/(?P<campaign_id>\d+)/people$", api.campaign_people_list),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/people$", api.campaign_people_add),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/people/preview$", api.campaign_people_preview),
+    ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/people/import$", api.campaign_people_import),
     ("DELETE", r"^/api/campaigns/(?P<campaign_id>\d+)/people/(?P<contact_id>\d+)$", api.campaign_person_remove),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/people/(?P<contact_id>\d+)/add-back$", api.campaign_person_add_back),
     ("POST",   r"^/api/campaigns/(?P<campaign_id>\d+)/followups/approve$", api.campaign_followups_approve),
@@ -522,8 +527,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body_limit = MAX_BODY
-        if (self.command == "POST"
-                and re.fullmatch(r"/api/assistant/threads(?:/[1-9][0-9]{0,17})?", path)):
+        if self.command == "POST" and (
+                re.fullmatch(r"/api/assistant/threads(?:/[1-9][0-9]{0,17})?", path)
+                or re.fullmatch(
+                    r"/api/campaigns/[1-9][0-9]{0,17}/people"
+                    r"(?:/preview|/import)?", path)):
             from . import auth
             if auth.validate_session(self.conn, self._session_token()) is not None:
                 body_limit = MAX_NOVA_BODY

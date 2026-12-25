@@ -154,7 +154,7 @@ class _Cursor:
 # Tables whose primary key is not an `id` column: `RETURNING id` would fail.
 _NO_ID_TABLES = {"secrets", "ai_keys", "enrich_keys", "workspace_members",
                  "contact_list_members", "app_schema", "followup_approvals",
-                 "campaign_removed"}
+                 "campaign_removed", "campaign_people"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+(\w+)", re.IGNORECASE)
 
 _PING_AFTER = 20.0      # seconds idle before a connection is checked again

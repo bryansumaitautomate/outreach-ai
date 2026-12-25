@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     phone         TEXT,
     linkedin      TEXT,
     location      TEXT,
+    custom        TEXT NOT NULL DEFAULT '{}',
     owner_email   TEXT,
     created_at    TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')
 );
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
     owner_email       TEXT,
     -- Why the worker could not send for this campaign at all, if it couldn't.
     send_problem      TEXT,
+    own_people        INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL DEFAULT to_char((now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS')
 );
 -- (campaigns.owner_email is backfilled on existing tables by the guarded DO
@@ -453,3 +455,15 @@ CREATE TABLE IF NOT EXISTS campaign_removed (
     removed_at  TEXT NOT NULL,
     PRIMARY KEY (campaign_id, contact_id)
 );
+
+-- People added straight to one campaign (not a list).
+CREATE TABLE IF NOT EXISTS campaign_people (
+    campaign_id BIGINT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    contact_id  BIGINT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    added_at    TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_people_contact ON campaign_people(contact_id);
+
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS custom TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS own_people INTEGER NOT NULL DEFAULT 0;

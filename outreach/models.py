@@ -84,7 +84,8 @@ COMPANY_FIELDS = {"name": "name", "domain": "website", "website": "website",
                   "lat": "map pin", "lon": "map pin", "signals": "signals", "notes": "notes"}
 CONTACT_FIELDS = {"company_id": "company", "first_name": "name", "last_name": "name",
                   "title": "title", "email": "email", "phone": "phone",
-                  "linkedin": "LinkedIn", "location": "location"}
+                  "linkedin": "LinkedIn", "location": "location",
+                  "custom": "custom variables"}
 CAMPAIGN_FIELDS = {"name": "name", "from_name": "sender name", "from_email": "sender address",
                    "daily_limit": "daily limit", "quiet_start": "quiet hours",
                    "quiet_end": "quiet hours", "timezone": "time zone",
@@ -226,6 +227,36 @@ def all_signals(conn) -> list[str]:
 # Contacts
 # --------------------------------------------------------------------------
 
+def _decode_custom(value) -> dict:
+    if isinstance(value, dict):
+        return {str(k): (v if isinstance(v, str) else str(v))
+                for k, v in value.items() if isinstance(k, str)}
+    data = dbmod.load_json(value, {}) if isinstance(value, str) else {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): (v if isinstance(v, str) else "")
+            for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _contact_dict(row) -> dict:
+    c = dict(row)
+    c["custom"] = _decode_custom(c.get("custom"))
+    return c
+
+
+def custom_variable_names(conn) -> list[str]:
+    """Every custom variable name used in the acting member's workspace (one
+    scoped query, no values)."""
+    s, a = _scope()
+    names: set[str] = set()
+    for row in conn.execute(
+            "SELECT custom FROM contacts WHERE 1=1 AND custom<>'{}'" + s, a):
+        for name, value in _decode_custom(row["custom"]).items():
+            if value.strip():
+                names.add(name)
+    return sorted(names)
+
+
 def list_contacts(conn, q: str = "", company_id: int | None = None,
                   email_status: str = "", limit: int = 1000,
                   list_id: int | None = None) -> list[dict]:
@@ -255,7 +286,7 @@ def list_contacts(conn, q: str = "", company_id: int | None = None,
     args += a
     sql += " ORDER BY ct.first_name, ct.last_name LIMIT ?"
     args.append(limit)
-    return dbmod.rows_to_list(conn.execute(sql, args).fetchall())
+    return [_contact_dict(r) for r in conn.execute(sql, args).fetchall()]
 
 
 def get_contact(conn, contact_id: int) -> dict | None:
@@ -266,7 +297,7 @@ def get_contact(conn, contact_id: int) -> dict | None:
         "LEFT JOIN companies co ON co.id = ct.company_id WHERE ct.id=?" + s,
         [contact_id, *a],
     ).fetchone()
-    return dbmod.row_to_dict(row)
+    return _contact_dict(row) if row is not None else None
 
 
 def upsert_contact(conn, data: dict) -> int:
@@ -283,6 +314,11 @@ def upsert_contact(conn, data: dict) -> int:
     if existing is None and email:
         existing = conn.execute(
             "SELECT * FROM contacts WHERE email=?" + s, [email, *a]).fetchone()
+    custom_json = None
+    if "custom" in data:
+        old_custom = _decode_custom(existing["custom"]) if existing is not None else {}
+        merged = personalize.merge_custom(old_custom, data.get("custom"))
+        custom_json = dbmod.dump_json(merged)
     fields = (
         data.get("company_id"), data.get("first_name"), data.get("last_name"),
         data.get("title"), email or None, status, data.get("phone"),
@@ -290,20 +326,32 @@ def upsert_contact(conn, data: dict) -> int:
     )
     if existing:
         cid = existing["id"]
-        conn.execute(
-            "UPDATE contacts SET company_id=?,first_name=?,last_name=?,title=?,"
-            "email=?,email_status=?,phone=?,linkedin=?,location=? WHERE id=?",
-            (*fields, cid),
-        )
-        _log_changes(conn, "contact", cid, existing, dict(zip(
-            ("company_id", "first_name", "last_name", "title", "email", "email_status",
-             "phone", "linkedin", "location"), fields)), CONTACT_FIELDS)
+        if custom_json is not None:
+            conn.execute(
+                "UPDATE contacts SET company_id=?,first_name=?,last_name=?,title=?,"
+                "email=?,email_status=?,phone=?,linkedin=?,location=?,custom=? WHERE id=?",
+                (*fields, custom_json, cid),
+            )
+            new_values = dict(zip(
+                ("company_id", "first_name", "last_name", "title", "email",
+                 "email_status", "phone", "linkedin", "location", "custom"), fields))
+            new_values["custom"] = custom_json
+            _log_changes(conn, "contact", cid, existing, new_values, CONTACT_FIELDS)
+        else:
+            conn.execute(
+                "UPDATE contacts SET company_id=?,first_name=?,last_name=?,title=?,"
+                "email=?,email_status=?,phone=?,linkedin=?,location=? WHERE id=?",
+                (*fields, cid),
+            )
+            _log_changes(conn, "contact", cid, existing, dict(zip(
+                ("company_id", "first_name", "last_name", "title", "email", "email_status",
+                 "phone", "linkedin", "location"), fields)), CONTACT_FIELDS)
     else:
         cur = conn.execute(
             "INSERT INTO contacts (company_id,first_name,last_name,title,email,"
-            "email_status,phone,linkedin,location,owner_email) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (*fields, current_actor()),
+            "email_status,phone,linkedin,location,custom,owner_email) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (*fields, custom_json or "{}", current_actor()),
         )
         cid = int(cur.lastrowid)
         log_event(conn, "contact_added",
@@ -621,7 +669,10 @@ def remove_from_campaign(conn, campaign_id: int, contact_id: int) -> int:
     with dbmod.atomic(conn):
         rows = conn.execute("SELECT id, status FROM messages WHERE campaign_id=? AND contact_id=?",
                             (campaign_id, contact_id)).fetchall()
-        if not rows:
+        listed = conn.execute(
+            "SELECT 1 FROM campaign_people WHERE campaign_id=? AND contact_id=?",
+            (campaign_id, contact_id)).fetchone()
+        if not rows and not listed:
             raise KeyError(contact_id)
         ids = [r["id"] for r in rows if r["status"] in ("pending_approval", "approved", "scheduled")]
         new = conn.execute(
@@ -717,11 +768,12 @@ def sender_name_for(conn, campaign: dict) -> str:
     return ((mailbox or {}).get("from_name") or "").strip()
 
 
-def _render_step(contact, company, step: dict, sender: str) -> tuple[str, str, dict]:
+def _render_step(contact, company, step: dict, sender: str,
+                 custom_names=None) -> tuple[str, str, dict]:
     from . import drafter
     rendered = personalize.render_message(
         step["subject"], step["body"],
-        personalize.build_context(contact, company, sender))
+        personalize.build_context(contact, company, sender, custom_names))
     return rendered["subject"], drafter._ensure_signature(rendered["body"], sender), rendered
 
 
@@ -746,6 +798,7 @@ def refresh_template_drafts(conn, campaign_id: int, step_number: int,
         return 0
     contacts = {c["id"]: c for c in list_contacts(conn, limit=100000)}
     companies = _companies_by_id(conn)
+    custom_names = custom_variable_names(conn)
     updates = []
     for m in rows:
         ct = contacts.get(m["contact_id"])
@@ -754,11 +807,11 @@ def refresh_template_drafts(conn, campaign_id: int, step_number: int,
         company = companies.get(ct.get("company_id"))
         originals = set()
         for name in {sender, (campaign.get("from_name") or "").strip(), ""}:
-            subject, signed, raw = _render_step(ct, company, old_step, name)
+            subject, signed, raw = _render_step(ct, company, old_step, name, custom_names)
             originals |= {(subject, signed), (subject, raw["body"])}
         if (m["subject"], m["body"]) not in originals:
             continue
-        subject, body, _ = _render_step(ct, company, step, sender)
+        subject, body, _ = _render_step(ct, company, step, sender, custom_names)
         if (subject, body) != (m["subject"], m["body"]):
             updates.append((m["id"], m["revision"], subject, body, _now_iso()))
     # Bound to the revision just read: one edited or approved meanwhile is left.
@@ -804,8 +857,9 @@ def _companies_by_id(conn) -> dict[int, dict]:
 
 def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = None,
                       step_number: int = 1, use_ai: bool = False,
-                      ai_client=None, approvals: dict | None = None) -> dict:
-    """Render step-N drafts for the given contacts (or all contacts).
+                      ai_client=None, approvals: dict | None = None,
+                      everyone: bool = False) -> dict:
+    """Render step-N drafts for the given contacts (or the campaign audience).
 
     Drafts start in 'pending_approval' (approval-by-default). Contacts that
     are suppressed or lack a usable email are skipped and reported.
@@ -832,6 +886,12 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
         wanted = set(contact_ids)
         contacts = [c for c in list_contacts(conn, limit=100000)
                     if c["id"] in wanted]
+    elif campaign.get("own_people") and not everyone:
+        owned = {int(r[0]) for r in conn.execute(
+            "SELECT contact_id FROM campaign_people WHERE campaign_id=?",
+            (campaign_id,)).fetchall()}
+        contacts = [c for c in list_contacts(conn, limit=100000)
+                    if c["id"] in owned]
     else:
         contacts = list_contacts(conn, limit=100000)
 
@@ -853,10 +913,23 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
     # Read once up front: a query per contact makes a few hundred contacts
     # outlast the request.
     companies = _companies_by_id(conn)
+    custom_names = custom_variable_names(conn)
     drafted = {r[0] for r in conn.execute(
         "SELECT contact_id FROM messages WHERE campaign_id=? AND step_number=?",
         (campaign_id, step_number)).fetchall()}
+    taken_emails = {
+        (r[0] or "").strip().lower()
+        for r in conn.execute(
+            "SELECT ct.email FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
+            "WHERE m.campaign_id=? AND m.step_number=? AND ct.email IS NOT NULL "
+            "AND TRIM(ct.email)<>''", (campaign_id, step_number)).fetchall()}
     removed = removed_ids(conn, campaign_id)
+    taken_emails |= {
+        (r[0] or "").strip().lower()
+        for r in conn.execute(
+            "SELECT ct.email FROM campaign_removed g JOIN contacts ct "
+            "ON ct.id=g.contact_id WHERE g.campaign_id=? AND ct.email IS NOT NULL "
+            "AND TRIM(ct.email)<>''", (campaign_id,)).fetchall()}
     columns = ("campaign_id,contact_id,step_number,subject,body,token_notes,status,"
                "approved_at,approved_recipient")
     pending: list[tuple] = []
@@ -876,8 +949,11 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
         if ct["id"] in drafted:
             skipped.append({"contact_id": ct["id"], "reason": "already_exists"})
             continue
+        if email in taken_emails:
+            skipped.append({"contact_id": ct["id"], "reason": "duplicate_email"})
+            continue
         company = companies.get(ct.get("company_id"))
-        subject, body, rendered = _render_step(ct, company, step, sender)
+        subject, body, rendered = _render_step(ct, company, step, sender, custom_names)
         note = {"missing": rendered["missing_tokens"],
                 "unknown": rendered["unknown_tokens"]}
         if ai_on:
@@ -888,7 +964,7 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
                                           step_number, api_key=ai_key,
                                           model=ai_model, provider=ai_provider,
                                           client=ai_client)
-                subject, body = ai["subject"], ai["body"]
+                subject, body = personalize.clean_subject(ai["subject"]), ai["body"]
                 note["ai"] = True
                 ai_written += 1
             except drafter.DraftError as e:
@@ -901,6 +977,7 @@ def generate_messages(conn, campaign_id: int, contact_ids: list[int] | None = No
                         dbmod.dump_json(note), "approved" if ok else "pending_approval",
                         ok["approved_at"] if ok else None, email if ok else None))
         created += 1
+        taken_emails.add(email)
         if ai_on:       # each one cost a model call: keep it even if we are cut off
             dbmod.insert_many(conn, "messages", columns, pending)
             dbmod.safe_commit(conn)
@@ -1027,6 +1104,7 @@ def followup_plan(conn, campaign_id: int) -> list[dict]:
     blocked = suppression_sets(conn, campaign.get("owner_email"))
     sender = sender_name_for(conn, campaign)
     companies = _companies_by_id(conn)
+    custom_names = custom_variable_names(conn)
     out = []
     for ct in list_contacts(conn, limit=100000):
         number, status = last.get(ct["id"], (0, ""))
@@ -1037,7 +1115,8 @@ def followup_plan(conn, campaign_id: int) -> list[dict]:
         for step in steps:
             if step["step_number"] <= number:
                 continue
-            subject, body, _ = _render_step(ct, companies.get(ct.get("company_id")), step, sender)
+            subject, body, _ = _render_step(
+                ct, companies.get(ct.get("company_id")), step, sender, custom_names)
             key = text_hash(subject, body)
             out.append({
                 "contact_id": ct["id"], "step": step["step_number"], "recipient": email,
@@ -1171,6 +1250,26 @@ def campaign_sending_complete(conn, campaign_id: int) -> bool:
         "('pending_approval','approved','scheduled') LIMIT 1",
         (campaign_id,)).fetchone():
         return False
+    if campaign.get("own_people"):
+        # A person who can never be drafted (no usable email, suppressed) must
+        # not keep the campaign open forever.
+        pending_people = conn.execute(
+            "SELECT ct.email FROM campaign_people p "
+            "JOIN contacts ct ON ct.id=p.contact_id "
+            "WHERE p.campaign_id=? "
+            "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.campaign_id=p.campaign_id "
+            "  AND m.contact_id=p.contact_id) "
+            "AND NOT EXISTS (SELECT 1 FROM campaign_removed g WHERE g.campaign_id=p.campaign_id "
+            "  AND g.contact_id=p.contact_id)", (campaign_id,)).fetchall()
+        if pending_people:
+            blocked = suppression_sets(conn, campaign.get("owner_email"))
+            for row in pending_people:
+                email = (row[0] or "").strip().lower()
+                if not email:
+                    continue
+                if scheduler.is_suppressed(email, *blocked):
+                    continue
+                return False
     return not next_followups(conn, [campaign])
 
 
@@ -1202,7 +1301,8 @@ def preview_message(conn, campaign_id: int, contact_id: int | None = None,
         raise ValueError("contact not found")
     company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
     sender = sender_name_for(conn, campaign)
-    subject, body_text, rendered = _render_step(ct, company, step, sender)
+    custom_names = custom_variable_names(conn)
+    subject, body_text, rendered = _render_step(ct, company, step, sender, custom_names)
     to_name = f"{ct.get('first_name', '') or ''} {ct.get('last_name', '') or ''}".strip()
     return {
         "campaign_id": campaign_id,
@@ -1218,6 +1318,660 @@ def preview_message(conn, campaign_id: int, contact_id: int | None = None,
         "missing_tokens": rendered["missing_tokens"],
         "unknown_tokens": rendered["unknown_tokens"],
         "needs_review": rendered["needs_review"],
+    }
+
+
+def _campaign_member_ids(conn, campaign_id: int) -> set[int]:
+    """Everyone in a campaign: campaign_people plus contacts with messages in
+    it (campaign_removed rows are filtered where needed)."""
+    rows = conn.execute(
+        "SELECT contact_id FROM campaign_people WHERE campaign_id=? "
+        "UNION SELECT contact_id FROM messages WHERE campaign_id=?",
+        (campaign_id, campaign_id)).fetchall()
+    return {int(r[0]) for r in rows}
+
+
+def campaign_people_overview(conn, campaign: dict) -> dict:
+    """The campaign's people list and the variables available for templates."""
+    campaign_id = campaign["id"]
+    s, a = _scope("ct.owner_email")
+    rows = conn.execute(
+        "SELECT ct.id AS contact_id, ct.first_name, ct.last_name, ct.email, "
+        "ct.email_status, ct.title, ct.phone, ct.linkedin, ct.location, ct.custom, "
+        "co.name AS company_name, co.industry AS company_industry, "
+        "co.location AS company_location, co.website AS company_website, "
+        "co.domain AS company_domain, cp.added_at, "
+        "CASE WHEN EXISTS (SELECT 1 FROM messages m WHERE m.campaign_id=? "
+        "  AND m.contact_id=ct.id) THEN 1 ELSE 0 END AS drafted "
+        "FROM contacts ct LEFT JOIN companies co ON co.id=ct.company_id "
+        "LEFT JOIN campaign_people cp ON cp.campaign_id=? AND cp.contact_id=ct.id "
+        "WHERE (cp.contact_id IS NOT NULL OR EXISTS (SELECT 1 FROM messages m "
+        "  WHERE m.campaign_id=? AND m.contact_id=ct.id)) "
+        "AND NOT EXISTS (SELECT 1 FROM campaign_removed r WHERE r.campaign_id=? "
+        "  AND r.contact_id=ct.id)" + s + " ORDER BY ct.id",
+        [campaign_id, campaign_id, campaign_id, campaign_id, *a]).fetchall()
+    people = []
+    custom_by_contact = []
+    for r in rows:
+        people.append({
+            "contact_id": int(r["contact_id"]),
+            "first_name": r["first_name"] or "",
+            "last_name": r["last_name"] or "",
+            "email": r["email"] or "",
+            "email_status": r["email_status"] or "unverified",
+            "company_name": r["company_name"] or "",
+            "added_at": r["added_at"],
+            "drafted": bool(r["drafted"]),
+        })
+        custom_by_contact.append(_decode_custom(r["custom"]))
+    total = len(rows)
+
+    def _s(v):
+        return (v or "").strip() if isinstance(v, str) else ""
+
+    builtins = [
+        ("first_name", "First name", lambda r: _s(r["first_name"])),
+        ("last_name", "Last name", lambda r: _s(r["last_name"])),
+        ("full_name", "Full name",
+         lambda r: (_s(r["first_name"]) + " " + _s(r["last_name"])).strip()),
+        ("title", "Job title", lambda r: _s(r["title"])),
+        ("company", "Company", lambda r: _s(r["company_name"])),
+        ("industry", "Industry", lambda r: _s(r["company_industry"])),
+        ("location", "Location",
+         lambda r: _s(r["location"]) or _s(r["company_location"])),
+        ("email", "Email", lambda r: _s(r["email"])),
+        ("phone", "Phone", lambda r: _s(r["phone"])),
+        ("linkedin", "LinkedIn", lambda r: _s(r["linkedin"])),
+        ("website", "Website",
+         lambda r: _s(r["company_website"]) or _s(r["company_domain"])),
+    ]
+    variables = [{"name": name, "label": label, "builtin": True,
+                  "filled": sum(1 for r in rows if fn(r))}
+                 for name, label, fn in builtins]
+    variables.append({"name": "sender_name", "label": "Your name",
+                      "builtin": True, "filled": total})
+    for name in custom_variable_names(conn):
+        variables.append({
+            "name": name, "label": name, "builtin": False,
+            "filled": sum(1 for d in custom_by_contact if _s(d.get(name))),
+        })
+    return {
+        "own_people": bool(campaign.get("own_people")),
+        "total": total,
+        "people": people,
+        "variables": variables,
+    }
+
+
+def preview_unsaved_message(conn, campaign_id: int, subject_tpl: str,
+                            body_tpl: str, contact_id: int | None = None) -> dict:
+    """Render unsaved subject/body text for one person in a campaign, or a
+    sample person when the campaign has nobody. Never writes anything."""
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        raise KeyError(campaign_id)
+    if contact_id is not None:
+        ct = get_contact(conn, contact_id)
+        if not ct or contact_id not in _campaign_member_ids(conn, campaign_id) \
+                or contact_id in removed_ids(conn, campaign_id):
+            raise KeyError(contact_id)
+        company = get_company(conn, ct["company_id"]) if ct.get("company_id") else None
+    else:
+        rows = conn.execute(
+            "SELECT ct.id FROM contacts ct WHERE ct.email IS NOT NULL AND ct.email<>'' "
+            "AND NOT EXISTS (SELECT 1 FROM campaign_removed r WHERE r.campaign_id=? "
+            "  AND r.contact_id=ct.id) AND ("
+            "  EXISTS (SELECT 1 FROM campaign_people p WHERE p.campaign_id=? "
+            "    AND p.contact_id=ct.id) OR EXISTS (SELECT 1 FROM messages m "
+            "    WHERE m.campaign_id=? AND m.contact_id=ct.id))" + _scope("ct.owner_email")[0] +
+            " ORDER BY ct.id LIMIT 1",
+            [campaign_id, campaign_id, campaign_id, *_scope("ct.owner_email")[1]]).fetchone()
+        if rows is not None:
+            ct = get_contact(conn, int(rows[0]))
+            company = get_company(conn, ct["company_id"]) if ct and ct.get("company_id") else None
+        else:
+            ct = {"first_name": "Alex", "last_name": "Rivera",
+                  "title": "Operations Manager", "email": "alex@example.com",
+                  "phone": "", "linkedin": "", "location": "", "custom": {}}
+            company = {"name": "Acme", "industry": "Business services",
+                       "website": "acme.example"}
+    sender = sender_name_for(conn, campaign)
+    custom_names = custom_variable_names(conn)
+    subject, body, rendered = _render_step(
+        ct, company, {"subject": subject_tpl, "body": body_tpl}, sender, custom_names)
+    return {
+        "subject": subject,
+        "body": body,
+        "missing": rendered["missing_tokens"],
+        "unknown": rendered["unknown_tokens"],
+        "contact_name": f"{ct.get('first_name') or ''} {ct.get('last_name') or ''}".strip(),
+        "email": ct.get("email") or "",
+    }
+
+
+# ---- adding people straight to a campaign ---------------------------------
+
+_ADD_BUILTIN_FIELDS = (
+    "first_name", "last_name", "full_name", "title", "company_name",
+    "company_website", "company_industry", "phone", "linkedin", "location",
+)
+_ADD_SKIP_KEYS = ("duplicate", "missing", "invalid", "opted_out", "removed",
+                  "other_campaign", "too_long", "not_found")
+
+
+def _derive_domain(website: str) -> str:
+    s = (website or "").strip()
+    if not s:
+        return ""
+    from urllib.parse import urlparse
+    if "://" not in s:
+        s = "//" + s
+    try:
+        host = (urlparse(s).hostname or "").strip().lower().strip(".")
+    except ValueError:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _split_full_name(full: str) -> tuple[str, str]:
+    parts = (full or "").strip().split(None, 1)
+    if not parts:
+        return "", ""
+    return parts[0], (parts[1].strip() if len(parts) > 1 else "")
+
+
+def add_people_to_campaign(conn, campaign_id: int, *, rows=None, contact_ids=None,
+                           skip_other_campaigns: bool = True,
+                           dry_run: bool = False, variables=None,
+                           source: str = "csv") -> dict:
+    """The one adding path for text, contact ids and CSV rows.
+
+    Rules are applied per row in order: email validation, duplicate-first-wins,
+    suppression, campaign removal, already in this campaign, another campaign,
+    then add. Everything happens in one transaction with batched reads/writes.
+    ``source`` labels problem text: "csv" (Row N), "line" (Line N), or
+    "contact_ids" (no row prefix). Contact-id entries never get a row prefix.
+    """
+    campaign = get_campaign(conn, campaign_id)
+    if not campaign:
+        raise KeyError(campaign_id)
+    entries: list[dict] = []
+    for i, row in enumerate(rows or [], start=1):
+        e = dict(row)
+        e.setdefault("row", i)
+        entries.append(e)
+    if contact_ids is not None:
+        ids = [int(i) for i in contact_ids]
+        found: dict[int, dict] = {}
+        s, a = _scope("owner_email")
+        for part in dbmod._chunks(ids):
+            marks = ",".join("?" * len(part))
+            for r in conn.execute(
+                    "SELECT * FROM contacts WHERE id IN (" + marks + ")" + s,
+                    [*part, *a]).fetchall():
+                found[int(r["id"])] = _contact_dict(r)
+        for i, cid in enumerate(ids, start=1):
+            if cid in found:
+                entries.append({"row": i, "contact_id": cid,
+                                "email": found[cid].get("email") or "",
+                                "_contact_id_only": True,
+                                "_from_contact_ids": True})
+            else:
+                entries.append({"row": i, "_not_found": cid, "email": "",
+                                "_from_contact_ids": True})
+    rows_total = len(entries)
+    skipped = {k: 0 for k in _ADD_SKIP_KEYS}
+    problems: list[dict] = []
+    problems_total = 0
+    duplicates_out: list[dict] = []
+    dup_groups: dict[str, dict] = {}
+    variables_seen: list[str] = []
+    for name in variables or []:
+        if isinstance(name, str) and name and name not in variables_seen:
+            variables_seen.append(name)
+
+    def problem(row, email, reason, text):
+        nonlocal problems_total
+        problems_total += 1
+        if len(problems) < 200:
+            problems.append({"row": int(row), "email": email or "",
+                             "reason": reason, "text": text})
+
+    def pfx(e) -> str:
+        if e.get("_from_contact_ids") or source == "contact_ids":
+            return ""
+        word = "Line" if source == "line" else "Row"
+        return f"{word} {int(e.get('row') or 1)}: "
+
+    # Pass 1: row-level email checks + duplicate grouping (first row wins).
+    first_entries: list[dict] = []
+    by_email: dict[str, dict] = {}
+    for e in entries:
+        row_no = int(e.get("row") or 1)
+        if e.get("_parse_error"):
+            skipped["invalid"] += 1
+            problem(row_no, "", "invalid",
+                    f"Row {row_no}: could not be read as a CSV row.")
+            continue
+        if "_not_found" in e:
+            skipped["not_found"] += 1
+            problem(row_no, "", "not_found",
+                    f"Contact {e['_not_found']} was not found.")
+            continue
+        raw_email = e.get("email")
+        email = verify.normalize(raw_email if isinstance(raw_email, str) else "")
+        if not email:
+            skipped["missing"] += 1
+            problem(row_no, "", "missing",
+                    pfx(e) + "no email address found.")
+            continue
+        if len(email) > 254 or verify.classify(email).status == "invalid":
+            skipped["invalid"] += 1
+            problem(row_no, email, "invalid",
+                    pfx(e) + f"“{email}” is not a valid email address.")
+            continue
+        e["_email"] = email
+        if not isinstance(e.get("custom"), dict):
+            e["custom"] = {}
+        # keep custom names from every row, including duplicates
+        for name in e["custom"]:
+            if isinstance(name, str) and name and name not in variables_seen:
+                variables_seen.append(name)
+        if email in by_email:
+            kept = by_email[email]
+            skipped["duplicate"] += 1
+            group = dup_groups.setdefault(email, {
+                "email": email, "kept_row": int(kept.get("row") or 1), "rows": []})
+            group["rows"].append(row_no)
+            # Later duplicate rows only fill blanks on the first row.
+            for f in _ADD_BUILTIN_FIELDS:
+                old = kept.get(f)
+                new = e.get(f)
+                if (old is None or str(old).strip() == "") and \
+                        new is not None and str(new).strip() != "":
+                    kept[f] = new
+            oldc = kept.setdefault("custom", {})
+            for name, value in (e.get("custom") or {}).items():
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                if not oldc.get(name):
+                    oldc[name] = value
+            continue
+        e.setdefault("custom", {})
+        if not isinstance(e.get("custom"), dict):
+            e["custom"] = {}
+        by_email[email] = e
+        first_entries.append(e)
+    for e in first_entries:
+        if e["_email"] in dup_groups and dup_groups[e["_email"]] not in duplicates_out:
+            if len(duplicates_out) < 200:
+                duplicates_out.append(dup_groups[e["_email"]])
+
+    def entry_too_long(e) -> str | None:
+        for f in _ADD_BUILTIN_FIELDS:
+            v = e.get(f)
+            if isinstance(v, str) and len(v.strip()) > 500:
+                return f"{f.replace('_', ' ')} is longer than 500 characters"
+        custom = e.get("custom") or {}
+        for name, value in custom.items():
+            if isinstance(value, str) and len(value) > 2000:
+                return f"custom variable “{name}” is longer than 2000 characters"
+        if len([k for k, v in custom.items()
+                if isinstance(v, str) and v.strip()]) > 100:
+            return "more than 100 custom variables on one contact"
+        return None
+
+    # Drop rows that fail length/limit checks before touching contacts.
+    ready: list[dict] = []
+    for e in first_entries:
+        why = entry_too_long(e)
+        if why:
+            skipped["too_long"] += 1
+            problem(e["row"], e["_email"], "too_long",
+                    pfx(e) + f"{why}.")
+            continue
+        ready.append(e)
+
+    # Batch reads.
+    email_list = [e["_email"] for e in ready]
+    existing_contacts: dict[str, dict] = {}
+    s, a = _scope("owner_email")
+    for part in dbmod._chunks(email_list):
+        marks = ",".join("?" * len(part))
+        for r in conn.execute(
+                "SELECT * FROM contacts WHERE LOWER(email) IN (" + marks + ")" + s,
+                [*part, *a]).fetchall():
+            existing_contacts.setdefault(
+                (r["email"] or "").strip().lower(), _contact_dict(r))
+    companies = {}
+    sc, ac = _scope("owner_email")
+    existing_companies: dict[int, dict] = {}
+    company_by_name: dict[str, dict] = {}
+    company_by_domain: dict[str, dict] = {}
+    for r in conn.execute(
+            "SELECT id,name,domain,website,industry FROM companies WHERE 1=1" + sc,
+            ac).fetchall():
+        c = {"id": int(r["id"]), "name": r["name"] or "",
+             "domain": r["domain"] or "", "website": r["website"] or "",
+             "industry": r["industry"] or "", "_new": False}
+        existing_companies[c["id"]] = c
+        companies[c["id"]] = c
+        if c["name"].strip():
+            company_by_name.setdefault(c["name"].strip().lower(), c)
+        if c["domain"].strip():
+            company_by_domain.setdefault(c["domain"].strip().lower(), c)
+    removed = removed_ids(conn, campaign_id)
+    current_members = _campaign_member_ids(conn, campaign_id)
+    other_ids: set[int] = set()
+    if skip_other_campaigns:
+        osc, oa = _scope("c.owner_email")
+        other_pairs = set()
+        for r in conn.execute(
+                "SELECT cp.contact_id, cp.campaign_id FROM campaign_people cp "
+                "JOIN campaigns c ON c.id=cp.campaign_id WHERE c.id<>?" + osc,
+                [campaign_id, *oa]).fetchall():
+            other_pairs.add((int(r[0]), int(r[1])))
+        for r in conn.execute(
+                "SELECT DISTINCT m.contact_id, m.campaign_id FROM messages m "
+                "JOIN campaigns c ON c.id=m.campaign_id WHERE c.id<>?" + osc,
+                [campaign_id, *oa]).fetchall():
+            other_pairs.add((int(r[0]), int(r[1])))
+        removed_pairs = {(int(r[0]), int(r[1])) for r in conn.execute(
+            "SELECT r.contact_id, r.campaign_id FROM campaign_removed r "
+            "JOIN campaigns c ON c.id=r.campaign_id WHERE c.id<>?" + osc,
+            [campaign_id, *oa]).fetchall()}
+        other_ids = {cid for cid, camp in other_pairs if (cid, camp) not in removed_pairs}
+    sup_emails, sup_domains = suppression_sets(conn, campaign.get("owner_email"))
+    now_iso = _now_iso()
+    next_company_id = -1
+    new_companies: list[dict] = []
+    dirty_companies: set[int] = set()
+    contact_updates: dict[int, dict] = {}
+    new_contacts: list[dict] = []
+    added_existing_ids: list[int] = []
+    added_new_refs: list[dict] = []
+    added_names: list[str] = []
+    added_count = new_contact_count = updated_contact_count = 0
+    already_in_campaign = 0
+
+    def resolve_company(e: dict, existing_contact: dict | None) -> int | None:
+        nonlocal next_company_id
+        name = str(e.get("company_name") or "").strip()
+        website = str(e.get("company_website") or "").strip()
+        industry = str(e.get("company_industry") or "").strip()
+        domain = _derive_domain(website)
+        if not (name or website):
+            return (existing_contact or {}).get("company_id")
+        comp = company_by_name.get(name.lower()) if name else None
+        if comp is None and domain:
+            comp = company_by_domain.get(domain)
+        if comp is None:
+            comp = {"id": next_company_id, "name": name or domain or website,
+                    "domain": domain or "", "website": website or "",
+                    "industry": industry or "", "_new": True}
+            next_company_id -= 1
+            new_companies.append(comp)
+            companies[comp["id"]] = comp
+            if comp["name"]:
+                company_by_name.setdefault(comp["name"].strip().lower(), comp)
+            if comp["domain"]:
+                company_by_domain.setdefault(comp["domain"].strip().lower(), comp)
+            return comp["id"]
+        changed = False
+        if website and not (comp.get("website") or "").strip():
+            comp["website"] = website
+            changed = True
+        if domain and not (comp.get("domain") or "").strip():
+            comp["domain"] = domain
+            changed = True
+        if industry and not (comp.get("industry") or "").strip():
+            comp["industry"] = industry
+            changed = True
+        if changed and not comp.get("_new"):
+            dirty_companies.add(comp["id"])
+        if comp.get("domain"):
+            company_by_domain.setdefault(comp["domain"].strip().lower(), comp)
+        return comp["id"]
+
+    def apply_contact(e: dict, old: dict | None):
+        nonlocal new_contact_count, updated_contact_count
+        email = e["_email"]
+        def clean(field):
+            v = e.get(field)
+            return str(v).strip() if isinstance(v, str) else ""
+        first_in = clean("first_name")
+        last_in = clean("last_name")
+        full_in = clean("full_name")
+        full_first, full_last = _split_full_name(full_in)
+        company_id = resolve_company(e, old)
+        def pick(incoming, old_key):
+            oldv = (old or {}).get(old_key)
+            if incoming:
+                return incoming
+            return oldv
+        if old is None:
+            first = first_in or full_first or ""
+            last = last_in or full_last or None
+            title = clean("title") or None
+            phone = clean("phone") or None
+            linkedin = clean("linkedin") or None
+            location = clean("location") or None
+            status = verify.classify(email).status
+            custom = {k: str(v).strip() for k, v in (e.get("custom") or {}).items()
+                      if isinstance(k, str) and isinstance(v, str) and v.strip()}
+            rec = {"_email": email, "company_id": company_id,
+                   "first_name": first, "last_name": last, "title": title,
+                   "email": email, "email_status": status, "phone": phone,
+                   "linkedin": linkedin, "location": location,
+                   "custom_json": dbmod.dump_json(custom)}
+            new_contacts.append(rec)
+            new_contact_count += 1
+            return rec
+        old_first = old.get("first_name") or ""
+        old_last = old.get("last_name")
+        first = first_in if first_in else (full_first if not old_first.strip() and full_first
+                                           else old_first)
+        if not first and not old_first:
+            first = ""
+        last = last_in if last_in else (
+            full_last if not (old_last or "").strip() and full_last else old_last)
+        title = clean("title") or old.get("title")
+        phone = clean("phone") or old.get("phone")
+        linkedin = clean("linkedin") or old.get("linkedin")
+        location = clean("location") or old.get("location")
+        old_custom = _decode_custom(old.get("custom"))
+        merged_custom = dict(old_custom)
+        for k, v in (e.get("custom") or {}).items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                merged_custom[k] = v.strip()
+        if len(merged_custom) > 100:
+            return None
+        new_rec = {
+            "id": int(old["id"]),
+            "company_id": company_id if company_id is not None else old.get("company_id"),
+            "first_name": first, "last_name": last, "title": title,
+            "phone": phone, "linkedin": linkedin, "location": location,
+            "custom_json": dbmod.dump_json(merged_custom),
+            "_custom_changed": merged_custom != old_custom,
+        }
+        changed = (
+            new_rec["company_id"] != old.get("company_id") or
+            new_rec["first_name"] != (old.get("first_name") or "") or
+            new_rec["last_name"] != old.get("last_name") or
+            new_rec["title"] != old.get("title") or
+            new_rec["phone"] != old.get("phone") or
+            new_rec["linkedin"] != old.get("linkedin") or
+            new_rec["location"] != old.get("location") or
+            new_rec["_custom_changed"])
+        if changed:
+            contact_updates[new_rec["id"]] = new_rec
+            updated_contact_count += 1
+        return new_rec
+
+    for e in ready:
+        email = e["_email"]
+        old = existing_contacts.get(email)
+        if scheduler.is_suppressed(email, sup_emails, sup_domains):
+            skipped["opted_out"] += 1
+            problem(e["row"], email, "opted_out",
+                    pfx(e) + f"{email} is on the do-not-email list.")
+            continue
+        # More than 100 custom variables after merging existing ones.
+        if old is not None:
+            merged_names = set(_decode_custom(old.get("custom")))
+            merged_names |= {k for k, v in (e.get("custom") or {}).items()
+                             if isinstance(k, str) and isinstance(v, str) and v.strip()}
+            if len(merged_names) > 100:
+                skipped["too_long"] += 1
+                problem(e["row"], email, "too_long",
+                        pfx(e) + "more than 100 custom variables on one contact.")
+                continue
+        if old is not None and int(old["id"]) in removed:
+            skipped["removed"] += 1
+            problem(e["row"], email, "removed",
+                    pfx(e) + f"{email} was removed from this campaign; "
+                    "new details were saved but they were not added back.")
+            apply_contact(e, old)
+            continue
+        if old is not None and int(old["id"]) in current_members:
+            already_in_campaign += 1
+            apply_contact(e, old)
+            continue
+        if skip_other_campaigns and old is not None and int(old["id"]) in other_ids:
+            skipped["other_campaign"] += 1
+            problem(e["row"], email, "other_campaign",
+                    pfx(e) + f"{email} is already in another campaign.")
+            continue
+        # Add to this campaign.
+        rec = apply_contact(e, old)
+        if old is not None and rec is None:
+            skipped["too_long"] += 1
+            problem(e["row"], email, "too_long",
+                    pfx(e) + "more than 100 custom variables on one contact.")
+            continue
+        added_count += 1
+        name = ""
+        if old is not None:
+            added_existing_ids.append(int(old["id"]))
+            name = f"{old.get('first_name') or ''} {old.get('last_name') or ''}".strip() \
+                or email
+        else:
+            added_new_refs.append(rec)
+            name = f"{rec.get('first_name') or ''} {rec.get('last_name') or ''}".strip() \
+                or email
+        added_names.append(name)
+
+    if not dry_run:
+        with dbmod.atomic(conn):
+            company_id_map: dict[int, int] = {}
+            if new_companies:
+                dbmod.insert_many(
+                    conn, "companies", "name,domain,website,industry,signals,owner_email",
+                    [(c["name"], c["domain"] or None, c["website"] or None,
+                      c["industry"] or None, "[]", current_actor())
+                     for c in new_companies])
+                sc2, ac2 = _scope("owner_email")
+                found_companies = conn.execute(
+                    "SELECT id,name,domain FROM companies WHERE 1=1" + sc2,
+                    ac2).fetchall()
+                by_name2, by_domain2 = {}, {}
+                for r in found_companies:
+                    if (r["name"] or "").strip():
+                        by_name2.setdefault(r["name"].strip().lower(), int(r["id"]))
+                    if (r["domain"] or "").strip():
+                        by_domain2.setdefault(r["domain"].strip().lower(), int(r["id"]))
+                for c in new_companies:
+                    real = by_name2.get((c["name"] or "").strip().lower())
+                    if real is None and c["domain"]:
+                        real = by_domain2.get(c["domain"].strip().lower())
+                    if real is not None:
+                        company_id_map[c["id"]] = real
+            if dirty_companies:
+                rows_upd = []
+                for cid in dirty_companies:
+                    c = existing_companies[cid]
+                    rows_upd.append((cid, c["domain"] or None, c["website"] or None,
+                                     c["industry"] or None))
+                dbmod.update_many(
+                    conn,
+                    "UPDATE companies SET domain=v.column2, website=v.column3, "
+                    "industry=v.column4 FROM {rows} AS v "
+                    "WHERE companies.id=CAST(v.column1 AS BIGINT)",
+                    rows_upd)
+            def real_cid(value):
+                if value is None:
+                    return None
+                if value in company_id_map:
+                    return company_id_map[value]
+                if value < 0:
+                    return None
+                return value
+            if contact_updates:
+                rows_upd = []
+                for cid, r in contact_updates.items():
+                    rows_upd.append((
+                        cid, real_cid(r["company_id"]), r["first_name"],
+                        r["last_name"], r["title"], r["phone"], r["linkedin"],
+                        r["location"], r["custom_json"]))
+                dbmod.update_many(
+                    conn,
+                    "UPDATE contacts SET company_id=CAST(v.column2 AS BIGINT), "
+                    "first_name=v.column3, last_name=v.column4, title=v.column5, "
+                    "phone=v.column6, linkedin=v.column7, location=v.column8, "
+                    "custom=v.column9 FROM {rows} AS v "
+                    "WHERE contacts.id=CAST(v.column1 AS BIGINT)",
+                    rows_upd)
+            new_contact_ids: dict[str, int] = {}
+            if new_contacts:
+                dbmod.insert_many(
+                    conn, "contacts",
+                    "company_id,first_name,last_name,title,email,email_status,"
+                    "phone,linkedin,location,custom,owner_email",
+                    [(real_cid(c["company_id"]), c["first_name"], c["last_name"],
+                      c["title"], c["email"], c["email_status"], c["phone"],
+                      c["linkedin"], c["location"], c["custom_json"],
+                      current_actor()) for c in new_contacts])
+                lookup_emails = [c["_email"] for c in new_contacts]
+                s3, a3 = _scope("owner_email")
+                for part in dbmod._chunks(lookup_emails):
+                    marks = ",".join("?" * len(part))
+                    for r in conn.execute(
+                            "SELECT id,email FROM contacts WHERE LOWER(email) IN ("
+                            + marks + ")" + s3, [*part, *a3]).fetchall():
+                        new_contact_ids[(r["email"] or "").strip().lower()] = int(r["id"])
+            added_ids: list[int] = list(added_existing_ids)
+            for ref in added_new_refs:
+                rid = new_contact_ids.get(ref["_email"])
+                if rid is not None:
+                    added_ids.append(rid)
+            if added_ids:
+                dbmod.insert_many(
+                    conn, "campaign_people", "campaign_id,contact_id,added_at",
+                    [(campaign_id, cid, now_iso) for cid in dict.fromkeys(added_ids)],
+                    "ON CONFLICT (campaign_id, contact_id) DO NOTHING")
+                conn.execute("UPDATE campaigns SET own_people=1 WHERE id=?",
+                             (campaign_id,))
+            if added_count:
+                log_event(
+                    conn, "campaign_people_added",
+                    f"Added {added_count} people to {campaign.get('name') or 'the campaign'}",
+                    entity=f"campaign:{campaign_id}",
+                    meta={"count": added_count, "names": added_names[:200]})
+
+    return {
+        "dry_run": bool(dry_run),
+        "rows": rows_total,
+        "added": added_count,
+        "new_contacts": new_contact_count,
+        "updated_contacts": updated_contact_count,
+        "already_in_campaign": already_in_campaign,
+        "skipped": skipped,
+        "duplicates": duplicates_out[:200],
+        "problems": problems[:200],
+        "problems_total": problems_total,
+        "variables": variables_seen,
     }
 
 

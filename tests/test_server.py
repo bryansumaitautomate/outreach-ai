@@ -2363,3 +2363,659 @@ class AiModelsApiTest(ServerTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CampaignPeopleApiTest(ServerTestBase):
+    """Adding people straight to one campaign: the five routes, CSV mapping,
+    preview, audience rules, isolation and limits."""
+
+    def _campaign(self, name="Camp", steps=None):
+        status, body, _, _ = self.post("/api/campaigns", {
+            "name": name,
+            "steps": steps or [{"subject": "Hi {{first_name}}", "body": "Hello {{first_name}}"}]})
+        self.assertEqual(status, 200, body)
+        return body["id"]
+
+    def _contact(self, first, email, **extra):
+        status, body, _, _ = self.post("/api/contacts",
+                                       dict({"first_name": first, "email": email}, **extra))
+        self.assertEqual(status, 200, body)
+        return body["id"]
+
+    def test_add_text_custom_preview_csv_import_and_no_sending(self):
+        cid = self._campaign()
+        status, r, _, _ = self.post(f"/api/campaigns/{cid}/people", {
+            "text": 'Ana Cruz <Ana@X.example>\n"Cruz, Bo" <bo@x.example>\nno email'})
+        self.assertEqual(status, 200, r)
+        self.assertEqual((r["rows"], r["added"], r["new_contacts"],
+                          r["skipped"]["missing"]), (3, 2, 2, 1))
+        status, ov, _, _ = self.get(f"/api/campaigns/{cid}/people")
+        self.assertEqual(status, 200, ov)
+        self.assertTrue(ov["own_people"])
+        self.assertEqual(ov["total"], 2)
+        ana = next(p for p in ov["people"]
+                   if p["email"] == "ana@x.example")
+        self.assertEqual((ana["first_name"], ana["last_name"]), ("Ana", "Cruz"))
+        self.assertFalse(ana["drafted"])
+        self.assertEqual([v["name"] for v in ov["variables"][:12]],
+                         ["first_name", "last_name", "full_name", "title",
+                          "company", "industry", "location", "email", "phone",
+                          "linkedin", "website", "sender_name"])
+        # Contact custom variables: dict in API, merge, remove, validation.
+        status, _, _, _ = self.request("PUT", f"/api/contacts/{ana['contact_id']}", {
+            "custom": {"pain_point": "late\ninvoices", "temp": "x"}})
+        self.assertEqual(status, 200)
+        status, ct, _, _ = self.get(f"/api/contacts/{ana['contact_id']}")
+        self.assertEqual(ct["custom"], {"pain_point": "late\ninvoices", "temp": "x"})
+        status, _, _, _ = self.request("PUT", f"/api/contacts/{ana['contact_id']}", {
+            "custom": {"temp": "", "pain_point": "new pain"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.get(f"/api/contacts/{ana['contact_id']}")[1]["custom"],
+                         {"pain_point": "new pain"})
+        for bad in ({"First": "x"}, {"first_name": "x"}, {"x": 5},
+                    {"x": "y" * 2001}, "not a dict"):
+            status, body, _, _ = self.request(
+                "PUT", f"/api/contacts/{ana['contact_id']}", {"custom": bad})
+            self.assertEqual(status, 400, (bad, body))
+        # GET campaign returns own_people bool; GET people has custom variable.
+        status, camp, _, _ = self.get(f"/api/campaigns/{cid}")
+        self.assertIs(camp["own_people"], True)
+        ov2 = self.get(f"/api/campaigns/{cid}/people")[1]
+        v = next(x for x in ov2["variables"] if x["name"] == "pain_point")
+        self.assertEqual((v["builtin"], v["filled"]), (False, 1))
+        # POST preview renders unsaved text for one person.
+        status, p, _, _ = self.post(f"/api/campaigns/{cid}/preview", {
+            "subject": "About {{pain_point}} for {{first_name|there}}",
+            "body": "Hi {{first_name}}, {{mystery}}", "contact_id": ana["contact_id"]})
+        self.assertEqual(status, 200, p)
+        self.assertEqual(p["subject"], "About new pain for Ana")
+        self.assertIn("Hi Ana", p["body"])
+        self.assertEqual(p["unknown"], ["mystery"])
+        self.assertEqual((p["contact_name"], p["email"]), ("Ana Cruz", "ana@x.example"))
+        # CSV preview + dry run + real import with a custom variable.
+        csv_text = ("\ufeffsep=;\r\n"
+                    "E-mail;First Name;Company;Website;Pain Point\r\n"
+                    "z@x.example;Zed;ZedCo;https://www.zedco.com/x;slow\r\n")
+        status, pv, _, _ = self.post(f"/api/campaigns/{cid}/people/preview",
+                                     {"csv": csv_text})
+        self.assertEqual(status, 200, pv)
+        self.assertTrue(pv["has_header"])
+        self.assertEqual(pv["rows"], 1)
+        targets = [(c["header"], c["target"], c["name"]) for c in pv["columns"]]
+        self.assertEqual(targets, [
+            ("E-mail", "email", ""), ("First Name", "first_name", ""),
+            ("Company", "company_name", ""), ("Website", "company_website", ""),
+            ("Pain Point", "custom", "pain_point")])
+        self.assertEqual([t["value"] for t in pv["targets"]], [
+            "email", "first_name", "last_name", "full_name", "title",
+            "company_name", "company_website", "company_industry", "phone",
+            "linkedin", "location", "custom", "skip"])
+        mapping = [{"index": c["index"], "target": c["target"], "name": c["name"]}
+                   for c in pv["columns"]]
+        dry = self.post(f"/api/campaigns/{cid}/people/import", {
+            "csv": csv_text, "has_header": True, "mapping": mapping,
+            "dry_run": True})[1]
+        self.assertEqual((dry["dry_run"], dry["added"], dry["new_contacts"]), (True, 1, 1))
+        self.assertNotIn("z@x.example",
+                         str(self.get("/api/contacts")[1]["contacts"]))
+        real = self.post(f"/api/campaigns/{cid}/people/import", {
+            "csv": csv_text, "has_header": True, "mapping": mapping})[1]
+        self.assertEqual({k: v for k, v in dry.items() if k != "dry_run"},
+                         {k: v for k, v in real.items() if k != "dry_run"})
+        self.assertEqual(real["variables"], ["pain_point"])
+        z = next(c for c in self.get("/api/contacts")[1]["contacts"]
+                 if c["email"] == "z@x.example")
+        self.assertNotIn("custom", z)
+        z_full = self.get(f"/api/contacts/{z['id']}")[1]
+        self.assertEqual(z_full["custom"], {"pain_point": "slow"})
+        self.assertEqual((z["company_name"], z["company_domain"]), ("ZedCo", "zedco.com"))
+        # Re-importing adds nobody and changes nothing.
+        again = self.post(f"/api/campaigns/{cid}/people/import", {
+            "csv": csv_text, "has_header": True, "mapping": mapping})[1]
+        self.assertEqual((again["added"], again["updated_contacts"],
+                          again["already_in_campaign"]), (0, 0, 1))
+        # Nothing was drafted, approved or sent by any of the adding routes.
+        self.assertEqual(self.get(f"/api/messages?campaign_id={cid}")[1]["messages"], [])
+        events = self.get("/api/events")[1]["events"]
+        self.assertFalse(any(e["type"] in ("message_approved", "message_sent",
+                                           "messages_generated") for e in events))
+
+    def test_contact_ids_audience_all_lists_and_campaign_review(self):
+        a = self._contact("A", "a@x.example")
+        b = self._contact("B", "b@x.example")
+        c = self._contact("C", "c@x.example")
+        cid = self._campaign()
+        r = self.post(f"/api/campaigns/{cid}/people",
+                      {"contact_ids": [a, 999999]})[1]
+        self.assertEqual((r["added"], r["skipped"]["not_found"]), (1, 1))
+        gen = self.post(f"/api/campaigns/{cid}/generate", {})[1]
+        self.assertEqual(gen["created"], 1)
+        self.assertEqual({m["email"] for m in self.get(
+            f"/api/messages?campaign_id={cid}")[1]["messages"]}, {"a@x.example"})
+        # audience=all explicitly widens to all contacts.
+        allr = self.post(f"/api/campaigns/{cid}/generate",
+                         {"audience": "all"})[1]
+        self.assertEqual(allr["created"], 2)
+        self.assertEqual({m["email"] for m in self.get(
+            f"/api/messages?campaign_id={cid}")[1]["messages"]},
+            {"a@x.example", "b@x.example", "c@x.example"})
+        # Lists and contact_ids still work as before.
+        lid = self.post("/api/lists", {"name": "AB", "contact_ids": [a, b]})[1]["id"]
+        cid2 = self._campaign("Two")
+        rev = self.post(f"/api/campaigns/{cid2}/review", {"list_id": lid})[1]
+        self.assertEqual(rev["drafted"], 2)
+        self.assertEqual({i["recipient"] for i in rev["items"]},
+                         {"a@x.example", "b@x.example"})
+        # campaign_review accepts audience=all too.
+        cid3 = self._campaign("Three")
+        self.post(f"/api/campaigns/{cid3}/people", {"contact_ids": [a]})
+        rev_all = self.post(f"/api/campaigns/{cid3}/review", {"audience": "all"})[1]
+        self.assertEqual(rev_all["drafted"], 3)
+        self.assertEqual({i["recipient"] for i in rev_all["items"]},
+                         {"a@x.example", "b@x.example", "c@x.example"})
+
+    def test_two_members_isolated_in_all_five_routes(self):
+        cid = self._campaign()
+        first_contact = self._contact("First", "first@x.example")
+        first_cookie = self.cookie
+        _, _, headers, _ = self.post("/api/auth/register", {
+            "email": "other@example.com", "password": "test-password-123"})
+        self.cookie = self._cookie_from(headers)
+        # Five new routes all answer 404 for another member's campaign.
+        self.assertEqual(self.get(f"/api/campaigns/{cid}/people")[0], 404)
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people",
+                                   {"text": "thief@x.example"})[0], 404)
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people/preview",
+                                   {"csv": "Email\nx@y.example\n"})[0], 404)
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people/import", {
+            "csv": "Email\nx@y.example\n", "has_header": True,
+            "mapping": [{"index": 0, "target": "email", "name": ""}]})[0], 404)
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/preview",
+                                   {"subject": "Hi", "body": "b"})[0], 404)
+        # Own campaign: another member's contact id is not_found.
+        own = self._campaign("Theirs")
+        r = self.post(f"/api/campaigns/{own}/people",
+                      {"contact_ids": [first_contact]})[1]
+        self.assertEqual(r["skipped"]["not_found"], 1)
+        self.post(f"/api/campaigns/{own}/people", {"text": "second@x.example"})
+        self.assertEqual(self.get(f"/api/campaigns/{own}/people")[1]["total"], 1)
+        self.cookie = first_cookie
+        self.assertEqual(self.get(f"/api/campaigns/{cid}/people")[1]["total"], 0)
+        self.assertEqual([c["email"] for c in
+                          self.get("/api/contacts")[1]["contacts"]],
+                         ["first@x.example"])
+
+    def test_csv_validation_errors_and_limits(self):
+        cid = self._campaign()
+        base = "Email,Pain\nx@y.example,z\n"
+        bad_maps = [
+            [],
+            [{"index": 5, "target": "email", "name": ""}],
+            [{"index": 0, "target": "email", "name": ""},
+             {"index": 1, "target": "email", "name": ""}],
+            [{"index": 0, "target": "email", "name": ""},
+             {"index": 1, "target": "what", "name": ""}],
+            [{"index": 0, "target": "email", "name": ""},
+             {"index": 1, "target": "custom", "name": "Bad Name"}],
+            [{"index": 0, "target": "email", "name": ""},
+             {"index": 1, "target": "custom", "name": "company_name"}],
+            [{"index": 0, "target": "email", "name": ""},
+             {"index": 1, "target": "custom", "name": "pain"},
+             {"index": 0, "target": "custom", "name": "pain"}],
+        ]
+        for mapping in bad_maps:
+            status, body, _, _ = self.post(f"/api/campaigns/{cid}/people/import", {
+                "csv": base, "has_header": True, "mapping": mapping})
+            self.assertEqual(status, 400, (mapping, body))
+            self.assertIn("error", body)
+        too_many = "Email\n" + "".join(f"p{i}@x.example\n" for i in range(5001))
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people/preview",
+                                   {"csv": too_many})[0], 400)
+        cols = ",".join(f"c{i}" for i in range(201))
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people/preview", {
+            "csv": cols + "\n" + ",".join("x" for _ in range(201)) + "\n"})[0], 400)
+        big = "Email\n" + "a" * (2 * 1024 * 1024 + 10)
+        status, body, _, _ = self.post(f"/api/campaigns/{cid}/people/preview",
+                                       {"csv": big})
+        self.assertEqual(status, 413, body)
+
+    def test_large_body_limit_on_new_routes_signed_in_only(self):
+        cid = self._campaign()
+        pad = "a" * 1_200_000
+        preview_csv = "Email,Notes\nx@y.example," + pad + "\n"
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people/preview",
+                                   {"csv": preview_csv})[0], 200)
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people", {
+            "text": "x" * 1_200_000})[0], 200)
+        import_csv = "Email,Notes\ny@y.example," + pad + "\n"
+        status, out, _, _ = self.post(f"/api/campaigns/{cid}/people/import", {
+            "csv": import_csv, "has_header": True,
+            "mapping": [{"index": 0, "target": "email", "name": ""},
+                        {"index": 1, "target": "skip", "name": ""}]})
+        self.assertEqual(status, 200, out)
+        # Signed out: the ordinary 1 MiB limit applies (413 before auth).
+        self.cookie = None
+        status, out, _, _ = self.post(f"/api/campaigns/{cid}/people/preview",
+                                      {"csv": preview_csv})
+        self.assertEqual(status, 413, out)
+        self.assertIn("1024 KiB", out["error"])
+
+    def test_preview_sample_person_and_history_in_plain_words(self):
+        cid = self._campaign("History Camp")
+        status, p, _, _ = self.post(f"/api/campaigns/{cid}/preview", {
+            "subject": "Hi {{first_name}}", "body": "At {{company}}"})
+        self.assertEqual(status, 200, p)
+        self.assertTrue(p["contact_name"])
+        self.assertIn("@", p["email"])
+        self.assertEqual(p["subject"], "Hi " + p["contact_name"].split()[0])
+        r = self.post(f"/api/campaigns/{cid}/people",
+                      {"text": "Ana Cruz <ana@x.example>"})[1]
+        ct = self.get("/api/contacts")[1]["contacts"][0]["id"]
+        camp_hist = self.get(f"/api/campaigns/{cid}/history")[1]["entries"]
+        self.assertTrue(any(e["text"] == "Added to campaign" and "Ana Cruz" in e["detail"]
+                            for e in camp_hist), camp_hist)
+        ct_hist = self.get(f"/api/contacts/{ct}/history")[1]["entries"]
+        self.assertTrue(any(e["text"] == "Added to campaign" and
+                            "History Camp" in e["detail"] for e in ct_hist), ct_hist)
+
+    def test_own_people_routes_never_widen_after_delete_or_removal(self):
+        inside = self._contact("In", "in@x.example")
+        self._contact("Out", "out@x.example")
+        cid = self._campaign("Own", steps=[
+            {"subject": "One {{first_name}}", "body": "b"},
+            {"subject": "Two", "body": "b", "wait_days": 0}])
+        self.assertEqual(self.request("PUT", f"/api/campaigns/{cid}", {
+            "quiet_start": "00:00", "quiet_end": "00:00"})[0], 200)
+        self.post(f"/api/campaigns/{cid}/people", {"contact_ids": [inside]})
+        gen = self.post(f"/api/campaigns/{cid}/generate", {})[1]
+        self.assertEqual(gen["created"], 1)
+        rev = self.post(f"/api/campaigns/{cid}/review", {})[1]
+        self.assertEqual((rev["drafted"], {x["recipient"] for x in rev["items"]}),
+                         (0, {"in@x.example"}))
+        res = self.post(f"/api/campaigns/{cid}/approve-send",
+                        {"live": False, "auto": True})[1]
+        self.assertEqual(res["sent"], 1)
+        msgs = self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]
+        self.assertEqual({m["email"] for m in msgs}, {"in@x.example"})
+        # Delete the only added contact: own_people stays, nobody else is drafted.
+        self.assertEqual(
+            self.request("DELETE", f"/api/contacts/{inside}")[0], 200)
+        self.assertIs(self.get(f"/api/campaigns/{cid}")[1]["own_people"], True)
+        self.assertEqual(
+            self.post(f"/api/campaigns/{cid}/generate", {})[1]["created"], 0)
+        rev2 = self.post(f"/api/campaigns/{cid}/review", {})[1]
+        self.assertEqual((rev2["drafted"], rev2["items"]), (0, []))
+        # Removing a directly added person also never widens to the outside contact.
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/people", {
+            "text": "in2@x.example"})[1]["added"], 1)
+        in2 = next(c["id"] for c in self.get("/api/contacts")[1]["contacts"]
+                   if c["email"] == "in2@x.example")
+        self.assertEqual(self.request(
+            "DELETE", f"/api/campaigns/{cid}/people/{in2}")[:2],
+            (200, {"stopped": 0}))
+        self.assertEqual(self.post(f"/api/campaigns/{cid}/generate", {
+            "step_number": 1})[1]["created"], 0)
+        rev3 = self.post(f"/api/campaigns/{cid}/review", {})[1]
+        self.assertEqual((rev3["drafted"], rev3["items"]), (0, []))
+        self.assertFalse(any(
+            m["email"] == "out@x.example" for m in
+            self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]))
+        # Explicit audience "all" is the only way to widen.
+        allg = self.post(f"/api/campaigns/{cid}/generate", {
+            "step_number": 1, "audience": "all"})[1]
+        self.assertEqual(allg["created"], 1)
+        self.assertEqual({m["email"] for m in
+                          self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]},
+                         {"out@x.example"})
+
+    def test_new_routes_require_sign_in(self):
+        cid = self._campaign()
+        ct = self._contact("A", "a@x.example")
+        self.post(f"/api/campaigns/{cid}/people", {"contact_ids": [ct]})
+        self.cookie = None
+        paths = [
+            ("GET", f"/api/campaigns/{cid}/people", None),
+            ("POST", f"/api/campaigns/{cid}/people", {"text": "x@y.example"}),
+            ("POST", f"/api/campaigns/{cid}/people/preview",
+             {"csv": "Email\nx@y.example\n"}),
+            ("POST", f"/api/campaigns/{cid}/people/import", {
+                "csv": "Email\nx@y.example\n", "has_header": True,
+                "mapping": [{"index": 0, "target": "email", "name": ""}]}),
+            ("POST", f"/api/campaigns/{cid}/preview",
+             {"subject": "Hi", "body": "b"}),
+            ("DELETE", f"/api/campaigns/{cid}/people/{ct}", None),
+            ("POST", f"/api/campaigns/{cid}/people/{ct}/add-back", {}),
+        ]
+        for method, path, payload in paths:
+            status, body, _, _ = self.request(method, path, body=payload)
+            self.assertEqual(status, 401, (method, path, body))
+            self.assertIn("authentication", body["error"].lower())
+
+    def test_two_members_cannot_match_or_change_contacts_and_companies(self):
+        co = self.post("/api/companies", {
+            "name": "Shared Co", "domain": "shared.example",
+            "website": "https://shared.example", "industry": "Retail"})[1]["id"]
+        ct = self._contact("Secret", "secret@x.example", company_id=co,
+                           title="CEO")
+        self.request("PUT", f"/api/contacts/{ct}", {
+            "custom": {"secret_note": "alpha"}})
+        cid = self._campaign("Mine")
+        self.post(f"/api/campaigns/{cid}/people", {"contact_ids": [ct]})
+        a_cookie = self.cookie
+        _, _, headers, _ = self.post("/api/auth/register", {
+            "email": "other@example.com", "password": "test-password-123"})
+        self.cookie = self._cookie_from(headers)
+        b_cookie = self.cookie
+        # B sees none of A's contacts or companies.
+        self.assertEqual(self.get("/api/contacts")[1]["contacts"], [])
+        self.assertEqual(self.get("/api/companies")[1]["companies"], [])
+        # B cannot read, change or delete A's contact or company.
+        self.assertEqual(self.get(f"/api/contacts/{ct}")[0], 404)
+        self.assertEqual(self.request("PUT", f"/api/contacts/{ct}", {
+            "first_name": "Hacked", "custom": {"secret_note": "stolen"}})[0], 404)
+        self.assertIn(self.request("DELETE", f"/api/contacts/{ct}")[0], (200, 404))
+        self.assertEqual(self.get(f"/api/companies/{co}")[0], 404)
+        self.assertEqual(self.request("PUT", f"/api/companies/{co}", {
+            "name": "Hacked"})[0], 404)
+        # Previewing with A's contact id on B's own campaign finds nothing.
+        own = self._campaign("Own")
+        self.assertEqual(self.post(f"/api/campaigns/{own}/preview", {
+            "subject": "Hi", "body": "b", "contact_id": ct})[0], 404)
+        # B imports the same email/company into B's campaign: never matches A.
+        csv_text = ("Email,First Name,Company,Website\n"
+                    "secret@x.example,Changed,Shared Co,https://shared.example\n")
+        mapping = [
+            {"index": 0, "target": "email", "name": ""},
+            {"index": 1, "target": "first_name", "name": ""},
+            {"index": 2, "target": "company_name", "name": ""},
+            {"index": 3, "target": "company_website", "name": ""},
+        ]
+        status, body, _, _ = self.post(f"/api/campaigns/{own}/people/import", {
+            "csv": csv_text, "has_header": True, "mapping": mapping})
+        self.assertIn(status, (200, 409), body)
+        # A's records and campaign audience are untouched.
+        self.cookie = a_cookie
+        a_ct = self.get(f"/api/contacts/{ct}")[1]
+        self.assertEqual((a_ct["first_name"], a_ct["title"], a_ct["company_id"],
+                          a_ct["custom"]),
+                         ("Secret", "CEO", co, {"secret_note": "alpha"}))
+        a_co = self.get(f"/api/companies/{co}")[1]
+        self.assertEqual((a_co["name"], a_co["website"], a_co["industry"]),
+                         ("Shared Co", "https://shared.example", "Retail"))
+        ov = self.get(f"/api/campaigns/{cid}/people")[1]
+        self.assertEqual([(p["contact_id"], p["first_name"], p["email"])
+                          for p in ov["people"]],
+                         [(ct, "Secret", "secret@x.example")])
+        self.cookie = b_cookie
+        if status == 200:
+            b_ct = next(c for c in self.get("/api/contacts")[1]["contacts"]
+                        if c["email"] == "secret@x.example")
+            self.assertNotEqual(b_ct["id"], ct)
+            self.assertEqual(b_ct["first_name"], "Changed")
+            self.assertNotEqual(b_ct["company_id"], co)
+            b_co = self.get(f"/api/companies/{b_ct['company_id']}")[1]
+            self.assertEqual((b_co["name"], b_co["website"]),
+                             ("Shared Co", "https://shared.example"))
+        else:
+            self.assertEqual(self.get("/api/contacts")[1]["contacts"], [])
+            self.assertEqual(self.get("/api/companies")[1]["companies"], [])
+            self.assertIn("just added", body["error"])
+
+    def test_mapping_validation_messages_and_nothing_written(self):
+        import sqlite3
+        cid = self._campaign("Validation")
+        imp = f"/api/campaigns/{cid}/people/import"
+        ppl = f"/api/campaigns/{cid}/people"
+        prv = f"/api/campaigns/{cid}/preview"
+        base_csv = "Email,Pain\nx@y.example,z\n"
+        base = {"csv": base_csv, "has_header": True}
+        three_csv = "Email,Pain,Other\nx@y.example,z,w\n"
+        custom51 = ["Email"] + [f"C{i}" for i in range(51)]
+        csv51 = (",".join(custom51) + "\n"
+                 + ",".join(["x@y.example"] + ["v"] * 51) + "\n")
+        map51 = ([{"index": 0, "target": "email", "name": ""}]
+                 + [{"index": i + 1, "target": "custom", "name": f"v{i}"}
+                    for i in range(51)])
+        cols201 = ",".join(f"c{i}" for i in range(201))
+        csv201 = cols201 + "\n" + ",".join(["x"] * 201) + "\n"
+        csv5001 = "Email\n" + "".join(f"p{i}@x.example\n" for i in range(5001))
+        big = "Email\n" + "a" * (2 * 1024 * 1024 + 10)
+        email_map = [{"index": 0, "target": "email", "name": ""}]
+        cases = [
+            ("no mapping key", imp, {"csv": base_csv}, 400, "mapping"),
+            ("mapping not list", imp, {**base, "mapping": "bad"}, 400, "list"),
+            ("mapping item not object", imp, {**base, "mapping": ["bad"]},
+             400, "object"),
+            ("mapping index string", imp, {**base, "mapping": [
+                {"index": "0", "target": "email", "name": ""}]}, 400, "integer"),
+            ("mapping index bool", imp, {**base, "mapping": [
+                {"index": True, "target": "email", "name": ""}]}, 400, "integer"),
+            ("mapping index range", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": -1, "target": "custom", "name": "x"}]},
+             400, "out of range"),
+            ("mapping duplicate index", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": 0, "target": "custom", "name": "x"}]},
+             400, "mapped twice"),
+            ("mapping unknown target", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": 1, "target": "nonsense", "name": ""}]},
+             400, "unknown import field"),
+            ("custom name empty", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": 1, "target": "custom", "name": ""}]},
+             400, "empty"),
+            ("custom name uppercase", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": 1, "target": "custom", "name": "Bad Name"}]},
+             400, "lowercase"),
+            ("custom name long", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": 1, "target": "custom", "name": "a" * 41}]},
+             400, "40"),
+            ("custom name reserved", imp, {**base, "mapping": [
+                {"index": 0, "target": "email", "name": ""},
+                {"index": 1, "target": "custom", "name": "email"}]},
+             400, "reserved"),
+            ("custom name twice", imp, {
+                "csv": three_csv, "has_header": True, "mapping": [
+                    {"index": 0, "target": "email", "name": ""},
+                    {"index": 1, "target": "custom", "name": "pain"},
+                    {"index": 2, "target": "custom", "name": "pain"}]},
+             400, "used twice"),
+            ("missing email column", imp, {**base, "mapping": [
+                {"index": 1, "target": "custom", "name": "pain"}]},
+             400, "choose a column for email"),
+            ("too many custom columns", imp, {
+                "csv": csv51, "has_header": True, "mapping": map51},
+             400, "at most 50"),
+            ("has_header not bool", imp, {**base, "has_header": "yes",
+                                          "mapping": email_map},
+             400, "true or false"),
+            ("csv not string", imp, {"csv": 5, "mapping": email_map},
+             400, "csv"),
+            ("csv missing", imp, {"mapping": email_map}, 400, "csv"),
+            ("too many columns", imp, {"csv": csv201, "has_header": True,
+                                       "mapping": email_map}, 400, "200"),
+            ("too many rows", imp, {"csv": csv5001, "has_header": True,
+                                    "mapping": email_map}, 400, "5,000"),
+            ("too many bytes", imp, {"csv": big, "has_header": True,
+                                     "mapping": email_map}, 413, "2 MiB"),
+            ("preview csv missing", f"/api/campaigns/{cid}/people/preview",
+             {}, 400, "csv"),
+            ("preview csv not string", f"/api/campaigns/{cid}/people/preview",
+             {"csv": 5}, 400, "csv"),
+            ("people both inputs", ppl, {"contact_ids": [1], "text": "a@b.co"},
+             400, "either"),
+            ("people no input", ppl, {}, 400, "required"),
+            ("contact_ids not list", ppl, {"contact_ids": "all"}, 400,
+             "contact_ids"),
+            ("contact_ids empty", ppl, {"contact_ids": []}, 400, "contact_ids"),
+            ("contact_ids bool", ppl, {"contact_ids": [True]}, 400,
+             "contact_ids"),
+            ("text not string", ppl, {"text": 5}, 400, "text"),
+            ("dry_run not bool", ppl, {"text": "a@b.co", "dry_run": "yes"},
+             400, "dry_run"),
+            ("skip flag not bool", ppl, {"text": "a@b.co",
+                                         "skip_other_campaigns": 1},
+             400, "skip_other_campaigns"),
+            ("preview subject not string", prv, {"subject": 5, "body": "b"},
+             400, "subject"),
+            ("preview body not string", prv, {"subject": "s", "body": 5},
+             400, "subject"),
+            ("preview contact id not int", prv, {
+                "subject": "s", "body": "b", "contact_id": "1"},
+             400, "contact_id"),
+        ]
+        conn = sqlite3.connect(self.db_path)
+        try:
+            before = tuple(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                           for t in ("contacts", "companies", "campaign_people",
+                                     "messages", "events"))
+        finally:
+            conn.close()
+        for label, path, payload, expected_status, needle in cases:
+            status, body, _, _ = self.post(path, payload)
+            self.assertEqual(status, expected_status, (label, body))
+            self.assertIsInstance(body, dict, label)
+            self.assertIsInstance(body.get("error"), str, (label, body))
+            self.assertIn(needle.lower(), body["error"].lower(), (label, body))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            after = tuple(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                          for t in ("contacts", "companies", "campaign_people",
+                                    "messages", "events"))
+        finally:
+            conn.close()
+        self.assertEqual(before, after)
+
+    def test_contact_custom_limits_and_names(self):
+        ct = self._contact("Cus", "cus@x.example")
+        custom100 = {f"v{i}": "x" for i in range(100)}
+        status, _, _, _ = self.request("PUT", f"/api/contacts/{ct}", {
+            "custom": custom100})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.get(f"/api/contacts/{ct}")[1]["custom"]), 100)
+        for bad in ({"extra": "x"}, {"a" * 41: "x"}, {"Bad-Name": "x"},
+                    {"first_name": "x"}):
+            status, body, _, _ = self.request(
+                "PUT", f"/api/contacts/{ct}", {"custom": bad})
+            self.assertEqual(status, 400, (bad, body))
+            self.assertTrue(body.get("error"))
+        got = self.get(f"/api/contacts/{ct}")[1]["custom"]
+        self.assertEqual(len(got), 100)
+
+
+class ContactsListApiTest(ServerTestBase):
+    """GET /api/contacts: bigger default page, limit guard, brief fields,
+    no custom in lists (but custom on the single contact), member isolation."""
+
+    def test_more_than_1000_returned_brief_fields_custom_and_limits(self):
+        import sqlite3
+        from outreach import db as dbmod
+        ct = self.post("/api/contacts", {
+            "first_name": "Cus", "email": "cus@x.example"})[1]["id"]
+        self.request("PUT", f"/api/contacts/{ct}", {
+            "custom": {"pain_point": "late invoices"}})
+        conn = sqlite3.connect(self.db_path)
+        rows = [(f"Bulk{i:04}", f"bulk{i}@x.example", "member@example.com")
+                for i in range(1100)]
+        dbmod.insert_many(conn, "contacts", "first_name,email,owner_email", rows)
+        conn.commit()
+        conn.close()
+        status, body, _, _ = self.get("/api/contacts")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(body["contacts"]), 1101)
+        self.assertTrue(all("custom" not in c for c in body["contacts"]))
+        status, brief, _, _ = self.get("/api/contacts?brief=1&limit=20000")
+        self.assertEqual(status, 200, brief)
+        self.assertEqual(len(brief["contacts"]), 1101)
+        keys = {"id", "first_name", "last_name", "email", "email_status",
+                "company_name"}
+        self.assertTrue(all(set(c) == keys for c in brief["contacts"]))
+        status, limited, _, _ = self.get("/api/contacts?limit=5")
+        self.assertEqual((status, len(limited["contacts"])), (200, 5))
+        for bad in ("0", "20001", "-1", "abc", "1.5"):
+            status, out, _, _ = self.get(f"/api/contacts?limit={bad}")
+            self.assertEqual(status, 400, (bad, out))
+            self.assertIn("limit", out["error"].lower())
+        status, single, _, _ = self.get(f"/api/contacts/{ct}")
+        self.assertEqual(status, 200, single)
+        self.assertEqual(single["custom"], {"pain_point": "late invoices"})
+
+    def test_brief_list_is_member_scoped(self):
+        self.post("/api/contacts", {"first_name": "First", "email": "first@x.example"})
+        _, _, headers, _ = self.post("/api/auth/register", {
+            "email": "other@example.com", "password": "test-password-123"})
+        self.cookie = self._cookie_from(headers)
+        status, body, _, _ = self.get("/api/contacts?brief=1")
+        self.assertEqual((status, body["contacts"]), (200, []))
+        self.post("/api/contacts", {"first_name": "Second", "email": "second@x.example"})
+        status, body, _, _ = self.get("/api/contacts?brief=1")
+        self.assertEqual(status, 200)
+        self.assertEqual([c["email"] for c in body["contacts"]], ["second@x.example"])
+        self.assertEqual(set(body["contacts"][0]), {
+            "id", "first_name", "last_name", "email", "email_status", "company_name"})
+
+    def test_default_contact_page_is_5000(self):
+        import sqlite3
+        from outreach import db as dbmod
+        conn = sqlite3.connect(self.db_path)
+        rows = [(f"Bulk{i:04}", f"bulk{i}@x.example", "member@example.com")
+                for i in range(5001)]
+        dbmod.insert_many(conn, "contacts", "first_name,email,owner_email", rows)
+        conn.commit()
+        conn.close()
+        status, body, _, _ = self.get("/api/contacts")
+        self.assertEqual((status, len(body["contacts"])), (200, 5000))
+        self.assertTrue(all("custom" not in c for c in body["contacts"]))
+        status, more, _, _ = self.get("/api/contacts?limit=20000")
+        self.assertEqual((status, len(more["contacts"])), (200, 5001))
+        status, brief, _, _ = self.get("/api/contacts?brief=1&limit=20000")
+        self.assertEqual((status, len(brief["contacts"])), (200, 5001))
+
+
+class ReviewRound1ServerTest(ServerTestBase):
+    """Review round 1 server-level rules."""
+
+    def test_empty_first_name_allowed_only_with_email(self):
+        status, body, _, _ = self.post("/api/contacts", {"email": "noname@x.example"})
+        self.assertEqual(status, 200, body)
+        ct = body["id"]
+        self.assertEqual(self.get(f"/api/contacts/{ct}")[1]["first_name"], "")
+        self.assertEqual(self.post("/api/contacts", {})[0], 400)
+        self.assertEqual(self.post("/api/contacts", {"first_name": ""})[0], 400)
+        # Update: empty first name is accepted when the contact has an email.
+        status, _, _, _ = self.request(
+            "PUT", f"/api/contacts/{ct}", {"first_name": "Ana"})
+        self.assertEqual(status, 200)
+        status, _, _, _ = self.request(
+            "PUT", f"/api/contacts/{ct}", {"first_name": ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.get(f"/api/contacts/{ct}")[1]["first_name"], "")
+        # Without an email a first name is still required.
+        status, body, _, _ = self.post("/api/contacts", {
+            "first_name": "NoMail"})
+        self.assertEqual(status, 200, body)
+        nomail = body["id"]
+        status, out, _, _ = self.request(
+            "PUT", f"/api/contacts/{nomail}", {"first_name": ""})
+        self.assertEqual(status, 400, out)
+        self.assertEqual(self.get(f"/api/contacts/{nomail}")[1]["first_name"], "NoMail")
+        # Clearing the email on a nameless contact is refused too.
+        status, out, _, _ = self.request(
+            "PUT", f"/api/contacts/{ct}", {"email": ""})
+        self.assertEqual(status, 400, out)
+
+    def test_pasted_text_limits_over_http(self):
+        cid = self.post("/api/campaigns", {"name": "C"})[1]["id"]
+        people = "\n".join(f"p{i}@x.example" for i in range(5001))
+        status, body, _, _ = self.post(f"/api/campaigns/{cid}/people",
+                                       {"text": people})
+        self.assertEqual(status, 400, body)
+        self.assertIn("5,000", body["error"])
+        big = "a" * (2 * 1024 * 1024 + 10)
+        status, body, _, _ = self.post(f"/api/campaigns/{cid}/people",
+                                       {"text": big})
+        self.assertEqual(status, 413, body)

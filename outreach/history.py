@@ -139,10 +139,28 @@ def build(conn, kind: str, record_id: int) -> dict | None:
                     else "Added back to campaign")
             name = e["meta"].get("name") or ""
             entries.append((e["created_at"], text, *(("", name) if kind == "campaign" else (name, ""))))
+        elif e["type"] == "campaign_people_added" and kind == "campaign":
+            meta = e["meta"]
+            names = [str(n) for n in (meta.get("names") or []) if n]
+            total = int(meta.get("count") or len(names))
+            extra = max(0, total - len(names))
+            detail = _people(names) if names else ""
+            if extra:
+                detail = (detail + " " if detail else "") + f"and {extra} more people"
+            elif not detail and total:
+                detail = f"{total} people"
+            entries.append((e["created_at"], "Added to campaign", detail, ""))
         elif e["type"] == "message_deleted":
             entries.append((e["created_at"], "Draft deleted", "", ""))
     msgs = _messages(conn, kind, record_id)
     entries += _message_entries(conn, kind, msgs)
+    if kind == "contact":
+        s, a = models._scope("c.owner_email")
+        for r in conn.execute(
+                "SELECT c.name, cp.added_at FROM campaign_people cp "
+                "JOIN campaigns c ON c.id=cp.campaign_id WHERE cp.contact_id=?"
+                + s, [record_id, *a]).fetchall():
+            entries.append((r["added_at"], "Added to campaign", r["name"] or "", ""))
     if kind == "company":
         s, a = models._scope()
         entries += [(r["created_at"], "Contact added", "", _name(r)) for r in conn.execute(

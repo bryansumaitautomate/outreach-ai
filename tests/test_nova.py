@@ -1061,3 +1061,93 @@ class ModelCallTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NovaCampaignPeopleTest(NovaTestBase):
+    """Nova records explicitly named people in campaign_people, keeps drafts
+    inside that audience, and never sends custom variable values to the model."""
+
+    def test_explicit_people_are_recorded_and_later_drafts_stay_inside(self):
+        for n in ("ann", "ben", "cal"):
+            self.post("/api/contacts", {"first_name": n, "email": n + "@x.io"})
+        contact_ids = {c["email"]: c["id"] for c in
+                       self.get("/api/contacts")[1]["contacts"]}
+        cid = self.post("/api/campaigns", {
+            "name": "Camp", "steps": [{"subject": "Hi {{first_name}}", "body": "Hello"}]})[1]["id"]
+        # One explicit email and one explicit contact id.
+        chat = self.ok("add ann to Camp",
+                       {"type": "add_to_campaign", "campaign_id": cid,
+                        "emails": ["ann@x.io"]})
+        self.assertNotIn("isn’t a valid", chat["messages"][-1]["content"])
+        self.ok("draft for ben", {"type": "generate_drafts", "campaign_id": cid,
+                                  "contact_ids": [contact_ids["ben@x.io"]]})
+        people = self.get(f"/api/campaigns/{cid}/people")[1]
+        self.assertTrue(people["own_people"])
+        self.assertEqual({p["email"] for p in people["people"]},
+                         {"ann@x.io", "ben@x.io"})
+        # A later generate_drafts without names stays inside those people and
+        # never widens to cal.
+        self.ok("draft again", {"type": "generate_drafts", "campaign_id": cid})
+        emails = {m["email"] for m in
+                  self.get(f"/api/messages?campaign_id={cid}")[1]["messages"]}
+        self.assertEqual(emails, {"ann@x.io", "ben@x.io"})
+
+    def test_snapshot_lists_custom_variable_names_only_and_backup_syntax(self):
+        self.post("/api/contacts", {
+            "first_name": "Ann", "email": "ann@x.io",
+            "custom": {"pain_point": "SECRET-CUSTOM-VALUE"}})
+        self.ok("hello")
+        self.assertIn("pain_point", self.prompt)
+        self.assertIn("allowed_tokens", self.prompt)
+        self.assertIn("{{first_name|there}}", self.prompt)
+        self.assertNotIn("SECRET-CUSTOM-VALUE", self.prompt)
+        self.assertIn("{{first_name|there}}", assistant._SYSTEM)
+        snap = None
+        models.set_actor(ME)
+        try:
+            snap = assistant._snapshot(self.httpd.RequestHandlerClass.conn)
+        finally:
+            models.set_actor(None)
+        self.assertIn("pain_point", snap["custom_variables"])
+        self.assertIn("pain_point", snap["allowed_tokens"])
+        self.assertNotIn("SECRET-CUSTOM-VALUE", json.dumps(snap))
+
+
+class NovaReviewRound1Test(NovaTestBase):
+    """Review round 1: suppressed new addresses and not_found ids."""
+
+    def test_new_suppressed_address_is_reported_clearly(self):
+        self.post("/api/suppressions", {"email": "blocked@x.io", "reason": "manual"})
+        cid = self.post("/api/campaigns", {
+            "name": "Camp", "steps": [{"subject": "Hi", "body": "Hello"}]})[1]["id"]
+        chat = self.ok("add blocked@x.io to Camp",
+                       {"type": "add_to_campaign", "campaign_id": cid,
+                        "emails": ["blocked@x.io"]})
+        reply = chat["messages"][-1]["content"]
+        self.assertIn("do-not-email", reply)
+        self.assertNotIn("not a valid address", reply)
+        self.assertNotIn("blocked@x.io", str(self.get("/api/contacts")[1]))
+        self.assertEqual(self.get(f"/api/messages?campaign_id={cid}")[1]["messages"], [])
+        from outreach import api
+        conn = self.httpd.RequestHandlerClass.conn
+        models.set_actor(ME)
+        try:
+            ids, added, unusable, suppressed = api._nova_people(
+                conn, cid, {"emails": ["bad", "blocked@x.io"]})
+        finally:
+            models.set_actor(None)
+        self.assertEqual((ids, added), ([], []))
+        self.assertEqual(unusable, ["bad"])
+        self.assertEqual(suppressed, ["blocked@x.io"])
+
+    def test_not_found_contact_ids_never_reach_generate_messages(self):
+        from outreach import api
+        cid = self.post("/api/campaigns", {"name": "Camp"})[1]["id"]
+        conn = self.httpd.RequestHandlerClass.conn
+        models.set_actor(ME)
+        try:
+            ids, added, unusable, suppressed = api._nova_people(
+                conn, cid, {"contact_ids": [999999]})
+        finally:
+            models.set_actor(None)
+        self.assertEqual((ids, added, unusable, suppressed), ([], [], [], []))

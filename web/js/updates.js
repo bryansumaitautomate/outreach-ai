@@ -2,6 +2,12 @@
    To announce something, add an entry at the TOP of UPDATES, in plain words a
    member would use. `items` are [kind, text, optional link]; kind is new|better|fixed. */
 const UPDATES = [
+  { id: "2026-12-25d", date: "25 December 2026", title: "Add people straight to a campaign", items: [
+    ["new", "Add people straight to a campaign page: type or paste email addresses, upload a CSV file, or pick from Contacts. No list needed.", "#/campaigns"],
+    ["new", "When you upload a CSV file, match each column to a ready-made field or your own custom variable, such as pain_point. Use it in an email as {{pain_point}}."],
+    ["new", "Repeated email addresses in a CSV file are combined, and people already in the campaign or another campaign are skipped unless you choose otherwise. You see what will change before adding anyone."],
+    ["new", "Insert variables from a menu beside each step’s subject and body, preview a step for a person in the campaign, and add a backup word for blanks like {{first_name|there}}."],
+  ] },
   { id: "2026-12-25c", date: "25 December 2026", title: "Nova reads more kinds of files", items: [
     ["new", "Attach JSON, PowerPoint, older Excel files, web pages, saved emails, RTF and other text files, plus GIF and more photo types. If Nova can't read a file, it says why and what to send instead.", "#/assistant"],
   ] },

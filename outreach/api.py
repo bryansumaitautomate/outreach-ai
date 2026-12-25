@@ -219,11 +219,29 @@ def company_delete(conn, params, body, company_id: int):
 def contacts_list(conn, params, body):
     cid = params.get("company_id")
     lid = params.get("list_id")
-    return 200, {"contacts": models.list_contacts(
+    limit = 5000
+    if params.get("limit") not in (None, ""):
+        raw = str(params.get("limit")).strip()
+        try:
+            limit = int(raw)
+        except ValueError:
+            raise ApiError(400, "'limit' must be a whole number from 1 to 20000")
+        if limit < 1 or limit > 20000:
+            raise ApiError(400, "'limit' must be a whole number from 1 to 20000")
+    contacts = models.list_contacts(
         conn, q=params.get("q", ""),
         company_id=int(cid) if cid else None,
         email_status=params.get("email_status", ""),
-        list_id=int(lid) if lid else None)}
+        list_id=int(lid) if lid else None,
+        limit=limit)
+    brief = str(params.get("brief") or "").lower() in ("1", "true", "yes")
+    if brief:
+        keys = ("id", "first_name", "last_name", "email", "email_status",
+                "company_name")
+        out = [{k: c.get(k) for k in keys} for c in contacts]
+    else:
+        out = [{k: v for k, v in c.items() if k != "custom"} for c in contacts]
+    return 200, {"contacts": out}
 
 
 # -- Contact lists / folders -------------------------------------------------
@@ -293,17 +311,49 @@ def contact_get(conn, params, body, contact_id: int):
     return 200, c
 
 
+def _validated_custom(body: dict):
+    """Validate the optional 'custom' patch (dict of name -> text)."""
+    from . import personalize
+    if "custom" not in body:
+        return None
+    raw = body.get("custom")
+    if not isinstance(raw, dict):
+        raise ApiError(400, "'custom' must be an object mapping names to text")
+    patch = {}
+    for name, value in raw.items():
+        why = personalize.custom_name_error(name)
+        if why:
+            raise ApiError(400, why)
+        if not isinstance(value, str):
+            raise ApiError(400, f"custom variable “{name}” must be text")
+        if len(value) > personalize.MAX_CUSTOM_VALUE:
+            raise ApiError(400, f"custom variable “{name}” is longer than "
+                                f"{personalize.MAX_CUSTOM_VALUE} characters")
+        patch[name] = value
+    return patch
+
+
 def contact_create(conn, params, body):
     from . import verify
-    first = req_str(body, "first_name")
     email = opt_str(body, "email")
+    raw_first = body.get("first_name", "")
+    if raw_first is None:
+        raw_first = ""
+    if not isinstance(raw_first, str):
+        raise ApiError(400, "'first_name' must be a string")
+    first = raw_first.strip()
+    if len(first) > LIMITS["first_name"]:
+        raise ApiError(400, f"'first_name' exceeds {LIMITS['first_name']} characters")
     if email:
         if verify.classify(email).status == "invalid":
             raise ApiError(400, "email address is not syntactically valid")
+    if not first and not email:
+        raise ApiError(400, "'first_name' is required when there is no email address")
     company_id = opt_int(body, "company_id")
     if company_id and not models.get_company(conn, company_id):
         raise ApiError(404, "company not found")
-    cid = models.upsert_contact(conn, {
+    custom = _validated_custom(body)
+    data = {
         "company_id": company_id,
         "first_name": first,
         "last_name": opt_str(body, "last_name"),
@@ -312,7 +362,13 @@ def contact_create(conn, params, body):
         "phone": opt_str(body, "phone"),
         "linkedin": opt_str(body, "linkedin"),
         "location": opt_str(body, "location"),
-    })
+    }
+    if custom is not None:
+        data["custom"] = custom
+    try:
+        cid = models.upsert_contact(conn, data)
+    except ValueError as e:
+        raise ApiError(400, str(e))
     return 200, {"id": cid}
 
 
@@ -323,17 +379,38 @@ def contact_update(conn, params, body, contact_id: int):
         raise ApiError(404, "contact not found")
     data = {k: opt_str(body, k) for k in
             ["last_name", "title", "phone", "linkedin", "location"] if k in body}
-    if "first_name" in body:
-        data["first_name"] = req_str(body, "first_name")
     if "email" in body:
         email = opt_str(body, "email")
         if email and verify.classify(email).status == "invalid":
             raise ApiError(400, "email address is not syntactically valid")
         data["email"] = email
+    final_email = data["email"] if "email" in data else existing.get("email")
+    if "first_name" in body:
+        raw_first = body.get("first_name")
+        if raw_first is None:
+            raw_first = ""
+        if not isinstance(raw_first, str):
+            raise ApiError(400, "'first_name' must be a string")
+        first = raw_first.strip()
+        if len(first) > LIMITS["first_name"]:
+            raise ApiError(400, f"'first_name' exceeds {LIMITS['first_name']} characters")
+        data["first_name"] = first
+    final_first = data["first_name"] if "first_name" in data \
+        else (existing.get("first_name") or "")
+    if not (final_first or "").strip() and not (final_email or "").strip():
+        raise ApiError(400, "'first_name' is required when there is no email address")
     if "company_id" in body:
         data["company_id"] = opt_int(body, "company_id")
+    custom = _validated_custom(body)
+    if custom is not None:
+        data["custom"] = custom
     merged = {**existing, **data}
-    models.upsert_contact(conn, merged)
+    if custom is None:
+        merged.pop("custom", None)
+    try:
+        models.upsert_contact(conn, merged)
+    except ValueError as e:
+        raise ApiError(400, str(e))
     return 200, {"ok": True}
 
 
@@ -453,10 +530,121 @@ def campaign_get(conn, params, body, campaign_id: int):
     c = models.get_campaign(conn, campaign_id)
     if not c:
         raise ApiError(404, "campaign not found")
+    c["own_people"] = bool(c.get("own_people"))
     c["sender_warning"] = models.sender_domain_warning(conn, c.get("from_email"))
     c["followups"] = models.next_followups(conn, [c]).get(campaign_id, {})
     c["removed"] = models.removed_people(conn, campaign_id)
     return 200, c
+
+
+def _campaign_owned(conn, campaign_id: int):
+    campaign = models.get_campaign(conn, campaign_id)
+    if not campaign:
+        raise ApiError(404, "campaign not found")
+    return campaign
+
+
+def _opt_bool(body: dict, key: str, default: bool) -> bool:
+    if key not in body:
+        return default
+    if type(body[key]) is not bool:
+        raise ApiError(400, f"'{key}' must be true or false")
+    return body[key]
+
+
+def campaign_people_list(conn, params, body, campaign_id: int):
+    campaign = _campaign_owned(conn, campaign_id)
+    return 200, models.campaign_people_overview(conn, campaign)
+
+
+def campaign_people_add(conn, params, body, campaign_id: int):
+    _campaign_owned(conn, campaign_id)
+    import sqlite3
+    has_ids = "contact_ids" in body and body.get("contact_ids") is not None
+    has_text = "text" in body and body.get("text") is not None
+    if has_ids and has_text:
+        raise ApiError(400, "Provide either 'contact_ids' or 'text', not both.")
+    if not has_ids and not has_text:
+        raise ApiError(400, "'contact_ids' or 'text' is required")
+    skip_other = _opt_bool(body, "skip_other_campaigns", True)
+    dry_run = _opt_bool(body, "dry_run", False)
+    try:
+        if has_ids:
+            ids = body.get("contact_ids")
+            if not isinstance(ids, list) or not (1 <= len(ids) <= 5000) \
+                    or any(type(i) is not int for i in ids):
+                raise ApiError(400, "'contact_ids' must be a list of 1 to 5000 integers")
+            result = models.add_people_to_campaign(
+                conn, campaign_id, contact_ids=ids,
+                skip_other_campaigns=skip_other, dry_run=dry_run)
+        else:
+            text = body.get("text")
+            if not isinstance(text, str):
+                raise ApiError(400, "'text' must be a string")
+            rows = csv_io.parse_people_text(text)
+            result = models.add_people_to_campaign(
+                conn, campaign_id, rows=rows,
+                skip_other_campaigns=skip_other, dry_run=dry_run,
+                source="line")
+    except sqlite3.IntegrityError:
+        raise ApiError(409, "Those people were just added. Try again.")
+    except csv_io.CsvError as e:
+        raise ApiError(e.status, str(e))
+    return 200, result
+
+
+def campaign_people_preview(conn, params, body, campaign_id: int):
+    _campaign_owned(conn, campaign_id)
+    text = body.get("csv")
+    if not isinstance(text, str):
+        raise ApiError(400, "'csv' is required")
+    try:
+        return 200, csv_io.preview_people_csv(text)
+    except csv_io.CsvError as e:
+        raise ApiError(e.status, str(e))
+
+
+def campaign_people_import(conn, params, body, campaign_id: int):
+    _campaign_owned(conn, campaign_id)
+    import sqlite3
+    text = body.get("csv")
+    if not isinstance(text, str):
+        raise ApiError(400, "'csv' is required")
+    has_header = body.get("has_header", None)
+    if has_header is not None and type(has_header) is not bool:
+        raise ApiError(400, "'has_header' must be true or false")
+    if "mapping" not in body:
+        raise ApiError(400, "'mapping' is required")
+    mapping = body.get("mapping")
+    skip_other = _opt_bool(body, "skip_other_campaigns", True)
+    dry_run = _opt_bool(body, "dry_run", False)
+    try:
+        result = csv_io.prepare_people_import(
+            conn, campaign_id, text, has_header, mapping,
+            skip_other_campaigns=skip_other, dry_run=dry_run)
+    except csv_io.CsvError as e:
+        raise ApiError(e.status, str(e))
+    except sqlite3.IntegrityError:
+        raise ApiError(409, "Those people were just added. Try again.")
+    return 200, result
+
+
+def campaign_preview_post(conn, params, body, campaign_id: int):
+    _campaign_owned(conn, campaign_id)
+    subject = body.get("subject", "")
+    body_text = body.get("body", "")
+    if not isinstance(subject, str) or not isinstance(body_text, str):
+        raise ApiError(400, "'subject' and 'body' must be strings")
+    contact_id = body.get("contact_id")
+    if contact_id is not None and type(contact_id) is not int:
+        raise ApiError(400, "'contact_id' must be an integer")
+    try:
+        return 200, models.preview_unsaved_message(
+            conn, campaign_id, subject, body_text, contact_id)
+    except KeyError:
+        raise ApiError(404, "contact not found in this campaign")
+    except ValueError as e:
+        raise ApiError(400, str(e))
 
 
 def campaign_person_remove(conn, params, body, campaign_id: int, contact_id: int):
@@ -606,9 +794,14 @@ def campaign_generate(conn, params, body, campaign_id: int):
                                 all(isinstance(i, int) for i in ids) and
                                 len(ids) <= 5000):
         raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
+    audience = body.get("audience")
+    if audience not in (None, "", "all"):
+        raise ApiError(400, "'audience' must be 'all' or omitted")
+    everyone = audience == "all"
     try:
         result = models.generate_messages(conn, campaign_id,
-                                          contact_ids=ids, step_number=step)
+                                          contact_ids=ids, step_number=step,
+                                          everyone=everyone)
     except KeyError:
         raise ApiError(404, "campaign not found")
     except ValueError as e:
@@ -666,6 +859,10 @@ def campaign_review(conn, params, body, campaign_id: int):
                                 and all(isinstance(i, int) for i in ids)
                                 and len(ids) <= 5000):
         raise ApiError(400, "'contact_ids' must be a list of integers (max 5000)")
+    audience = body.get("audience")
+    if audience not in (None, "", "all"):
+        raise ApiError(400, "'audience' must be 'all' or omitted")
+    everyone = audience == "all"
     # Target a contact list / folder: resolve it to this campaign's audience.
     lid = opt_int(body, "list_id", lo=1)
     if lid and ids is None:
@@ -685,7 +882,8 @@ def campaign_review(conn, params, body, campaign_id: int):
     use_ai = bool(body.get("use_ai")) and drafter.is_enabled(conn)
     try:
         drafted = models.generate_messages(conn, campaign_id, contact_ids=ids,
-                                           step_number=step, use_ai=use_ai)
+                                           step_number=step, use_ai=use_ai,
+                                           everyone=everyone)
     except ValueError as e:
         raise ApiError(400, str(e))
     sel = set(ids) if ids is not None else None
@@ -1050,31 +1248,62 @@ def _miss(text, status="failed"):
 def _nova_people(conn, cid, a):
     """The contacts a draft step names, adding any new address the member typed.
     Asking for someone by name also undoes an earlier removal from the campaign.
-    Returns (contact ids, addresses added, addresses that can't be used)."""
+    Explicit people are also recorded in campaign_people via the shared adding
+    function. Returns (contact ids, addresses added, addresses that can't be
+    used, new addresses skipped as suppressed)."""
     from . import verify
-    ids, added, unusable, known = list(a.get("contact_ids") or []), [], [], {}
-    if a.get("emails"):
+    explicit_ids = [i for i in a.get("contact_ids") or [] if isinstance(i, int)]
+    emails = list(a.get("emails") or [])
+    added, unusable, new_rows, suppressed = [], [], [], []
+    campaign = models.get_campaign(conn, cid) or {}
+    sup_emails, sup_domains = models.suppression_sets(conn, campaign.get("owner_email"))
+    known = {}
+    if emails:
         known = {(c.get("email") or "").strip().lower(): c["id"]
                  for c in models.list_contacts(conn, limit=100000) if c.get("email")}
-        for email in a["emails"]:
-            if email not in known:
-                if verify.classify(email).status == "invalid":
-                    unusable.append(email)
-                    continue
-                # "lee.smith@" is Lee. Anything less clear is left blank, and the
-                # email then greets them with "there".
-                parts = re.split(r"[._+-]", email.split("@")[0])
-                name = parts[0].capitalize() if (
-                    len(parts) > 1 and parts[0].isalpha() and len(parts[0]) > 1
-                    and parts[0] not in verify.ROLE_LOCAL_PARTS) else ""
-                known[email] = models.upsert_contact(conn, {"email": email, "first_name": name})
-                added.append(email)
-            ids.append(known[email])
-    ids = list(dict.fromkeys(ids))
+    seen_new = set()
+    for email in emails:
+        norm = (email or "").strip().lower() if isinstance(email, str) else ""
+        if not norm or norm in known or norm in seen_new:
+            continue
+        if verify.classify(norm).status == "invalid":
+            unusable.append(email)
+            continue
+        if scheduler.is_suppressed(norm, sup_emails, sup_domains):
+            suppressed.append(norm)
+        # "lee.smith@" is Lee. Anything less clear is left blank, and the
+        # email then greets them with "there".
+        parts = re.split(r"[._+-]", norm.split("@")[0])
+        name = parts[0].capitalize() if (
+            len(parts) > 1 and parts[0].isalpha() and len(parts[0]) > 1
+            and parts[0] not in verify.ROLE_LOCAL_PARTS) else ""
+        new_rows.append({"email": norm, "first_name": name})
+        seen_new.add(norm)
     back = {known.get(b) if isinstance(b, str) else b for b in a.get("bring_back") or []}
     for i in models.removed_ids(conn, cid).intersection(back):
-        models.add_back_to_campaign(conn, cid, i)
-    return ids, added, unusable
+        if i is not None:
+            models.add_back_to_campaign(conn, cid, i)
+    record_ids = list(explicit_ids) + [
+        known[(e or "").strip().lower()] for e in emails
+        if isinstance(e, str) and (e or "").strip().lower() in known]
+    if record_ids or new_rows:
+        models.add_people_to_campaign(
+            conn, cid, rows=new_rows, contact_ids=record_ids or None,
+            skip_other_campaigns=False, source="line")
+    after = {}
+    if emails:
+        after = {(c.get("email") or "").strip().lower(): c["id"]
+                 for c in models.list_contacts(conn, limit=100000) if c.get("email")}
+    ids = [int(i) for i in explicit_ids]
+    for email in emails:
+        norm = (email or "").strip().lower() if isinstance(email, str) else ""
+        if norm in after:
+            ids.append(after[norm])
+            if norm not in known and norm not in added:
+                added.append(norm)
+    # Never let an id the shared add reported as not_found reach drafting.
+    ids = models._owned_contact_ids(conn, list(dict.fromkeys(ids)))
+    return ids, added, unusable, suppressed
 
 
 def _nova_edit(conn, a, camp):
@@ -1152,7 +1381,8 @@ def _draft_note(conn, cid, cname, lst, r, made_step, refreshed, chosen=0):
         text += f" {existing} already had a draft or email."
     for reason, why in (("suppressed", "on your do-not-email list"),
                         ("no_email", "missing an email address"),
-                        ("removed", "removed from this campaign")):
+                        ("removed", "removed from this campaign"),
+                        ("duplicate_email", "with an email already used by another contact")):
         ids = [s["contact_id"] for s in skipped if s["reason"] == reason]
         if ids:
             people = [models.get_contact(conn, i) or {} for i in ids[:3]]
@@ -1337,11 +1567,21 @@ def _run_nova_action(conn, a, client_tz=None):
         left_out = set(a.get("exclude_contact_ids") or [])
         for lid in a.get("exclude_list_ids") or []:
             left_out.update(models.contact_ids_in_list(conn, lid))
-        people, added, unusable = _nova_people(conn, cid, a)
+        people, added, unusable, suppressed = _nova_people(conn, cid, a)
         chosen = bool(a.get("contact_ids") or a.get("emails"))
         if chosen and not people and not lst:
-            return _miss(f"{', '.join(unusable)} isn’t a valid email address, so I drafted nothing. "
-                         "What’s the right address?")
+            if unusable and suppressed:
+                return _miss(
+                    f"{', '.join(unusable)} isn’t a valid email address, and "
+                    f"{', '.join(suppressed)} is on your do-not-email list, "
+                    "so I drafted nothing.")
+            if suppressed:
+                return _miss(f"{', '.join(suppressed)} is on your do-not-email "
+                             "list, so I drafted nothing.")
+            if unusable:
+                return _miss(f"{', '.join(unusable)} isn’t a valid email address, so I drafted nothing. "
+                             "What’s the right address?")
+            return _miss("No eligible person was added, so I drafted nothing.")
         if chosen or left_out:
             ids = people + (models.contact_ids_in_list(conn, lst["id"]) if lst else
                             [] if chosen else
@@ -1353,6 +1593,8 @@ def _run_nova_action(conn, a, client_tz=None):
             text += f" Added {', '.join(added)} to your contacts."
         if unusable:
             text += f" Skipped {', '.join(unusable)}: not a valid address."
+        if suppressed:
+            text += f" Skipped {', '.join(suppressed)}: on your do-not-email list."
         if left_out:
             text += f" Left out {len(left_out)} as you asked."
         made, ready = r.get("drafted", 0), sum(

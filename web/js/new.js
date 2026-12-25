@@ -1799,20 +1799,34 @@ function openNewCampaign(senders, domains) {
   });
 }
 
+const PEOPLE_FALLBACK_VARS = [
+  { name: "first_name", label: "First name", builtin: true, filled: 0 },
+  { name: "last_name", label: "Last name", builtin: true, filled: 0 },
+  { name: "company", label: "Company", builtin: true, filled: 0 },
+  { name: "sender_name", label: "Your name", builtin: true, filled: 0 },
+  { name: "email", label: "Email", builtin: true, filled: 0 },
+  { name: "title", label: "Job title", builtin: true, filled: 0 },
+];
+
 NV.campaign = async (el, id) => {
   id = parseInt(id, 10);
   if (!id) { location.hash = "#/campaigns"; return; }
-  const [c, fuR, msgsR, listsR, sndR] = await Promise.all([
+  const [c, fuR, msgsR, listsR, sndR, peopleR] = await Promise.all([
     api(`/api/campaigns/${id}`).catch(() => null),
     api(`/api/campaigns/${id}/followups`).catch(() => ({ items: [], replies_seen: true })),
     api(`/api/messages?campaign_id=${id}`),
     api("/api/lists").catch(() => ({ lists: [] })),
     api("/api/senders").catch(() => ({ senders: [], domains: [] })),
+    api(`/api/campaigns/${id}/people`).catch(() => null),
   ]);
   const lists = listsR.lists || [];
   const senders = sndR.senders || [], domains = sndR.domains || [];
   if (!c) { el.innerHTML = wrap(`<div class="w-note bad">${wic("send")}<div>Campaign not found.</div></div>`); return; }
   const msgs = msgsR.messages || [];
+  let pplData = (peopleR && Array.isArray(peopleR.people)) ? peopleR : null;
+  let ownPeople = pplData ? !!pplData.own_people : !!c.own_people;
+  let peopleCount = 0;
+  let peopleList = [];
   const by = (s) => msgs.filter((m) => m.status === s).length;
   const pending = by("pending_approval");
   const sent = by("sent"), replied = by("replied"), bounced = by("bounced");
@@ -1831,15 +1845,28 @@ NV.campaign = async (el, id) => {
     ? `<label class="w-row" style="gap:7px;margin:0 0 12px;font-size:13px"><input type="checkbox" class="w-ck" id="cgAi" checked> Write first drafts with AI</label>`
     : "";
 
-  // Audience: everyone, or just one contact list / folder.
-  const audience = lists.length
-    ? `<div class="w-field" style="max-width:360px"><label class="w-label">Audience</label>
+  // Audience: everyone, or just one contact list / folder. When the campaign
+  // has its own people, they are the default audience; "all" widens it.
+  const audienceHtml = () => {
+    if (ownPeople) {
+      return `<div class="w-field" style="max-width:360px"><label class="w-label" for="cgAudience">Audience</label>
+        <select id="cgAudience">
+          <option value="">People in this campaign (${peopleCount})</option>
+          ${lists.map((l) => `<option value="${esc(String(l.id))}">List: ${esc(l.name)} (${esc(String(l.member_count))})</option>`).join("")}
+          <option value="all">All eligible contacts</option>
+        </select>
+        <div class="w-hint" style="margin-top:6px">Drafts go to the people in this campaign unless you pick a list or all eligible contacts. <a href="#/contacts">Manage lists</a></div></div>`;
+    }
+    if (lists.length) {
+      return `<div class="w-field" style="max-width:360px"><label class="w-label" for="cgAudience">Audience</label>
         <select id="cgAudience">
           <option value="">All eligible contacts</option>
-          ${lists.map((l) => `<option value="${l.id}">List: ${esc(l.name)} (${l.member_count})</option>`).join("")}
+          ${lists.map((l) => `<option value="${esc(String(l.id))}">List: ${esc(l.name)} (${esc(String(l.member_count))})</option>`).join("")}
         </select>
-        <div class="w-hint" style="margin-top:6px">Pick a list to draft only for those contacts. <a href="#/contacts">Manage lists</a></div></div>`
-    : `<div class="w-hint" style="margin:0 0 12px">Tip: group people into a list in <a href="#/contacts">Contacts</a> to target just that folder.</div>`;
+        <div class="w-hint" style="margin-top:6px">Pick a list to draft only for those contacts. <a href="#/contacts">Manage lists</a></div></div>`;
+    }
+    return `<div class="w-hint" style="margin:0 0 12px">Tip: group people into a list in <a href="#/contacts">Contacts</a> to target just that folder.</div>`;
+  };
 
   // People in this campaign — one row per contact who has a draft, with their
   // furthest-along status. Multi-step contacts show a step count.
@@ -1896,32 +1923,187 @@ NV.campaign = async (el, id) => {
   const byContact = {};
   msgs.filter((m) => !removed.some((p) => p.contact_id === m.contact_id))
     .forEach((m) => { (byContact[m.contact_id] = byContact[m.contact_id] || []).push(m); });
-  const peopleCount = Object.keys(byContact).length;
-  const recipients = peopleCount === 0 ? "" : (() => {
-    // People whose email isn't going out come first.
-    const stuck = (k) => (byContact[k].some((m) => m.issue) ? 0 : 1);
-    const rows = Object.keys(byContact).sort((a, b) => stuck(a) - stuck(b)).map((k) => {
+
+  // People in this campaign = everyone returned by /people (including people
+  // without a draft) plus any contact that only appears in messages.
+  const derivePeople = (data) => {
+    const map = new Map();
+    const removedIds = new Set(removed.map((p) => Number(p.contact_id)));
+    const src = data && Array.isArray(data.people) ? data.people : [];
+    src.forEach((p) => {
+      if (!p || p.contact_id == null) return;
+      const cid = Number(p.contact_id);
+      if (removedIds.has(cid)) return;
+      map.set(cid, {
+        contact_id: cid,
+        first_name: p.first_name || "", last_name: p.last_name || "",
+        email: p.email || "", email_status: p.email_status || "",
+        company_name: p.company_name || "", added_at: p.added_at ?? null,
+        drafted: !!p.drafted,
+      });
+    });
+    Object.keys(byContact).forEach((k) => {
+      const cid = Number(k);
+      if (map.has(cid)) return;
       const list = byContact[k];
       const lead = list.slice().sort((a, b) => (a.step_number || 0) - (b.step_number || 0))[0];
-      const best = list.slice().sort((a, b) => (RANK[b.status] || 0) - (RANK[a.status] || 0))[0];
-      const name = `${lead.first_name || ""} ${lead.last_name || ""}`.trim() || lead.email || "(no name)";
+      map.set(cid, {
+        contact_id: cid,
+        first_name: lead.first_name || "", last_name: lead.last_name || "",
+        email: lead.email || "", email_status: lead.email_status || "",
+        company_name: lead.company_name || "", added_at: null, drafted: true,
+      });
+    });
+    return [...map.values()];
+  };
+  peopleList = derivePeople(pplData);
+  peopleCount = peopleList.length;
+  const personById = (cid) => peopleList.find((p) => p.contact_id === Number(cid))
+    || msgs.find((m) => m.contact_id === Number(cid)) || {};
+
+  const removePerson = async (contactId) => {
+    const who = personById(contactId);
+    const whoText = `${who.first_name || ""} ${who.last_name || ""}`.trim() || who.email || "this person";
+    if (!(await confirmDialog(`Remove ${whoText} from “${c.name}”? They won’t get any more emails from this campaign. They stay in your contacts, and you can add them back.`,
+      { title: "Remove from campaign", confirmLabel: "Remove" }))) return;
+    try {
+      await api(`/api/campaigns/${id}/people/${contactId}`, { method: "DELETE" });
+      closeModal(); toast(`${whoText} removed from this campaign`, "ok");
+      refreshReviewBadge(); navigate();
+    } catch (e) { toast(e.message, "bad"); }
+  };
+
+  const peopleInnerHtml = () => {
+    const items = peopleList.map((p, idx) => {
+      const k = p.contact_id;
+      const list = byContact[k] || [];
+      const lead = list.slice().sort((a, b) => (a.step_number || 0) - (b.step_number || 0))[0];
+      const best = lead ? list.slice().sort((a, b) => (RANK[b.status] || 0) - (RANK[a.status] || 0))[0] : null;
+      const name = `${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(no name)";
       const steps = list.length > 1 ? `<span class="w-faint"> · ${list.length} steps</span>` : "";
-      return `<tr><td><div class="ct-name">${avatarFor(lead)}<span class="w-li-main">${esc(name)}</span>${steps}</div></td>
-        <td>${esc(lead.company_name || "—")}</td>
-        <td>${esc(lead.email || "—")} ${lead.email ? emailChip(lead.email_status) : ""}</td>
-        <td>${issueCell(list) || msgChip(best.status)}${owedCell(k)}</td>
-        <td class="w-cell-actions">${owed[k] && !fuR.replies_seen
-          ? `<button class="btn sm" data-replied="${list.filter((x) => x.status === "sent").sort((a, b) => b.step_number - a.step_number)[0].id}">They replied</button> ` : ""}${list.some((x) => x.issue?.state === "failed")
-          ? `<button class="btn sm" data-retry="${list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join()}">Retry</button> ` : ""}${list.filter((x) => x.issue?.reapprove).slice(0, 1).map((x) =>
-          `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("")}${list.filter((x) => x.issue?.state === "unconfirmed").slice(0, 1).map((x) =>
-          `<button class="btn sm" data-was-sent="${x.id}">It was sent</button> <button class="btn sm" data-send-again="${x.id}">Send again</button> `).join("")}<button class="btn sm" data-edit-contact="${esc(String(lead.contact_id))}">Edit</button> <button class="btn sm" data-remove-person="${lead.contact_id}">Remove</button></td></tr>`;
-    }).join("");
-    return `<div class="w-sec"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
-      <div class="w-panel w-panel-body flush"><table class="w-table" id="cgPeople">
-        <thead><tr><th>Contact</th><th>Company</th><th>Email</th><th>Status</th><th></th></tr></thead>
-        <tbody>${rows}</tbody></table></div>
-      <div class="w-pager" id="cgPeoplePager" hidden></div></div>`;
-  })();
+      const statusHtml = list.length
+        ? (issueCell(list) || msgChip(best.status))
+        : `<span class="w-status neutral">No draft yet</span>`;
+      let actions = "";
+      if (list.length) {
+        const sentMsgs = list.filter((x) => x.status === "sent")
+          .sort((a, b) => (b.step_number || 0) - (a.step_number || 0));
+        const failedIds = list.filter((x) => x.issue?.state === "failed").map((x) => x.id).join();
+        const reapprove = list.filter((x) => x.issue?.reapprove).slice(0, 1);
+        const unconfirmed = list.filter((x) => x.issue?.state === "unconfirmed").slice(0, 1);
+        if (owed[k] && !fuR.replies_seen && sentMsgs.length)
+          actions += `<button class="btn sm" data-replied="${sentMsgs[0].id}">They replied</button> `;
+        if (failedIds)
+          actions += `<button class="btn sm" data-retry="${failedIds}">Retry</button> `;
+        if (reapprove.length)
+          actions += reapprove.map((x) => `<button class="btn sm" data-reapprove="${x.id}">Approve again</button> `).join("");
+        if (unconfirmed.length)
+          actions += unconfirmed.map((x) => `<button class="btn sm" data-was-sent="${x.id}">It was sent</button> <button class="btn sm" data-send-again="${x.id}">Send again</button> `).join("");
+      }
+      actions += `<button class="btn sm" data-edit-contact="${p.contact_id}">Edit</button> <button class="btn sm" data-remove-person="${p.contact_id}">Remove</button>`;
+      return {
+        stuck: list.some((m) => m.issue) ? 0 : 1,
+        idx,
+        html: `<tr data-contact-id="${p.contact_id}"><td><div class="ct-name">${avatarFor(p)}<span class="w-li-main">${esc(name)}</span>${steps}</div></td>
+          <td>${esc(p.company_name || "—")}</td>
+          <td>${esc(p.email || "—")} ${p.email ? emailChip(p.email_status) : ""}</td>
+          <td>${statusHtml}${owedCell(p.contact_id)}</td>
+          <td class="w-cell-actions">${actions}</td></tr>`,
+      };
+    });
+    // People whose email isn't going out come first; everything else keeps order.
+    items.sort((a, b) => a.stuck - b.stuck || a.idx - b.idx);
+    const head = `<div class="w-sec-head"><h2>People in this campaign <span class="w-faint">· ${peopleCount}</span></h2>
+      <button type="button" class="btn primary sm" id="cgAddPeople">Add people</button></div>`;
+    if (!items.length) {
+      return head + `<div class="w-panel"><div class="w-empty" id="cgPeopleEmpty">
+        <h3>No one is in this campaign yet.</h3>
+        <p>Add people to choose exactly who gets these emails.${ownPeople ? "" : " Until you do, drafts go to all eligible contacts."}</p>
+      </div></div>`;
+    }
+    return head + `<div class="w-panel"><div class="w-panel-body flush"><table class="w-table" id="cgPeople">
+      <thead><tr><th>Contact</th><th>Company</th><th>Email</th><th>Status</th><th></th></tr></thead>
+      <tbody>${items.map((x) => x.html).join("")}</tbody></table></div></div>
+      <div class="w-pager" id="cgPeoplePager" hidden></div>`;
+  };
+
+  const bindPeopleSection = () => {
+    const table = $("#cgPeople");
+    if (table) {
+      pageTableRows(table.querySelector("tbody"), 25, $("#cgPeoplePager"));
+      table.addEventListener("click", async (ev) => {
+        const rm = ev.target.closest("[data-remove-person]");
+        if (rm) return removePerson(Number(rm.dataset.removePerson));
+        const repliedBtn = ev.target.closest("[data-replied]");
+        if (repliedBtn) return markReplied(repliedBtn);
+        const retryBtn = ev.target.closest("[data-retry]");
+        if (retryBtn) return retryRow(retryBtn);
+        const wasSentBtn = ev.target.closest("[data-was-sent]");
+        if (wasSentBtn) return markWasSent(wasSentBtn);
+        const againBtn = ev.target.closest("[data-send-again]");
+        if (againBtn) return sendAgain(againBtn);
+        const reapproveBtn = ev.target.closest("[data-reapprove]");
+        if (reapproveBtn) return openReapprove(reapproveBtn);
+        const b = ev.target.closest("[data-edit-contact]");
+        if (!b) return;
+        openEditContactById(b.dataset.editContact, () => removePerson(Number(b.dataset.editContact)));
+      });
+    }
+    const add = $("#cgAddPeople");
+    if (add) add.addEventListener("click", () => {
+      openAddPeopleDialog({
+        campaignId: id,
+        people: peopleList.map((p) => ({ ...p })),
+        onDone: refreshAfterAdd,
+      });
+    });
+  };
+
+  function rerenderAudience() {
+    const box = $("#cgAudienceBox");
+    if (!box) return;
+    const oldSel = $("#cgAudience");
+    const prev = oldSel ? oldSel.value : null;
+    box.innerHTML = audienceHtml();
+    const sel = $("#cgAudience");
+    if (sel && prev !== null && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+
+  function draftsIntroHtml() {
+    if (total === 0) {
+      if (c.steps && c.steps.length) {
+        return ownPeople
+          ? "Create email drafts for the people in this campaign. Suppressed contacts and those without an email are skipped. You’ll review every draft before anything sends."
+          : "Create email drafts for this campaign’s eligible contacts. Suppressed contacts and those without an email are skipped. You’ll review every draft before anything sends.";
+      }
+      return "Save your sequence above first, then create drafts.";
+    }
+    return `This campaign has <strong>${total}</strong> draft${total > 1 ? "s" : ""}. Creating again only adds drafts for contacts that don’t have one yet — it never duplicates.`;
+  }
+
+  async function refreshAfterAdd() {
+    const seqEl = $("#cgSeq");
+    if (seqEl && seqEl.dataset.unsaved === "true") {
+      try {
+        const fresh = await api(`/api/campaigns/${id}/people`);
+        if (!fresh || !Array.isArray(fresh.people)) throw new Error("Couldn’t refresh the people list.");
+        pplData = fresh;
+        ownPeople = !!fresh.own_people;
+        c.own_people = ownPeople;
+        peopleList = derivePeople(pplData);
+        peopleCount = peopleList.length;
+        const sec = $("#cgPeopleSec");
+        if (sec) { sec.innerHTML = peopleInnerHtml(); bindPeopleSection(); }
+        rerenderAudience();
+        const intro = $("#cgDraftsIntro");
+        if (intro) intro.innerHTML = draftsIntroHtml();
+      } catch (e) {
+        toast("Added, but the list didn’t refresh. Reload the page to see everyone.", "bad");
+      }
+    } else {
+      navigate();
+    }
+  }
 
   const removedPeople = !removed.length ? "" : `<div class="w-sec"><h2>Removed from this campaign <span class="w-faint">· ${removed.length}</span></h2>
       <div class="w-panel"><ul class="w-list" id="cgRemoved">${removed.map((p) => `<li class="w-li"><span class="w-grow">
@@ -2008,14 +2190,12 @@ NV.campaign = async (el, id) => {
     <div class="w-sec"><h2>Sequence</h2>
       <div class="w-panel"><div class="w-panel-body" id="cgSeq"></div></div></div>
 
+    <div class="w-sec" id="cgPeopleSec">${peopleInnerHtml()}</div>
+
     <div class="w-sec"><h2>Drafts</h2>
       <div class="w-panel"><div class="w-panel-body">
-        <p class="w-muted" style="margin:0 0 12px">${total === 0
-          ? ((c.steps && c.steps.length)
-              ? "Create email drafts for this campaign’s eligible contacts. Suppressed contacts and those without an email are skipped. You’ll review every draft before anything sends."
-              : "Save your sequence above first, then create drafts.")
-          : `This campaign has <strong>${total}</strong> draft${total > 1 ? "s" : ""}. Creating again only adds drafts for contacts that don’t have one yet — it never duplicates.`}</p>
-        ${audience}
+        <p class="w-muted" id="cgDraftsIntro" style="margin:0 0 12px">${draftsIntroHtml()}</p>
+        <div id="cgAudienceBox">${audienceHtml()}</div>
         ${aiToggle}
         <div class="w-row"><button class="btn primary" id="cgGen">${total === 0 ? "Create drafts" : "Create drafts for new contacts"}</button>
           <span class="w-faint" id="cgMsg"></span></div>
@@ -2023,7 +2203,6 @@ NV.campaign = async (el, id) => {
       </div></div>
     </div>
     ${!total && !isActive ? `<div class="w-sec">${activation}</div>` : ""}
-    ${recipients}
     ${removedPeople}
     ${results}
   `);
@@ -2039,57 +2218,58 @@ NV.campaign = async (el, id) => {
     } catch (e) { button.disabled = false; toast(e.message, "bad"); }
   };
   if ($("#cgRetry")) $("#cgRetry").onclick = (e) => retry(e.currentTarget);
-  $$("[data-retry]", el).forEach((b) => {
-    b.onclick = () => retry(b, b.dataset.retry.split(",").map(Number));
-  });
-
+  const retryRow = (b) => retry(b, b.dataset.retry.split(",").map(Number));
+  const markReplied = async (b) => {
+    b.disabled = true;
+    try {
+      await api(`/api/messages/${b.dataset.replied}/replied`, { body: {} });
+      toast("Marked as replied. No more follow-ups to this person.", "ok");
+      navigate();
+    } catch (e) { b.disabled = false; toast(e.message, "bad"); }
+  };
   // The mail service never confirmed these, so a person decides.
-  $$("[data-was-sent]", el).forEach((b) => {
-    b.onclick = async () => {
-      b.disabled = true;
-      try {
-        await api(`/api/messages/${b.dataset.wasSent}/confirm-sent`, { body: {} });
-        toast("Marked as sent", "ok"); refreshCampaignAlerts(); navigate();
-      } catch (e) { b.disabled = false; toast(e.message, "bad"); }
-    };
-  });
-  $$("[data-send-again]", el).forEach((b) => {
-    b.onclick = async () => {
-      if (await confirmDialog("This email may already have been delivered. Send it again only if it isn’t in your Sent folder or your mail service’s activity log.",
-        { title: "Send this email again?", confirmLabel: "Send again" })) retry(b, [Number(b.dataset.sendAgain)]);
-    };
-  });
-
+  const markWasSent = async (b) => {
+    b.disabled = true;
+    try {
+      await api(`/api/messages/${b.dataset.wasSent}/confirm-sent`, { body: {} });
+      toast("Marked as sent", "ok"); refreshCampaignAlerts(); navigate();
+    } catch (e) { b.disabled = false; toast(e.message, "bad"); }
+  };
+  const sendAgain = async (b) => {
+    if (await confirmDialog("This email may already have been delivered. Send it again only if it isn’t in your Sent folder or your mail service’s activity log.",
+      { title: "Send this email again?", confirmLabel: "Send again" })) retry(b, [Number(b.dataset.sendAgain)]);
+  };
   // The address changed after approval: show the exact email again, then
   // approve it for the new address.
-  $$("[data-reapprove]", el).forEach((b) => {
-    b.onclick = () => {
-      const m = msgs.find((x) => x.id === Number(b.dataset.reapprove));
-      openModal("Approve for the new address", `<div class="w-email">
-          <div class="hdr"><span class="k">To</span><span class="v">${esc(m.email)}</span></div>
-          <div class="hdr"><span class="k">Was</span><span class="v">${esc(m.approved_recipient || "")}</span></div>
-          <div class="hdr"><span class="k">Subject</span><span class="v">${esc(m.subject || "")}</span></div>
-          <div class="msgbody">${esc(m.body || "")}</div></div>
-        <div class="modal-actions"><button class="btn" id="raCancel">Cancel</button>
-          <button class="btn primary" id="raOk">Approve</button></div>`);
-      $("#raCancel").onclick = closeModal;
-      $("#raOk").onclick = async (e) => {
-        e.currentTarget.disabled = true;
-        try {
-          await api(`/api/messages/${m.id}/approve`, { body: {
-            expected_revision: m.revision, expected_recipient: m.email.trim().toLowerCase() } });
-          toast("Approved for the new address", "ok");
-        } catch (err) { toast(err.message, "bad"); }
-        closeModal(); navigate();
-      };
+  const openReapprove = (b) => {
+    const m = msgs.find((x) => x.id === Number(b.dataset.reapprove));
+    if (!m) return;
+    openModal("Approve for the new address", `<div class="w-email">
+        <div class="hdr"><span class="k">To</span><span class="v">${esc(m.email)}</span></div>
+        <div class="hdr"><span class="k">Was</span><span class="v">${esc(m.approved_recipient || "")}</span></div>
+        <div class="hdr"><span class="k">Subject</span><span class="v">${esc(m.subject || "")}</span></div>
+        <div class="msgbody">${esc(m.body || "")}</div></div>
+      <div class="modal-actions"><button class="btn" id="raCancel">Cancel</button>
+        <button class="btn primary" id="raOk">Approve</button></div>`);
+    $("#raCancel").onclick = closeModal;
+    $("#raOk").onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        await api(`/api/messages/${m.id}/approve`, { body: {
+          expected_revision: m.revision, expected_recipient: m.email.trim().toLowerCase() } });
+        toast("Approved for the new address", "ok");
+      } catch (err) { toast(err.message, "bad"); }
+      closeModal(); navigate();
     };
-  });
+  };
 
   const askNova = $("#cgNova");
   if (askNova) askNova.onclick = () => {
     const list = $("#cgAudience");
     const audience = lists.find(l => String(l.id) === list?.value);
-    const who = audience ? "the list “" + audience.name + "”" : "all eligible contacts";
+    const who = audience ? "the list “" + audience.name + "”"
+      : (list && list.value === "all") ? "all eligible contacts"
+      : ownPeople ? "the people in this campaign" : "all eligible contacts";
     // A running/started campaign doesn't need a canned "generate drafts"
     // prompt — just open Nova with an empty box so the user asks their own
     // thing. Only pre-fill as onboarding help for a draft with no drafts yet.
@@ -2127,25 +2307,179 @@ NV.campaign = async (el, id) => {
       if (w) seq[i].wait_days = Math.max(0, Number(w.value || 0));
     });
   };
+  const seqVariables = () => (pplData && Array.isArray(pplData.variables) && pplData.variables.length)
+    ? pplData.variables : PEOPLE_FALLBACK_VARS;
+
+  // Insert-variable menu: ready-made labels then custom names, with counts.
+  let activeVarMenu = null;
+  function closeVarMenu(refocus) {
+    if (!activeVarMenu) return;
+    const { menu, btn, onDocDown, onWin } = activeVarMenu;
+    document.removeEventListener("mousedown", onDocDown, true);
+    window.removeEventListener("resize", onWin);
+    window.removeEventListener("scroll", onWin, true);
+    menu.remove();
+    btn.setAttribute("aria-expanded", "false");
+    activeVarMenu = null;
+    if (refocus && document.body.contains(btn)) btn.focus();
+  }
+  function openVarMenu(btn, field) {
+    closeVarMenu(false);
+    const vars = seqVariables();
+    const builtins = vars.filter((v) => v.builtin);
+    const customs = vars.filter((v) => !v.builtin);
+    const count = peopleCount;
+    const itemHtml = (v) => {
+      const filled = Number(v.filled) || 0;
+      const label = v.builtin ? esc(v.label || v.name) : `<code>{{${esc(v.name)}}}</code>`;
+      const cnt = count > 0 ? `<span class="w-vmenu-count">${esc(String(filled))} of ${esc(String(count))}</span>` : "";
+      return `<button type="button" class="w-vmenu-item" role="menuitem" data-var="${esc(v.name)}">
+        <span class="w-vmenu-label">${label}</span>${cnt}</button>`;
+    };
+    const menu = document.createElement("div");
+    menu.className = "w-vmenu";
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Insert variable");
+    menu.style.left = "-9999px"; menu.style.top = "-9999px";
+    menu.innerHTML =
+      (customs.length ? `<div class="w-vmenu-group" role="presentation">Custom variables</div>${customs.map(itemHtml).join("")}` : "")
+      + (builtins.length ? `<div class="w-vmenu-group" role="presentation">Ready-made fields</div>${builtins.map(itemHtml).join("")}` : "");
+    document.body.appendChild(menu);
+    const rect = btn.getBoundingClientRect();
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    const vw = window.innerWidth || 320, vh = window.innerHeight || 600;
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, vw - mw - 8));
+    let top = rect.bottom + 4;
+    if (top + mh > vh - 8) top = Math.max(8, rect.top - mh - 4);
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+    btn.setAttribute("aria-expanded", "true");
+    const onDocDown = (ev) => {
+      if (!activeVarMenu) return;
+      if (menu.contains(ev.target) || btn.contains(ev.target)) return;
+      closeVarMenu(false);
+    };
+    const onWin = (ev) => {
+      if (ev && ev.target && menu.contains(ev.target)) return;
+      closeVarMenu(false);
+    };
+    document.addEventListener("mousedown", onDocDown, true);
+    window.addEventListener("resize", onWin);
+    window.addEventListener("scroll", onWin, true);
+    activeVarMenu = { btn, menu, field, onDocDown, onWin };
+    menu.addEventListener("click", (ev) => {
+      const it = ev.target.closest('[role="menuitem"]');
+      if (!it) return;
+      const name = it.dataset.var || "";
+      const target = activeVarMenu && activeVarMenu.field;
+      closeVarMenu(false);
+      if (target && name) insertTokenInto(target, name);
+    });
+    menu.addEventListener("keydown", (ev) => {
+      const items = $$('[role="menuitem"]', menu);
+      if (!items.length) return;
+      const idx = items.indexOf(document.activeElement);
+      if (ev.key === "ArrowDown") { ev.preventDefault(); items[(idx + 1 + items.length) % items.length].focus(); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault(); items[(idx - 1 + items.length) % items.length].focus(); }
+      else if (ev.key === "Home") { ev.preventDefault(); items[0].focus(); }
+      else if (ev.key === "End") { ev.preventDefault(); items[items.length - 1].focus(); }
+      else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation(); closeVarMenu(true); }
+      else if (ev.key === "Tab") { closeVarMenu(true); }
+    });
+    const first = $('[role="menuitem"]', menu);
+    if (first) first.focus();
+  }
+  function insertTokenInto(field, name) {
+    if (!field) return;
+    const token = `{{${name}}}`;
+    const len = field.value.length;
+    const prev = field._lastSel || { start: len, end: len };
+    const start = Math.max(0, Math.min(Number.isFinite(prev.start) ? prev.start : len, len));
+    const end = Math.max(start, Math.min(Number.isFinite(prev.end) ? prev.end : start, len));
+    field.focus();
+    try { field.setSelectionRange(start, end); } catch (e) { /* ignore */ }
+    const before = field.value;
+    let ok = false;
+    try { ok = document.execCommand("insertText", false, token); } catch (e) { ok = false; }
+    if (!ok && field.value === before) {
+      field.setRangeText(token, start, end, "end");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    field._lastSel = { start: field.selectionStart, end: field.selectionEnd };
+    const seqEl = $("#cgSeq");
+    if (seqEl) seqEl.dataset.unsaved = "true";
+    field.focus();
+  }
+
+  const wireSeqExtras = () => {
+    const root = $("#cgSeq");
+    if (!root) return;
+    $$('[data-f]', root).forEach((field) => {
+      const saveSel = () => { field._lastSel = { start: field.selectionStart, end: field.selectionEnd }; };
+      ["focus", "click", "keyup", "input", "select", "mouseup"].forEach((ev) => field.addEventListener(ev, saveSel));
+    });
+    $$("[data-var-btn]", root).forEach((btn) => {
+      const row = btn.closest("[data-step]");
+      const field = row && row.querySelector(`[data-f="${btn.dataset.varField}"]`);
+      if (!field) return;
+      btn.addEventListener("click", (ev) => {
+        if (Date.now() - (btn._keyOpenAt || 0) < 400) return;
+        ev.preventDefault();
+        if (activeVarMenu && activeVarMenu.btn === btn) closeVarMenu(false);
+        else openVarMenu(btn, field);
+      });
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+          ev.preventDefault(); ev.stopPropagation();
+          btn._keyOpenAt = Date.now();
+          if (activeVarMenu && activeVarMenu.btn === btn) {
+            const first = $('[role="menuitem"]', activeVarMenu.menu);
+            if (first) first.focus();
+          } else openVarMenu(btn, field);
+        }
+      });
+    });
+    $$("[data-preview]", root).forEach((btn) => btn.addEventListener("click", () => {
+      const row = btn.closest("[data-step]");
+      if (!row) return;
+      const subject = row.querySelector('[data-f="subject"]').value;
+      const body = row.querySelector('[data-f="body"]').value;
+      closeVarMenu(false);
+      openStepPreview({ campaignId: id, subject, body, people: peopleList });
+    }));
+  };
+
   const renderSeq = () => {
+    closeVarMenu(false);
     const rows = seq.map((s, i) => `
       <div class="w-seqstep" data-step="${i}">
         <div class="w-row" style="justify-content:space-between;margin-bottom:8px">
           <strong>${i === 0 ? "Initial email" : "Follow-up " + i}</strong>
-          ${i > 0 ? `<button class="btn sm danger" data-seqrm="${i}">Remove</button>` : ""}
+          <span class="w-row" style="gap:6px">
+            <button type="button" class="btn sm" data-preview="${i}">Preview</button>
+            ${i > 0 ? `<button type="button" class="btn sm danger" data-seqrm="${i}">Remove</button>` : ""}
+          </span>
         </div>
-        ${i > 0 ? `<div class="w-field"><label class="w-label">Wait days after the previous step is sent (to people who haven’t replied)</label>
-          <input type="number" min="0" max="90" data-f="wait" value="${s.wait_days || 0}" style="max-width:130px"></div>` : ""}
-        <div class="w-field"><label class="w-label">Subject</label>
-          <input type="text" data-f="subject" maxlength="500" value="${esc(s.subject)}"></div>
-        <div class="w-field"><label class="w-label">Body</label>
-          <textarea data-f="body" rows="6">${esc(s.body)}</textarea></div>
+        ${i > 0 ? `<div class="w-field"><label class="w-label" for="seq_${i}_wait">Wait days after the previous step is sent (to people who haven’t replied)</label>
+          <input type="number" id="seq_${i}_wait" min="0" max="90" data-f="wait" value="${s.wait_days || 0}" style="max-width:130px"></div>` : ""}
+        <div class="w-field">
+          <div class="w-label-row">
+            <label class="w-label" for="seq_${i}_subject">Subject</label>
+            <button type="button" class="btn sm w-var-btn" data-var-btn="${i}" data-var-field="subject" aria-haspopup="menu" aria-expanded="false">Insert variable</button>
+          </div>
+          <input type="text" id="seq_${i}_subject" data-f="subject" maxlength="500" value="${esc(s.subject)}"></div>
+        <div class="w-field">
+          <div class="w-label-row">
+            <label class="w-label" for="seq_${i}_body">Body</label>
+            <button type="button" class="btn sm w-var-btn" data-var-btn="${i}" data-var-field="body" aria-haspopup="menu" aria-expanded="false">Insert variable</button>
+          </div>
+          <textarea id="seq_${i}_body" data-f="body" rows="6">${esc(s.body)}</textarea></div>
       </div>`).join("");
     $("#cgSeq").innerHTML = rows + `
       <div class="w-row">
         <button class="btn sm" id="seqAdd">+ Add follow-up step</button>
         <button class="btn primary sm" id="seqSave">Save sequence</button>
-        <span class="w-faint">Tokens: {{first_name}} {{company}} {{sender_name}} …</span>
+        <span class="w-hint w-seq-hint">Add a backup word for blanks: {{first_name|there}}</span>
       </div>
       <p class="w-hint">Follow-ups are drafted <strong>automatically</strong> once the previous step has been sent and the wait has passed — only for people who haven’t replied or bounced. Approving someone’s first email also approves the follow-ups shown with it. Changing a follow-up here means it needs your approval again.</p>`;
     $("#seqAdd").addEventListener("click", () => {
@@ -2170,6 +2504,7 @@ NV.campaign = async (el, id) => {
         toast("Sequence saved", "ok"); navigate();
       } catch (e) { toast(e.message, "bad"); }
     });
+    wireSeqExtras();
   };
   renderSeq();
   const markUnsaved = () => { $("#cgSeq").dataset.unsaved = "true"; };
@@ -2178,35 +2513,7 @@ NV.campaign = async (el, id) => {
     if (e.target.closest("#seqAdd,[data-seqrm]")) markUnsaved();
   }, true);
 
-  // Paginate the "People in this campaign" table.
-  const peopleTable = $("#cgPeople");
-  if (peopleTable) {
-    pageTableRows(peopleTable.querySelector("tbody"), 25, $("#cgPeoplePager"));
-    const removePerson = async (contactId) => {
-      const m = msgs.find((x) => x.contact_id === contactId) || {};
-      const who = `${m.first_name || ""} ${m.last_name || ""}`.trim() || m.email || "this person";
-      if (!(await confirmDialog(`Remove ${who} from “${c.name}”? They won’t get any more emails from this campaign. They stay in your contacts, and you can add them back.`,
-        { title: "Remove from campaign", confirmLabel: "Remove" }))) return;
-      try {
-        await api(`/api/campaigns/${id}/people/${contactId}`, { method: "DELETE" });
-        closeModal(); toast(`${who} removed from this campaign`, "ok");
-        refreshReviewBadge(); navigate();
-      } catch (e) { toast(e.message, "bad"); }
-    };
-    // Edit a contact without leaving the campaign. Fetch the full record first
-    // so unseen fields (e.g. title) aren't blanked on save. Here the form
-    // offers Remove, not Delete: deleting erases the person everywhere.
-    peopleTable.addEventListener("click", async (ev) => {
-      const rm = ev.target.closest("[data-remove-person]");
-      if (rm) return removePerson(Number(rm.dataset.removePerson));
-      const b = ev.target.closest("[data-edit-contact]");
-      if (!b) return;
-      try {
-        const full = await api(`/api/contacts/${b.dataset.editContact}`);
-        openContactForm(full.contact || full, null, () => removePerson(Number(b.dataset.editContact)));
-      } catch (e) { toast(e.message, "bad"); }
-    });
-  }
+  bindPeopleSection();
 
   $$("[data-add-back]", el).forEach((b) => b.addEventListener("click", async () => {
     b.disabled = true;
@@ -2289,11 +2596,6 @@ NV.campaign = async (el, id) => {
     try { await api(`/api/campaigns/${id}/followups`, { method: "DELETE" }); toast("Follow-ups will wait for your approval", "ok"); navigate(); }
     catch (e) { toast(e.message, "bad"); }
   });
-  $$("[data-replied]", el).forEach((b) => b.addEventListener("click", async () => {
-    b.disabled = true;
-    try { await api(`/api/messages/${b.dataset.replied}/replied`, { body: {} }); toast("Marked as replied. No more follow-ups to this person.", "ok"); navigate(); }
-    catch (e) { toast(e.message, "bad"); b.disabled = false; }
-  }));
   $("#cgEdit").addEventListener("click", openEdit);
   if ($("#cgSetFrom")) $("#cgSetFrom").addEventListener("click", openEdit);
   if ($("#cgTzFix")) $("#cgTzFix").addEventListener("click", (e) => { e.preventDefault(); openEdit(); });
@@ -2324,7 +2626,8 @@ NV.campaign = async (el, id) => {
     const useAi = !!($("#cgAi") && $("#cgAi").checked);
     const audSel = $("#cgAudience");
     const reqBody = { use_ai: useAi };
-    if (audSel && audSel.value) reqBody.list_id = parseInt(audSel.value, 10);
+    if (audSel && audSel.value === "all") reqBody.audience = "all";
+    else if (audSel && audSel.value) reqBody.list_id = parseInt(audSel.value, 10);
     try {
       const r = await api(`/api/campaigns/${id}/review`, { body: reqBody, timeout: useAi ? 90000 : 30000 });
       clearInterval(tick); fill.style.width = "100%";
@@ -2334,9 +2637,13 @@ NV.campaign = async (el, id) => {
       if (r.note) {
         msg = r.note;
       } else if (made === 0 && totalItems === 0) {
-        msg = "No eligible contacts yet — add contacts (or import some), then create drafts.";
+        msg = ownPeople
+          ? "No one in this campaign yet — add people, then create drafts."
+          : "No eligible contacts yet — add contacts (or import some), then create drafts.";
       } else {
-        msg = made === 0 ? "All eligible contacts already have a draft." : `Created ${made} draft${made > 1 ? "s" : ""}.`;
+        msg = made === 0
+          ? (ownPeople ? "Everyone in this campaign already has a draft." : "All eligible contacts already have a draft.")
+          : `Created ${made} draft${made > 1 ? "s" : ""}.`;
         if (r.ai_written) msg += ` ${r.ai_written} written with AI.`;
         if (r.ai_failed) msg += ` ${r.ai_failed} fell back to a template (AI failed) — you can re-run with AI to retry those.`;
       }
@@ -2351,6 +2658,1071 @@ NV.campaign = async (el, id) => {
     }
   });
 };
+/* =====================================================================
+   Add people straight to a campaign: paste, CSV with column matching, or
+   pick from Contacts. Nothing is drafted or sent from here.
+   ===================================================================== */
+function cleanCsvVarName(value) {
+  return String(value || "").toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_").replace(/_+/g, "_").slice(0, 40);
+}
+function csvVarNameFromHeader(header) {
+  return cleanCsvVarName(header).replace(/^_+|_+$/g, "").slice(0, 40).replace(/_+$/g, "");
+}
+function textByteLength(str) {
+  const s = String(str || "");
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+  return new Blob([s]).size;
+}
+function decodeCsvBytes(bytes) {
+  if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE)
+    return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF)
+    return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch (e) { return new TextDecoder("windows-1252").decode(bytes); }
+}
+function readFileBytes(file) {
+  if (file && typeof file.arrayBuffer === "function")
+    return file.arrayBuffer().then((b) => new Uint8Array(b));
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(new Uint8Array(r.result));
+    r.onerror = () => reject(r.error || new Error("read failed"));
+    r.readAsArrayBuffer(file);
+  });
+}
+
+function openAddPeopleDialog(opts) {
+  const campaignId = opts.campaignId;
+  const campaignIds = new Set((opts.people || []).map((p) => Number(p.contact_id)));
+  const state = {
+    activeTab: "paste",
+    view: "entry",
+    pasteText: "",
+    csvText: "",
+    csvName: "",
+    csvMsg: "",
+    csvMsgBad: false,
+    csvView: "source",
+    csvPreview: null,
+    csvPreviewText: "",
+    csvCols: [],
+    contacts: null,
+    contactsLoading: false,
+    contactsError: "",
+    pickQuery: "",
+    pickLimit: 100,
+    pickSelected: new Set(),
+    skipOther: true,
+    checkResult: null,
+    checkRequest: null,
+    checkError: "",
+    checkSeq: 0,
+    checkBusy: false,
+    fileSeq: 0,
+    saving: false,
+  };
+  let dialogActive = true;
+  let confirming = false;
+
+  const isDirty = () => !!state.pasteText.trim() || !!state.csvText.trim()
+    || !!state.csvPreview || state.pickSelected.size > 0 || state.view === "check";
+
+  const setStatus = (text, kind = "") => {
+    const el = document.getElementById("apStatus");
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = "w-add-status" + (kind ? " " + kind : "");
+  };
+  const invalidateCheck = () => {
+    if (state.checkBusy) { state.checkSeq++; state.checkBusy = false; }
+  };
+  const setCsvMsg = (msg, bad = false) => {
+    state.csvMsg = msg || "";
+    state.csvMsgBad = !!bad;
+    const el = document.getElementById("apFileMsg");
+    if (!el) return;
+    el.textContent = state.csvMsg;
+    el.className = "w-hint" + (state.csvMsgBad ? " w-warn" : "");
+  };
+
+  function mappingProblem() {
+    const cols = state.csvCols || [];
+    if (!cols.length) return "No columns found in that CSV.";
+    if (!cols.some((c) => c.target === "email")) return "No column is set to Email.";
+    const customs = cols.filter((c) => c.target === "custom");
+    const names = customs.map((c) => c.name || "");
+    if (names.some((n) => !n)) return "Every custom variable needs a name.";
+    const seen = new Set();
+    for (const n of names) {
+      if (seen.has(n)) return "Two columns use the same custom name.";
+      seen.add(n);
+    }
+    if (customs.length > 50) return "Use 50 or fewer custom variables.";
+    return "";
+  }
+
+  function makeCheckBody(dryRun) {
+    const common = { skip_other_campaigns: state.skipOther, dry_run: dryRun };
+    if (state.activeTab === "paste") {
+      return { url: `/api/campaigns/${campaignId}/people`, body: { text: state.pasteText, ...common } };
+    }
+    if (state.activeTab === "pick") {
+      const ids = Array.from(state.pickSelected).map((n) => Number(n)).filter(Boolean);
+      return { url: `/api/campaigns/${campaignId}/people`, body: { contact_ids: ids, ...common } };
+    }
+    const mapping = state.csvCols.map((c) => ({
+      index: Number(c.index), target: c.target || "skip",
+      name: c.target === "custom" ? (c.name || "") : "",
+    }));
+    const p = state.csvPreview || {};
+    return {
+      url: `/api/campaigns/${campaignId}/people/import`,
+      body: { csv: state.csvText, has_header: !!p.has_header, mapping, ...common },
+    };
+  }
+
+  function updateFooter() {
+    const back = document.getElementById("apBack");
+    const cancel = document.getElementById("apCancel");
+    const go = document.getElementById("apGo");
+    const reasonEl = document.getElementById("apReason");
+    if (!go) return;
+    let showBack = false, showCancel = true, label = "Continue", disabled = false, why = "";
+    const busy = state.checkBusy || state.saving;
+    if (state.view === "check") {
+      showBack = true;
+      showCancel = false;
+      const r = state.checkResult;
+      if (!r) {
+        label = state.checkError ? "Add people" : "Checking…";
+        disabled = true;
+        if (state.checkError) why = "Check again before adding.";
+      } else {
+        const added = Number(r.added || 0);
+        const updated = Number(r.updated_contacts || 0);
+        if (added > 0) label = `Add ${added} ${added === 1 ? "person" : "people"}`;
+        else if (updated > 0) label = "Update details";
+        else { label = "Add 0 people"; disabled = true; why = "Nobody new to add."; }
+      }
+      if (state.checkBusy) { label = "Checking…"; disabled = true; why = ""; }
+      if (state.saving) disabled = true;
+    } else if (state.activeTab === "paste") {
+      if (!state.pasteText.trim()) { disabled = true; why = "Type or paste at least one email."; }
+    } else if (state.activeTab === "csv") {
+      if (state.csvView === "map" && state.csvPreview) {
+        showBack = true;
+        const prob = mappingProblem();
+        if (prob) { disabled = true; why = prob; }
+      } else if (!state.csvText.trim()) {
+        disabled = true; why = "Choose a file or paste rows.";
+      } else if (textByteLength(state.csvText) > 2 * 1024 * 1024) {
+        disabled = true; why = "That file is larger than 2 MB. Split it into smaller files.";
+      }
+    } else {
+      if (state.contacts === null) {
+        disabled = true;
+        why = state.contactsError ? state.contactsError : "Loading contacts…";
+      } else if (!state.contacts.length) {
+        disabled = true; why = "No contacts yet.";
+      } else if (state.pickSelected.size === 0) {
+        disabled = true; why = "Pick at least one person.";
+      }
+    }
+    if (busy && state.view !== "check") {
+      disabled = true;
+      label = state.saving ? "Adding…" : "Checking…";
+      why = "";
+    }
+    if (state.saving) disabled = true;
+    if (back) { back.hidden = !showBack; back.disabled = busy; }
+    if (cancel) { cancel.hidden = !showCancel; cancel.disabled = busy; }
+    go.textContent = label;
+    go.disabled = !!(disabled || busy);
+    if (reasonEl) {
+      reasonEl.textContent = why;
+      reasonEl.className = "w-add-reason" + (why ? " bad" : "");
+    }
+  }
+
+  function renderAll() {
+    if (!document.getElementById("apRoot")) return;
+    const isCheck = state.view === "check";
+    const tabs = document.getElementById("apTabs");
+    if (tabs) tabs.hidden = isCheck;
+    $$(".w-add-tab").forEach((t) => {
+      const on = t.dataset.tab === state.activeTab;
+      t.setAttribute("aria-selected", on ? "true" : "false");
+      t.tabIndex = on ? 0 : -1;
+    });
+    const panel = document.getElementById("apPanel");
+    const checkWrap = document.getElementById("apCheckWrap");
+    if (isCheck) {
+      if (panel) panel.hidden = true;
+      if (checkWrap) checkWrap.hidden = false;
+      renderCheckScreen();
+    } else {
+      if (checkWrap) { checkWrap.hidden = true; checkWrap.innerHTML = ""; }
+      if (panel) {
+        panel.hidden = false;
+        panel.setAttribute("aria-labelledby", `apTab_${state.activeTab}`);
+      }
+      renderPanel();
+    }
+    updateFooter();
+  }
+
+  function renderPanel() {
+    const panel = document.getElementById("apPanel");
+    if (!panel) return;
+    if (state.activeTab === "paste") renderPastePanel(panel);
+    else if (state.activeTab === "csv") {
+      if (state.csvView === "map" && state.csvPreview) renderMapping(panel);
+      else renderCsvSource(panel);
+    } else renderPickPanel(panel);
+  }
+
+  function renderPastePanel(panel) {
+    panel.innerHTML = `<div class="w-field">
+      <label class="w-label" for="apPaste">Email addresses</label>
+      <textarea id="apPaste" rows="7" spellcheck="false" placeholder="ana@acme.com&#10;Ana Cruz &lt;ana@acme.com&gt;">${esc(state.pasteText)}</textarea>
+      <div class="w-hint">One per line. Use ana@acme.com or Ana Cruz &lt;ana@acme.com&gt;.</div></div>`;
+    const ta = document.getElementById("apPaste");
+    ta.addEventListener("input", () => {
+      invalidateCheck();
+      state.pasteText = ta.value;
+      updateFooter();
+    });
+  }
+
+  function renderCsvSource(panel) {
+    panel.innerHTML = `
+      <input type="file" id="apFile" accept=".csv,.tsv,.txt" hidden aria-label="Choose a CSV file">
+      <button type="button" class="w-drop" id="apDrop" aria-label="Drop a CSV file here or choose one">
+        <span class="w-drop-title">Drop a CSV here, or choose a file</span>
+        <span class="w-drop-sub">.csv, .tsv or .txt, up to 2 MB</span>
+      </button>
+      <div class="w-hint" id="apFileMsg" role="status"></div>
+      <div class="w-field" style="margin-top:12px">
+        <label class="w-label" for="apCsv">Or paste rows</label>
+        <textarea id="apCsv" rows="6" spellcheck="false" placeholder="email,first_name,company&#10;ana@acme.com,Ana,Acme">${esc(state.csvText)}</textarea>
+        <div class="w-hint">The first row can be column names. You’ll match columns on the next step.</div>
+      </div>`;
+    const drop = document.getElementById("apDrop");
+    const file = document.getElementById("apFile");
+    const ta = document.getElementById("apCsv");
+    drop.addEventListener("click", () => file.click());
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("drag-over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("drag-over"));
+    drop.addEventListener("drop", (e) => {
+      e.preventDefault(); e.stopPropagation(); drop.classList.remove("drag-over");
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handleFile(f);
+    });
+    file.addEventListener("change", () => {
+      const f = file.files && file.files[0];
+      if (f) handleFile(f);
+      file.value = "";
+    });
+    ta.addEventListener("input", () => {
+      invalidateCheck();
+      state.fileSeq++;
+      state.csvText = ta.value;
+      state.csvName = "";
+      state.csvPreview = null;
+      state.csvPreviewText = "";
+      state.csvCols = [];
+      state.csvView = "source";
+      setCsvMsg("");
+      updateFooter();
+    });
+    if (state.csvMsg) {
+      const m = document.getElementById("apFileMsg");
+      if (m) {
+        m.textContent = state.csvMsg;
+        m.className = "w-hint" + (state.csvMsgBad ? " w-warn" : "");
+      }
+    }
+  }
+
+  async function handleFile(file) {
+    if (!file || state.saving) return;
+    invalidateCheck();
+    const myFile = ++state.fileSeq;
+    const name = file.name || "file";
+    state.activeTab = "csv";
+    state.view = "entry";
+    state.csvView = "source";
+    state.csvPreview = null;
+    state.csvPreviewText = "";
+    state.csvCols = [];
+    state.checkResult = null;
+    state.checkRequest = null;
+    state.checkError = "";
+    state.csvMsg = "";
+    state.csvMsgBad = false;
+    renderAll();
+    if (/\.(xlsx|xls)$/i.test(name)) {
+      setCsvMsg("Save it as CSV first: in Excel, File > Save As > CSV UTF-8.", true);
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setCsvMsg("That file is larger than 2 MB. Split it or remove some rows.", true);
+      return;
+    }
+    let bytes;
+    try { bytes = await readFileBytes(file); }
+    catch (e) {
+      if (!dialogActive || myFile !== state.fileSeq) return;
+      setCsvMsg("Couldn’t read that file. Try saving it as CSV UTF-8.", true);
+      return;
+    }
+    if (!dialogActive || myFile !== state.fileSeq) return;
+    if (bytes.length > 2 * 1024 * 1024) {
+      setCsvMsg("That file is larger than 2 MB. Split it or remove some rows.", true);
+      return;
+    }
+    if (bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4B) {
+      setCsvMsg("Save it as CSV first: in Excel, File > Save As > CSV UTF-8.", true);
+      return;
+    }
+    let text;
+    try { text = decodeCsvBytes(bytes).replace(/^\uFEFF/, ""); }
+    catch (e) { setCsvMsg("Couldn’t read that file. Try saving it as CSV UTF-8.", true); return; }
+    if (textByteLength(text) > 2 * 1024 * 1024) {
+      setCsvMsg("That file is larger than 2 MB. Split it or remove some rows.", true);
+      return;
+    }
+    state.csvText = text;
+    state.csvName = name;
+    state.csvPreview = null;
+    state.csvPreviewText = "";
+    state.csvCols = [];
+    state.csvView = "source";
+    setCsvMsg(`Loaded ${name}.`);
+    const panel = document.getElementById("apPanel");
+    if (panel && state.activeTab === "csv" && state.view === "entry" && state.csvView === "source") {
+      renderCsvSource(panel);
+      updateFooter();
+    }
+  }
+
+  function renderMapping(panel) {
+    const p = state.csvPreview || {};
+    const cols = state.csvCols || [];
+    const targets = Array.isArray(p.targets) ? p.targets : [];
+    const ready = targets.filter((t) => t && t.value !== "custom" && t.value !== "skip");
+    const optionsFor = (col) => {
+      const readyOpts = ready.map((t) => {
+        const val = String(t.value);
+        return `<option value="${esc(val)}"${col.target === val ? " selected" : ""}>${esc(t.label || val)}</option>`;
+      }).join("");
+      return `<optgroup label="Ready-made fields">${readyOpts}</optgroup>
+        <optgroup label="Custom variable"><option value="custom"${col.target === "custom" ? " selected" : ""}>Custom variable</option></optgroup>
+        <optgroup label="Don't import"><option value="skip"${col.target === "skip" || !col.target ? " selected" : ""}>Don't import</option></optgroup>`;
+    };
+    const rowsHtml = cols.map((col, idx) => {
+      const header = col.header != null && String(col.header) !== "" ? String(col.header) : `Column ${idx + 1}`;
+      const samples = Array.isArray(col.samples) ? col.samples.slice(0, 3) : [];
+      const isCustom = col.target === "custom";
+      const samplesHtml = samples.length
+        ? samples.map((s) => `<span class="w-map-sample">${esc(s == null || s === "" ? "—" : String(s))}</span>`).join("")
+        : `<span class="w-map-sample w-faint">No values</span>`;
+      return `<div class="w-map-row" data-map-row="${idx}">
+        <div class="w-map-col">
+          <div class="w-map-head">${esc(header)}</div>
+          <div class="w-map-samples">${samplesHtml}</div>
+        </div>
+        <div class="w-map-control">
+          <label class="w-label" for="apMapTarget_${idx}">Import as</label>
+          <select id="apMapTarget_${idx}" data-map-target="${idx}">${optionsFor(col)}</select>
+          <div class="w-map-custom" id="apMapCustom_${idx}"${isCustom ? "" : " hidden"}>
+            <label class="w-label" for="apMapName_${idx}">Variable name</label>
+            <input type="text" id="apMapName_${idx}" data-map-name="${idx}" maxlength="40" autocomplete="off" placeholder="e.g. pain_point" value="${esc(col.name || "")}">
+            <div class="w-map-hintline">Use it in an email as <code id="apVarHint_${idx}">{{${esc(col.name || "name")}}}</code></div>
+          </div>
+          <div class="w-map-note" id="apMapNote_${idx}"${col.note ? "" : " hidden"}>${esc(col.note || "")}</div>
+        </div>
+      </div>`;
+    }).join("");
+    const warnings = Array.isArray(p.warnings) ? p.warnings : [];
+    const rowsN = Number(p.rows) || 0;
+    panel.innerHTML = `
+      <div class="w-map-summary"><strong>${esc(String(rowsN))} row${rowsN === 1 ? "" : "s"}</strong> read. Match each column to a field or variable.</div>
+      ${warnings.length ? `<div class="w-note warn w-map-warnings" role="status"><ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
+      <div class="w-map-list" id="apMapList">${rowsHtml}</div>`;
+    $$("[data-map-target]", panel).forEach((sel) => sel.addEventListener("change", () => {
+      invalidateCheck();
+      const idx = Number(sel.dataset.mapTarget);
+      const col = state.csvCols[idx];
+      if (!col) return;
+      const val = sel.value;
+      const prev = col.target;
+      col.note = "";
+      if (val === "custom") {
+        if (prev !== "custom") col.name = csvVarNameFromHeader(col.header);
+        else if (!col.name) col.name = csvVarNameFromHeader(col.header);
+      } else if (val !== "skip") {
+        const other = state.csvCols.find((c, i) => i !== idx && c.target === val);
+        if (other) {
+          other.target = "skip";
+          other.note = `Moved to “${(col.header && String(col.header).trim()) || `column ${idx + 1}`}”`;
+        }
+      }
+      col.target = val;
+      renderMapping(panel);
+      const refocus = document.getElementById(`apMapTarget_${idx}`);
+      if (refocus) refocus.focus();
+      updateFooter();
+    }));
+    $$("[data-map-name]", panel).forEach((inp) => inp.addEventListener("input", () => {
+      invalidateCheck();
+      const idx = Number(inp.dataset.mapName);
+      const col = state.csvCols[idx];
+      if (!col) return;
+      const cleaned = cleanCsvVarName(inp.value);
+      if (inp.value !== cleaned) {
+        const pos = Math.min(cleaned.length, inp.selectionStart == null ? cleaned.length : inp.selectionStart);
+        inp.value = cleaned;
+        try { inp.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+      }
+      col.name = cleaned;
+      const hint = document.getElementById(`apVarHint_${idx}`);
+      if (hint) hint.textContent = `{{${cleaned}}}`;
+      updateFooter();
+    }));
+  }
+
+  const filteredContacts = () => {
+    const list = state.contacts || [];
+    const q = state.pickQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((c) => (c._hay || "").includes(q));
+  };
+
+  function renderPickList() {
+    const box = document.getElementById("apPickList");
+    if (!box) return;
+    const countEl = document.getElementById("apPickCount");
+    const moreEl = document.getElementById("apPickMore");
+    const allBtn = document.getElementById("apPickAll");
+    if (state.contacts === null) {
+      if (state.contactsError) {
+        box.innerHTML = `<div class="w-pick-item disabled"><div class="w-pick-main">
+          <div class="w-pick-name">Couldn’t load contacts</div>
+          <div class="w-pick-sub">${esc(state.contactsError)}</div>
+          <button type="button" class="btn sm" id="apPickRetry" style="margin-top:8px">Try again</button>
+        </div></div>`;
+        const retryBtn = document.getElementById("apPickRetry");
+        if (retryBtn) retryBtn.addEventListener("click", () => {
+          state.contactsError = "";
+          state.contactsLoading = false;
+          const panel = document.getElementById("apPanel");
+          if (panel) renderPickPanel(panel);
+          updateFooter();
+        });
+      } else {
+        box.innerHTML = `<div class="w-pick-item disabled"><div class="w-pick-main"><div class="w-pick-sub">Loading contacts…</div></div></div>`;
+      }
+      if (countEl) countEl.textContent = "";
+      if (moreEl) moreEl.innerHTML = "";
+      if (allBtn) allBtn.disabled = true;
+      return;
+    }
+    const list = state.contacts || [];
+    const matches = filteredContacts();
+    const shown = matches.slice(0, state.pickLimit);
+    if (countEl) countEl.textContent = `${state.pickSelected.size} selected · ${matches.length} match${matches.length === 1 ? "" : "es"}`;
+    if (allBtn) allBtn.disabled = !shown.some((c) => (c.email || "").trim() && !campaignIds.has(Number(c.id)));
+    if (!matches.length) {
+      box.innerHTML = `<div class="w-pick-item disabled"><div class="w-pick-main"><div class="w-pick-sub">${list.length ? "No contacts match." : "No contacts yet."}</div></div></div>`;
+      if (moreEl) moreEl.innerHTML = "";
+      return;
+    }
+    box.innerHTML = shown.map((c) => {
+      const cid = Number(c.id);
+      const inCampaign = campaignIds.has(cid);
+      const noEmail = !(c.email || "").trim();
+      const disabled = inCampaign || noEmail;
+      const checked = inCampaign || state.pickSelected.has(cid);
+      const name = `${c.first_name || ""} ${c.last_name || ""}`.trim() || c.email || "(no name)";
+      const subParts = [];
+      subParts.push(c.email ? esc(c.email) : "No email");
+      if (c.company_name) subParts.push(esc(c.company_name));
+      return `<label class="w-pick-item${disabled ? " disabled" : ""}">
+        <input type="checkbox" class="w-ck" data-pick-id="${cid}"${checked ? " checked" : ""}${disabled ? " disabled" : ""} aria-label="${esc(name)}">
+        ${avatarFor(c)}
+        <span class="w-pick-main">
+          <span class="w-pick-name">${esc(name)}</span>
+          <span class="w-pick-sub">${subParts.join(" · ")}</span>
+          ${inCampaign ? `<span class="w-pick-flag">Already in this campaign</span>` : ""}
+        </span></label>`;
+    }).join("");
+    $$("[data-pick-id]", box).forEach((cb) => cb.addEventListener("change", () => {
+      invalidateCheck();
+      const cid = Number(cb.dataset.pickId);
+      if (cb.checked) state.pickSelected.add(cid);
+      else state.pickSelected.delete(cid);
+      const matchesNow = filteredContacts();
+      if (countEl) countEl.textContent = `${state.pickSelected.size} selected · ${matchesNow.length} match${matchesNow.length === 1 ? "" : "es"}`;
+      updateFooter();
+    }));
+    if (moreEl) {
+      if (matches.length > shown.length) {
+        const left = matches.length - shown.length;
+        const step = Math.min(100, left);
+        moreEl.innerHTML = `<div class="w-row" style="margin-top:10px"><button type="button" class="btn sm" id="apPickMoreBtn">Show more (${step} of ${left} left)</button></div>`;
+        const b = document.getElementById("apPickMoreBtn");
+        if (b) b.addEventListener("click", () => {
+          state.pickLimit += 100;
+          renderPickList();
+          updateFooter();
+        });
+      } else moreEl.innerHTML = "";
+    }
+  }
+
+  function selectAllShown() {
+    if (!state.contacts) return;
+    invalidateCheck();
+    const shown = filteredContacts().slice(0, state.pickLimit);
+    shown.forEach((c) => {
+      const cid = Number(c.id);
+      if (!(c.email || "").trim() || campaignIds.has(cid)) return;
+      state.pickSelected.add(cid);
+    });
+    const box = document.getElementById("apPickList");
+    if (box) {
+      $$("[data-pick-id]", box).forEach((cb) => {
+        if (!cb.disabled) cb.checked = state.pickSelected.has(Number(cb.dataset.pickId));
+      });
+    }
+    const matches = filteredContacts();
+    const countEl = document.getElementById("apPickCount");
+    if (countEl) countEl.textContent = `${state.pickSelected.size} selected · ${matches.length} match${matches.length === 1 ? "" : "es"}`;
+    updateFooter();
+  }
+
+  function renderPickPanel(panel) {
+    panel.innerHTML = `<div class="w-field">
+        <label class="w-label" for="apPickSearch">Search contacts</label>
+        <input type="search" id="apPickSearch" placeholder="Name, email or company" autocomplete="off" value="${esc(state.pickQuery)}">
+      </div>
+      <div class="w-pick-tools">
+        <button type="button" class="btn sm" id="apPickAll">Select all shown</button>
+        <span class="w-pick-count" id="apPickCount"></span>
+      </div>
+      <div class="w-pick-list" id="apPickList" role="group" aria-label="Contacts"></div>
+      <div id="apPickMore"></div>`;
+    const search = document.getElementById("apPickSearch");
+    search.addEventListener("input", () => {
+      invalidateCheck();
+      state.pickQuery = search.value;
+      state.pickLimit = 100;
+      renderPickList();
+      updateFooter();
+    });
+    document.getElementById("apPickAll").addEventListener("click", selectAllShown);
+    renderPickList();
+    if (state.contacts === null && !state.contactsLoading && !state.contactsError) loadContacts();
+  }
+
+  function loadContacts() {
+    if (state.contacts !== null || state.contactsLoading) return;
+    state.contactsLoading = true;
+    state.contactsError = "";
+    api("/api/contacts?brief=1&limit=20000").then((r) => {
+      if (!dialogActive) return;
+      state.contactsLoading = false;
+      state.contacts = Array.isArray(r.contacts) ? r.contacts : [];
+      state.contacts.forEach((c) => {
+        c._hay = `${c.first_name || ""} ${c.last_name || ""} ${c.email || ""} ${c.company_name || ""}`.toLowerCase();
+      });
+      const panel = document.getElementById("apPanel");
+      if (panel && state.activeTab === "pick" && state.view === "entry") {
+        renderPickPanel(panel);
+        updateFooter();
+      }
+    }).catch((e) => {
+      if (!dialogActive) return;
+      state.contactsLoading = false;
+      state.contacts = null;
+      state.contactsError = (e && e.message) || "Couldn’t load contacts.";
+      const panel = document.getElementById("apPanel");
+      if (panel && state.activeTab === "pick" && state.view === "entry") {
+        renderPickPanel(panel);
+        updateFooter();
+      }
+    });
+  }
+
+  function renderCheckScreen() {
+    const wrapEl = document.getElementById("apCheckWrap");
+    if (!wrapEl) return;
+    const r = state.checkResult;
+    if (!r) {
+      if (state.checkError) {
+        wrapEl.innerHTML = `<div class="w-note bad" role="alert">${esc(state.checkError)}</div>
+          <div class="w-row" style="margin-top:10px"><button type="button" class="btn" id="apCheckRetry">Try again</button></div>`;
+        const retryBtn = document.getElementById("apCheckRetry");
+        if (retryBtn) retryBtn.addEventListener("click", () => { if (!state.saving) runCheck(); });
+      } else {
+        wrapEl.innerHTML = `<div class="w-faint">Checking…</div>`;
+      }
+      return;
+    }
+    const added = Number(r.added || 0);
+    const sk = r.skipped || {};
+    const n = (v) => Number(v || 0);
+    const lines = [];
+    const push = (count, text) => {
+      if (count > 0) lines.push(`<li><strong>${esc(String(count))}</strong> ${text}</li>`);
+    };
+    push(n(r.new_contacts), `new contact${n(r.new_contacts) === 1 ? "" : "s"}`);
+    push(n(r.updated_contacts), `existing contact${n(r.updated_contacts) === 1 ? "" : "s"} updated`);
+    push(n(r.already_in_campaign), "already in this campaign");
+    push(n(sk.duplicate), state.activeTab === "csv" ? "repeated in the file" : "repeated");
+    push(n(sk.missing), "missing an email");
+    push(n(sk.invalid), "invalid");
+    push(n(sk.opted_out), "opted out");
+    if (n(sk.removed) > 0)
+      lines.push(`<li><strong>${esc(String(n(sk.removed)))}</strong> removed earlier — Use Add back on the campaign page</li>`);
+    push(n(sk.other_campaign), "in another campaign");
+    push(n(sk.too_long), "too long");
+    push(n(sk.not_found), "not found");
+
+    const dups = Array.isArray(r.duplicates) ? r.duplicates : [];
+    const probs = Array.isArray(r.problems) ? r.problems : [];
+    const problemsTotal = Math.max(probs.length, n(r.problems_total));
+    let detailsHtml = "";
+    if (dups.length || probs.length) {
+      const MAX = 50;
+      const dupShown = dups.slice(0, MAX);
+      const dupMore = dups.length - dupShown.length;
+      const probShown = probs.slice(0, MAX);
+      const probMore = Math.max(0, problemsTotal - probShown.length);
+      const rowsText = (rows) => {
+        const arr = (Array.isArray(rows) ? rows : []).map((x) => String(x));
+        if (arr.length <= 1) return arr[0] || "";
+        if (arr.length === 2) return `${arr[0]} and ${arr[1]}`;
+        return `${arr.slice(0, -1).join(", ")} and ${arr[arr.length - 1]}`;
+      };
+      const dupLis = dupShown.map((d) => {
+        const allRows = [];
+        const addRow = (x) => { const v = String(x); if (!allRows.includes(v)) allRows.push(v); };
+        if (d.kept_row != null) addRow(d.kept_row);
+        (Array.isArray(d.rows) ? d.rows : []).forEach(addRow);
+        return `<li>${esc(d.email || "")}: rows ${esc(rowsText(allRows))}, kept row ${esc(String(d.kept_row ?? ""))}</li>`;
+      }).join("")
+        + (dupMore > 0 ? `<li class="w-faint">and ${dupMore} more</li>` : "");
+      const probLis = probShown.map((p) => {
+        const reason = String(p.reason || "").replace(/_/g, " ");
+        const line = p.text
+          ? String(p.text)
+          : `Row ${p.row ?? ""}${p.email ? ` (${p.email})` : ""}: ${reason}`;
+        return `<li>${esc(line)}</li>`;
+      }).join("") + (probMore > 0 ? `<li class="w-faint">and ${probMore} more</li>` : "");
+      detailsHtml = `<details class="w-adv w-check-details"><summary>Show details</summary>
+        <ul class="w-check-detail-list">
+          ${dupShown.length ? dupLis : ""}
+          ${probShown.length ? probLis : ""}
+        </ul></details>`;
+    }
+    const vars = Array.isArray(r.variables) ? r.variables : [];
+    const varsHtml = vars.length
+      ? `<div class="w-check-vars"><span class="w-hint">Variables:</span>${vars.map((v) => `<span class="w-chip">{{${esc(String(v))}}}</span>`).join("")}</div>`
+      : "";
+    const updatedTotal = n(r.updated_contacts);
+    wrapEl.innerHTML = `<h3 class="w-check-title">${esc(String(added))} ${added === 1 ? "person" : "people"} will be added</h3>
+      ${lines.length ? `<ul class="w-check-list">${lines.join("")}</ul>` : ((added === 0 && updatedTotal === 0) ? `<p class="w-hint">Nobody new to add.</p>` : "")}
+      ${detailsHtml}${varsHtml}`;
+  }
+
+  async function runPreview() {
+    if (state.checkBusy || state.saving) return;
+    const csv = state.csvText;
+    if (!csv.trim()) return;
+    if (state.csvPreview && state.csvPreviewText === csv && state.csvCols.length) {
+      state.csvView = "map";
+      setStatus("");
+      renderAll();
+      return;
+    }
+    if (textByteLength(csv) > 2 * 1024 * 1024) {
+      setStatus("That file is larger than 2 MB. Split it or remove some rows.", "bad");
+      return;
+    }
+    const my = ++state.checkSeq;
+    state.checkBusy = true;
+    setStatus("Reading columns…");
+    updateFooter();
+    try {
+      const r = await api(`/api/campaigns/${campaignId}/people/preview`, { body: { csv }, timeout: 60000 });
+      if (!dialogActive || my !== state.checkSeq) return;
+      state.checkBusy = false;
+      const cols = Array.isArray(r.columns) ? r.columns : [];
+      state.csvPreview = r;
+      state.csvPreviewText = csv;
+      state.csvCols = cols.map((c) => ({
+        index: Number(c.index), header: c.header == null ? "" : c.header,
+        samples: Array.isArray(c.samples) ? c.samples : [],
+        target: c.target || "skip", name: c.name || "", note: "",
+      }));
+      if (!state.csvCols.length) {
+        state.csvPreviewText = "";
+        state.csvView = "source";
+        setStatus("No columns were found in that CSV.", "bad");
+        renderAll();
+        return;
+      }
+      state.csvView = "map";
+      setStatus("");
+      renderAll();
+    } catch (e) {
+      if (!dialogActive || my !== state.checkSeq) return;
+      state.checkBusy = false;
+      setStatus((e && e.message) || "Couldn’t read that CSV.", "bad");
+      updateFooter();
+      toast((e && e.message) || "Couldn’t read that CSV.", "bad");
+    }
+  }
+
+  async function runCheck() {
+    if (state.saving) return;
+    if (state.activeTab === "paste" && !state.pasteText.trim()) return;
+    if (state.activeTab === "pick" && state.pickSelected.size === 0) return;
+    if (state.activeTab === "csv") {
+      if (!state.csvPreview || !state.csvCols.length) return;
+      if (mappingProblem()) return;
+    }
+    const req = makeCheckBody(true);
+    const my = ++state.checkSeq;
+    state.checkBusy = true;
+    state.checkError = "";
+    setStatus("Checking…");
+    if (state.view === "check") renderCheckScreen();
+    updateFooter();
+    try {
+      const r = await api(req.url, { body: req.body, timeout: 60000 });
+      if (!dialogActive || my !== state.checkSeq) return;
+      state.checkBusy = false;
+      state.checkError = "";
+      state.checkResult = r;
+      state.checkRequest = { url: req.url, body: JSON.parse(JSON.stringify(req.body)) };
+      state.view = "check";
+      setStatus("");
+      renderAll();
+    } catch (e) {
+      if (!dialogActive || my !== state.checkSeq) return;
+      state.checkBusy = false;
+      state.checkResult = null;
+      state.checkRequest = null;
+      const msg = (e && e.message) || "Couldn’t check those people.";
+      toast(msg, "bad");
+      if (state.view === "check") {
+        state.checkError = msg;
+        setStatus("");
+        renderAll();
+      } else {
+        setStatus(msg, "bad");
+        updateFooter();
+      }
+    }
+  }
+
+  async function doFinal() {
+    if (state.saving) return;
+    if (state.view === "check") {
+      const r0 = state.checkResult;
+      if (!r0 || !state.checkRequest) return;
+      const added0 = Number(r0.added || 0), updated0 = Number(r0.updated_contacts || 0);
+      if (!(added0 > 0 || updated0 > 0)) return;
+    }
+    const checked = state.checkRequest;
+    if (!checked) return;
+    state.saving = true;
+    state.checkBusy = false;
+    setStatus("Adding people…");
+    updateFooter();
+    const body = { ...checked.body, dry_run: false };
+    try {
+      const r = await api(checked.url, { body, timeout: 60000 });
+      if (!dialogActive) return;
+      const added = Number(r.added || 0);
+      const updated = Number(r.updated_contacts || 0);
+      cleanupAll();
+      closeModal();
+      if (added > 0)
+        toast(`Added ${added} ${added === 1 ? "person" : "people"}. Nothing is sent until you create drafts and approve them.`, "ok");
+      else if (updated > 0)
+        toast(`Updated ${updated} ${updated === 1 ? "person" : "people"}. Nothing is sent until you create drafts and approve them.`, "ok");
+      else toast("Nothing new to add.", "ok");
+      if (typeof opts.onDone === "function") opts.onDone();
+    } catch (e) {
+      if (!dialogActive) return;
+      state.saving = false;
+      setStatus((e && e.message) || "Couldn’t add those people.", "bad");
+      updateFooter();
+      toast((e && e.message) || "Couldn’t add those people.", "bad");
+    }
+  }
+
+  function setTab(tab) {
+    if (state.saving) return;
+    invalidateCheck();
+    state.activeTab = tab;
+    state.view = "entry";
+    state.checkError = "";
+    setStatus("");
+    renderAll();
+  }
+
+  function dialogStale() {
+    if (confirming) return false;
+    const root = document.getElementById("apRoot");
+    const modalEl = document.getElementById("modal");
+    return !root || !modalEl || modalEl.hidden;
+  }
+  function checkStale() {
+    if (!dialogActive) return true;
+    if (dialogStale()) { cleanupAll(); return true; }
+    return false;
+  }
+  function onHashChange() {
+    if (!dialogActive) return;
+    const root = document.getElementById("apRoot");
+    const wasConfirming = confirming;
+    cleanupAll();
+    if (root || wasConfirming) {
+      const modalEl = document.getElementById("modal");
+      if (modalEl && !modalEl.hidden) closeModal();
+    }
+  }
+  function cleanupAll() {
+    if (!dialogActive) return;
+    dialogActive = false;
+    document.removeEventListener("keydown", onDocKey, true);
+    document.removeEventListener("click", onDocClick, true);
+    window.removeEventListener("hashchange", onHashChange);
+    const modal = document.getElementById("modal");
+    if (modal) {
+      modal.removeEventListener("dragover", onModalDragOver);
+      modal.removeEventListener("dragleave", onModalDragLeave);
+      modal.removeEventListener("drop", onModalDrop);
+    }
+  }
+
+  async function requestClose() {
+    if (confirming) return;
+    if (!isDirty()) { cleanupAll(); closeModal(); return; }
+    confirming = true;
+    const ok = await confirmDialog("Close without adding these people? What you entered will be lost.", {
+      title: "Close without adding?", confirmLabel: "Discard", cancelLabel: "Keep editing", danger: true });
+    confirming = false;
+    if (!dialogActive) return;
+    if (ok) { cleanupAll(); closeModal(); }
+    else mountShell();
+  }
+
+  const onDocKey = (e) => {
+    if (!dialogActive || confirming) return;
+    if (checkStale()) return;
+    if (e.key === "Escape") {
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      requestClose();
+    }
+  };
+  const onDocClick = (e) => {
+    if (!dialogActive || confirming) return;
+    if (checkStale()) return;
+    const modalEl = document.getElementById("modal");
+    const target = e.target;
+    const onClose = target && target.closest && target.closest("#modalClose");
+    if (onClose || (target === modalEl && modalEl && !modalEl.hidden)) {
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      requestClose();
+    }
+  };
+  const onModalDragOver = (e) => {
+    if (!dialogActive) return;
+    if (confirming) { e.preventDefault(); return; }
+    if (checkStale()) return;
+    e.preventDefault();
+    if (e.dataTransfer) { try { e.dataTransfer.dropEffect = "copy"; } catch (err) { /* ignore */ } }
+    const dz = document.getElementById("apDrop");
+    if (dz) dz.classList.add("drag-over");
+  };
+  const onModalDragLeave = (e) => {
+    if (!dialogActive || confirming) return;
+    if (checkStale()) return;
+    if (e.target !== document.getElementById("modal")) return;
+    const dz = document.getElementById("apDrop");
+    if (dz) dz.classList.remove("drag-over");
+  };
+  const onModalDrop = (e) => {
+    if (!dialogActive) return;
+    if (confirming) { e.preventDefault(); return; }
+    if (checkStale()) return;
+    e.preventDefault();
+    const dz = document.getElementById("apDrop");
+    if (dz) dz.classList.remove("drag-over");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) handleFile(f);
+  };
+
+  function mountShell() {
+    openModal("Add people", `
+      <div class="w-add" id="apRoot">
+        <div class="w-add-tabs" id="apTabs" role="tablist" aria-label="Ways to add people">
+          <button type="button" class="w-add-tab" id="apTab_paste" role="tab" data-tab="paste" aria-selected="true" aria-controls="apPanel">Type or paste</button>
+          <button type="button" class="w-add-tab" id="apTab_csv" role="tab" data-tab="csv" aria-selected="false" aria-controls="apPanel" tabindex="-1">Upload CSV</button>
+          <button type="button" class="w-add-tab" id="apTab_pick" role="tab" data-tab="pick" aria-selected="false" aria-controls="apPanel" tabindex="-1">Pick from Contacts</button>
+        </div>
+        <div class="w-tabpanel" id="apPanel" role="tabpanel" aria-labelledby="apTab_paste"></div>
+        <div id="apCheckWrap" hidden></div>
+        <label class="w-add-skip" for="apSkipOther"><input type="checkbox" class="w-ck" id="apSkipOther"${state.skipOther ? " checked" : ""}> Skip people already in another campaign</label>
+        <div class="w-add-status" id="apStatus" role="status" aria-live="polite"></div>
+        <div class="modal-actions w-add-actions">
+          <span class="w-add-reason" id="apReason" role="status" aria-live="polite"></span>
+          <button type="button" class="btn" id="apBack" hidden>Back</button>
+          <button type="button" class="btn" id="apCancel">Cancel</button>
+          <button type="button" class="btn primary" id="apGo">Continue</button>
+        </div>
+      </div>`);
+    const tabs = $$(".w-add-tab", document.getElementById("apTabs"));
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        if (state.view === "check") return;
+        setTab(tab.dataset.tab);
+      });
+      tab.addEventListener("keydown", (e) => {
+        if (state.view === "check") return;
+        const idx = tabs.indexOf(tab);
+        let next = -1;
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") next = 0;
+        else if (e.key === "End") next = tabs.length - 1;
+        if (next >= 0) {
+          e.preventDefault();
+          const nt = tabs[next];
+          setTab(nt.dataset.tab);
+          nt.focus();
+        }
+      });
+    });
+    document.getElementById("apSkipOther").addEventListener("change", (e) => {
+      state.skipOther = !!e.currentTarget.checked;
+      if (state.view === "check") runCheck();
+    });
+    document.getElementById("apCancel").addEventListener("click", requestClose);
+    document.getElementById("apBack").addEventListener("click", () => {
+      if (state.saving) return;
+      if (state.view === "check") {
+        state.view = "entry";
+        state.checkError = "";
+        state.checkResult = null;
+        state.checkRequest = null;
+        setStatus("");
+        renderAll();
+      } else if (state.activeTab === "csv" && state.csvView === "map") {
+        state.csvView = "source";
+        setStatus("");
+        renderAll();
+      }
+    });
+    document.getElementById("apGo").addEventListener("click", () => {
+      if (state.saving) return;
+      if (state.view === "check") { doFinal(); return; }
+      if (state.activeTab === "csv" && state.csvView === "source") { runPreview(); return; }
+      runCheck();
+    });
+    renderAll();
+  }
+
+  document.addEventListener("keydown", onDocKey, true);
+  document.addEventListener("click", onDocClick, true);
+  window.addEventListener("hashchange", onHashChange);
+  const modal = document.getElementById("modal");
+  if (modal) {
+    modal.addEventListener("dragover", onModalDragOver);
+    modal.addEventListener("dragleave", onModalDragLeave);
+    modal.addEventListener("drop", onModalDrop);
+  }
+  mountShell();
+}
+
+/* =====================================================================
+   Preview one sequence step for a person in the campaign.
+   ===================================================================== */
+function openStepPreview(opts) {
+  const people = Array.isArray(opts.people) ? opts.people : [];
+  const hasPeople = people.length > 0;
+  const personLabel = (p) => {
+    const name = `${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(no name)";
+    return p.email && name !== p.email ? `${name} — ${p.email}` : name;
+  };
+  const options = people.map((p) =>
+    `<option value="${esc(String(p.contact_id))}">${esc(personLabel(p))}</option>`).join("");
+  openModal("Preview", `
+    ${hasPeople ? `<div class="w-field"><label class="w-label" for="pvContact">Person</label>
+      <select id="pvContact">${options}</select></div>` : ""}
+    <div class="w-preview-out" id="pvOut"><div class="w-faint">Loading preview…</div></div>
+    <div class="modal-actions"><button type="button" class="btn" id="pvClose">Close</button></div>`);
+  const closeBtn = document.getElementById("pvClose");
+  if (closeBtn) closeBtn.addEventListener("click", closeModal);
+  let seq = 0;
+  const load = async () => {
+    const my = ++seq;
+    const out = document.getElementById("pvOut");
+    if (!out) return;
+    out.innerHTML = `<div class="w-faint">Loading preview…</div>`;
+    const sel = document.getElementById("pvContact");
+    const cid = hasPeople && sel ? Number(sel.value) : null;
+    const body = { subject: opts.subject || "", body: opts.body || "" };
+    if (cid) body.contact_id = cid;
+    try {
+      const r = await api(`/api/campaigns/${opts.campaignId}/preview`, { body, timeout: 60000 });
+      if (my !== seq) return;
+      const outNow = document.getElementById("pvOut");
+      if (!outNow) return;
+      const missing = Array.isArray(r.missing) ? r.missing : [];
+      const unknown = Array.isArray(r.unknown) ? r.unknown : [];
+      const tokenName = (v) => String(v == null ? "" : v)
+        .replace(/^\{\{\s*/, "").replace(/\s*\}\}$/, "")
+        .replace(/\s+/g, " ").trim();
+      const warns = [
+        ...missing.map((m) => `<li>No value for this person: ${esc(String(m))}</li>`),
+        ...unknown.map((u) => `<li>No such variable: ${esc(tokenName(u))}</li>`),
+      ];
+      const warnHtml = warns.length
+        ? `<div class="w-note warn" role="status"><ul>${warns.join("")}</ul></div>` : "";
+      const toParts = [];
+      if (r.contact_name) toParts.push(esc(r.contact_name));
+      if (r.email) toParts.push(`&lt;${esc(r.email)}&gt;`);
+      outNow.innerHTML = `
+        ${warnHtml}
+        <div class="w-email" style="margin:0">
+          <div class="hdr"><span class="k">To</span><span class="v">${toParts.join(" ") || '<span class="w-faint">No person selected</span>'}</span></div>
+          <div class="hdr"><span class="k">Subject</span><span class="v w-preview-subj">${esc(r.subject || "")}</span></div>
+          <div class="msgbody">${esc(r.body || "")}</div>
+        </div>`;
+    } catch (e) {
+      if (my !== seq) return;
+      const outNow = document.getElementById("pvOut");
+      if (!outNow) return;
+      outNow.innerHTML = `<div class="w-note bad" role="alert">${esc((e && e.message) || "Couldn’t preview this email.")}</div>`;
+      toast((e && e.message) || "Couldn’t preview this email.", "bad");
+    }
+  };
+  if (hasPeople) {
+    const sel = document.getElementById("pvContact");
+    if (sel) sel.addEventListener("change", load);
+  }
+  load();
+}
+
 function resultRow(cls, main, sub, action) {
   return `<li class="w-li"><span class="w-status ${cls}" style="min-width:120px;justify-content:center">${esc(main)}</span>
     <span class="w-grow w-li-sub" style="font-size:13px">${esc(sub)}</span>${action}</li>`;
@@ -2745,7 +4117,7 @@ NV.contacts = async (el) => {
     tr.addEventListener("click", (e) => {
       if (e.target.closest("input, button, a, label, .w-grip")) return;
       const c = byId[tr.dataset.i];
-      if (c) openContactForm(c);
+      if (c) openEditContactById(tr.dataset.i);
     });
   });
   $$('[data-drop]', el).forEach((f) => {
@@ -2800,7 +4172,7 @@ NV.contacts = async (el) => {
   const byId = {}; rows.forEach((c) => { byId[c.id] = c; });
   $$(".ct-edit", el).forEach((b) => b.addEventListener("click", () => {
     const c = byId[b.dataset.i];
-    if (c) openContactForm(c);
+    if (c) openEditContactById(b.dataset.i);
   }));
 
   // Remove from the active list.
@@ -2875,6 +4247,13 @@ function openAddToList(ids, lists) {
 
 function openAddContact() { openContactForm(); }
 
+async function openEditContactById(contactId, onRemove) {
+  try {
+    const full = await api(`/api/contacts/${contactId}`);
+    openContactForm(full.contact || full, null, onRemove);
+  } catch (e) { toast(e.message, "bad"); }
+}
+
 // Add or edit a contact. With a contact, it's edit mode (PUT + a Delete
 // option); without, it's add mode (POST, then land on All contacts). Given a
 // `company`, the new contact is added to it and the page stays where it is.
@@ -2883,6 +4262,16 @@ function openContactForm(contact, company, onRemove) {
   const editing = !!(contact && contact.id);
   const c = contact || {};
   const v = (x) => esc(x || "");
+  const customLoaded = editing && c.custom && typeof c.custom === "object";
+  const customEntries = customLoaded
+    ? Object.entries(c.custom).filter(([k]) => k != null && k !== "") : [];
+  const customHtml = customEntries.length ? `<div class="w-field w-custom-vars">
+      <div class="w-label">Custom variables</div>
+      ${customEntries.map(([name, val], i) => `<div class="w-field w-custom-var">
+        <label class="w-label" for="ac_custom_${i}">${esc(name)}</label>
+        <input type="text" id="ac_custom_${i}" data-custom-key="${esc(name)}" maxlength="2000" value="${esc(val == null ? "" : val)}">
+      </div>`).join("")}
+    </div>` : "";
   openModal(editing ? "Edit contact" : company ? `Add contact — ${company.name}` : "Add contact", `
     <div class="w-grid2">
       <div class="w-field"><label class="w-label">First name</label><input type="text" id="ac_first" value="${v(c.first_name)}"></div>
@@ -2890,6 +4279,7 @@ function openContactForm(contact, company, onRemove) {
     </div>
     <div class="w-field"><label class="w-label">Email</label><input type="email" id="ac_email" value="${v(c.email)}"></div>
     <div class="w-field"><label class="w-label">Title</label><input type="text" id="ac_title" placeholder="e.g. Head of Marketing" value="${v(c.title)}"></div>
+    ${customHtml}
     ${editing ? historyHtml(c.created_at, "Added", true) : ""}
     <div class="modal-actions">
       ${editing ? `<button class="btn ghost danger" id="ac_delete" style="margin-right:auto">${onRemove ? "Remove from campaign" : "Delete"}</button>` : ""}
@@ -2910,10 +4300,18 @@ function openContactForm(contact, company, onRemove) {
 
   $("#ac_save").addEventListener("click", async () => {
     const first = $("#ac_first").value.trim();
-    if (!first) return toast("A first name is required", "bad");
+    const email = $("#ac_email").value.trim();
+    if (!first && !email) return toast("Add a first name or an email", "bad");
     const body = {
       first_name: first, last_name: $("#ac_last").value.trim(),
-      email: $("#ac_email").value.trim(), title: $("#ac_title").value.trim() };
+      email, title: $("#ac_title").value.trim() };
+    if (editing && customLoaded && customEntries.length) {
+      const custom = {};
+      $$("#modalBody [data-custom-key]").forEach((inp) => {
+        custom[inp.dataset.customKey] = inp.value.slice(0, 2000);
+      });
+      body.custom = custom;
+    }
     try {
       if (editing) {
         await api(`/api/contacts/${c.id}`, { method: "PUT", body });
@@ -2976,7 +4374,10 @@ function openCompanyForm(company, rows) {
       esc(`${p.first_name || ""} ${p.last_name || ""}`.trim() || p.email || "(unnamed)")}</span><span>${
       esc([p.title, p.email].filter(Boolean).join(" · "))}</span></button>`).join("");
     if ($("#co_all")) $("#co_all").addEventListener("click", closeModal);
-    $$("[data-i]", box).forEach((b) => b.addEventListener("click", () => openContactForm(people[+b.dataset.i])));
+    $$("[data-i]", box).forEach((b) => b.addEventListener("click", () => {
+      const person = people[+b.dataset.i];
+      if (person && person.id != null) openEditContactById(person.id);
+    }));
     $("#co_addp").addEventListener("click", () => openContactForm(null, c));
   }).catch(() => { const box = $("#co_people"); if (box) box.textContent = "Couldn't load the contacts."; });
 

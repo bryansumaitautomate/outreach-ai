@@ -148,6 +148,58 @@ class PostgresTest(unittest.TestCase):
         [t.join(30) for t in threads]
         self.assertEqual(sorted(sent), [f"p{i}@x.example" for i in range(4)])
 
+    def test_concurrent_add_of_same_person_is_handled_once(self):
+        import threading
+        from unittest import mock
+        from outreach import api, db as dbmod, models
+        models.set_actor("owner@example.com")
+        self.addCleanup(models.set_actor, None)
+        camp = models.create_campaign(self.conn, {"name": "Race"})
+        original = dbmod.insert_many
+        gate = threading.Barrier(2, timeout=10)
+
+        def insert_many(conn, table, columns, rows, suffix=""):
+            if table == "contacts":
+                gate.wait()
+            return original(conn, table, columns, rows, suffix)
+
+        results = []
+
+        def go():
+            models.set_actor("owner@example.com")
+            try:
+                status, body = api.campaign_people_add(
+                    self.conn, {}, {"text": "same@x.example"}, camp)
+                results.append((status, body))
+            except api.ApiError as e:
+                results.append((e.status, {"error": e.message}))
+            except Exception as e:      # would be a 500 through the server
+                results.append((500, {"error": repr(e)}))
+            finally:
+                models.set_actor(None)
+
+        with mock.patch.object(dbmod, "insert_many", side_effect=insert_many):
+            threads = [threading.Thread(target=go) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(sorted(s for s, _ in results), [200, 409], results)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM contacts WHERE email='same@x.example'"
+        ).fetchone()[0], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM campaign_people WHERE campaign_id=?", (camp,)
+        ).fetchone()[0], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT own_people FROM campaigns WHERE id=?", (camp,)
+        ).fetchone()[0], 1)
+        overview = models.campaign_people_overview(
+            self.conn, models.get_campaign(self.conn, camp))
+        self.assertEqual((overview["own_people"], overview["total"]), (True, 1))
+        conflict = next(b for s, b in results if s == 409)
+        self.assertIn("just added", conflict["error"])
+
     def test_schema_runs_once_and_upgrades_the_old_layout(self):
         from outreach import models, pg
         c = self.conn

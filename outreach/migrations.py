@@ -379,6 +379,25 @@ def _m23_campaign_removed(conn: sqlite3.Connection) -> None:
         "PRIMARY KEY (campaign_id, contact_id))")
 
 
+def _m24_campaign_people_and_custom(conn: sqlite3.Connection) -> None:
+    """People added straight to a campaign, custom contact variables, and the
+    flag that keeps a campaign's audience to its own people."""
+    if "custom" not in _table_columns(conn, "contacts"):
+        conn.execute(
+            "ALTER TABLE contacts ADD COLUMN custom TEXT NOT NULL DEFAULT '{}'")
+    if "own_people" not in _table_columns(conn, "campaigns"):
+        conn.execute(
+            "ALTER TABLE campaigns ADD COLUMN own_people INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS campaign_people ("
+        "campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE, "
+        "contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE, "
+        "added_at TEXT NOT NULL, PRIMARY KEY (campaign_id, contact_id))")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_campaign_people_contact "
+        "ON campaign_people(contact_id)")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -403,6 +422,7 @@ MIGRATIONS = [
     (21, "events.entity_index", _m21_events_entity_index),
     (22, "followup_approvals", _m22_followup_approvals),
     (23, "campaign_removed", _m23_campaign_removed),
+    (24, "campaign_people_and_custom", _m24_campaign_people_and_custom),
 ]
 
 

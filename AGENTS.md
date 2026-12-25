@@ -31,7 +31,21 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - **Follow-ups:** approving an email can also approve its later steps, but only ones whose exact text was on screen
   (`models.approve_followups`: person, address and text hash). When due, any mismatch goes to Review instead.
 - **Removing from a campaign** (`models.remove_from_campaign`) stops that person's unsent mail and follow-ups there and
-  keeps the contact. Never offer a contact delete from a campaign. Anything that drafts or sends must skip `campaign_removed`.
+  keeps the contact (and any `campaign_people` row). Never offer a contact delete from a campaign. Anything that
+  drafts or sends must skip `campaign_removed`.
+- **Campaign audience:** people in a campaign are `campaign_people` plus contacts with messages in it, minus
+  `campaign_removed`. Once anyone is added directly, `campaigns.own_people` is 1 forever and drafting without named
+  contacts uses only `campaign_people`; `everyone=True` / `audience:"all"` is the explicit way to widen to all contacts.
+  Duplicate email addresses get only one draft per step (`duplicate_email`).
+- **Custom variables:** contact `custom` is a JSON name->text map exposed as a dict. Templates support
+  `{{name}}` and backup words `{{first_name|there}}` / `{{name|}}`; custom names are lowercase `[a-z0-9_]` and may
+  not shadow ready-made tokens. Render custom values everywhere a step is rendered; use one scoped workspace-name
+  query per batch (never per contact), never store or log values in Nova's prompt/snapshot, and collapse control
+  characters in subjects.
+- **Adding people:** text, contact ids, CSV and Nova's explicit people all go through
+  `models.add_people_to_campaign` (one atomic, batched transaction; dry run writes nothing). Adding never drafts,
+  approves or sends. Rules/order: email validation, duplicate rows first-row-wins, suppression, removed, already
+  in campaign, other campaign (`skip_other_campaigns`), then add/update contact and company.
 - **Nova's cards:** its deletes, suppressions, sends and mail-releasing activations need a click on a server-written card.
   A typed "yes" never counts, and a card whose scope changed is refused.
 - **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.
