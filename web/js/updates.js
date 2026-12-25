@@ -2,6 +2,9 @@
    To announce something, add an entry at the TOP of UPDATES, in plain words a
    member would use. `items` are [kind, text, optional link]; kind is new|better|fixed. */
 const UPDATES = [
+  { id: "2026-12-25b", date: "25 December 2026", title: "A moving background", items: [
+    ["new", "Home, the login page and a new Nova chat have a slow-moving background. Turn it off any time in Settings, under Appearance.", "#/settings"],
+  ] },
   { id: "2026-12-25", date: "25 December 2026", title: "Attach files and images to Nova", items: [
     ["new", "Attach PDFs, Word, Excel, CSV, text files and images to a Nova message with the paperclip button, by pasting a screenshot, or by dropping files on the chat. Files aren't saved; Nova can read them and suggest your ideal customer with a button to search Find prospects pre-filled.", "#/assistant"],
     ["new", "Nova never changes anything in a message with attachments — ask for a change in your next message."],
@@ -57,7 +60,7 @@ NV.updates = async (el) => {
   paintUpdatesBadge();
   el.innerHTML = wrap(wHead("What's new", "The latest changes to the app, newest first.") +
     UPDATES.map((u) => `<section class="w-update">
-      <time datetime="${esc(u.id)}">${esc(u.date)}</time>
+      <time datetime="${esc(u.id.slice(0, 10))}">${esc(u.date)}</time>
       <h2>${esc(u.title)}</h2>
       <ul>${u.items.map(([kind, text, href]) => `<li>
         <span class="w-update-kind is-${kind}">${UPDATE_KINDS[kind]}</span>

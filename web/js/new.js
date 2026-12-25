@@ -1028,6 +1028,12 @@ NV.settings = async (el) => {
           <button data-theme-set="system">System</button>
         </div>
         <p class="w-hint" style="margin-bottom:0">System follows your device’s appearance.</p>
+        <label class="w-label" style="margin-top:16px">Moving background</label>
+        <div class="w-theme" id="bgfxPick" role="group" aria-label="Moving background">
+          <button type="button" data-bgfx-set="on">On</button>
+          <button type="button" data-bgfx-set="off">Off</button>
+        </div>
+        <p class="w-hint" style="margin-bottom:0">Shown on the login page, Home and a new Nova chat. Saved on this device.</p>
       </div>
     </div>
 
@@ -1096,6 +1102,19 @@ NV.settings = async (el) => {
     window.OutreachUI.setTheme(b.dataset.themeSet); paint();
   }));
   paint();
+  // Moving background picker (per device)
+  const paintBgfx = () => {
+    const on = !!(window.BgFx && window.BgFx.enabled());
+    $$("#bgfxPick [data-bgfx-set]", el).forEach((b) => {
+      const current = (b.dataset.bgfxSet === "on") === on;
+      b.classList.toggle("on", current);
+      b.setAttribute("aria-pressed", String(current));
+    });
+  };
+  $$("#bgfxPick [data-bgfx-set]", el).forEach((b) => b.addEventListener("click", () => {
+    window.BgFx.setEnabled(b.dataset.bgfxSet === "on"); paintBgfx();
+  }));
+  paintBgfx();
 
   // AI setup (shared panel) lives here in Settings too.
   wireAiSetup(el, ai, () => NV.settings(el));

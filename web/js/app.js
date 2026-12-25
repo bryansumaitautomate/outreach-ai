@@ -251,6 +251,7 @@ function navigate() {
   // Login is a standalone screen: hide the app chrome (sidebar + top-bar
   // actions) whenever we're on it or not yet signed in.
   document.body.classList.toggle("auth-only", name === "login" || !ME);
+  window.BgFx?.sync(name);
   // Membership gate: everything except the login view needs a signed-in
   // member. The data endpoints enforce this too (401 -> api() bounces here).
   if (!ME && name !== "login") {

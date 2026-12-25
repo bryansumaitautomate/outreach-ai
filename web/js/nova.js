@@ -987,6 +987,7 @@ NV.assistant = async (el) => {
     find("#novaTitle").textContent = S.chat?.title || "New chat";
     options.hidden = !S.chat;
     paintList();
+    window.BgFx?.sync();
   } });
   const go = async (id) => {
     if (small()) historyOpen(false);

@@ -1648,3 +1648,104 @@ body[data-ui="new"] .w-draft[hidden], body[data-ui="new"] .rv-group[hidden] { di
 
 /* Each page renders in its own wrapper, which must not affect layout */
 .main > .page { display: contents; }
+
+/* =====================================================================
+   Moving background (web/js/bgfx.js) — login, Home, empty Nova chat.
+   Only applies while body[data-bgfx] / body[data-bgfx-still] is present,
+   so with the setting Off the app looks exactly as before.
+   ===================================================================== */
+#bgfx {
+  position: fixed; inset: 0; width: 100%; height: 100%;
+  z-index: -1; pointer-events: none;
+}
+/* Let the canvas behind show through the page area in both views. */
+body[data-bgfx] .main,
+body[data-bgfx][data-ui="new"] .main,
+body[data-bgfx][data-ui="legacy"] .main { background: transparent; }
+/* Top bar and sidebar stay solid. */
+body[data-bgfx] .topbar { background: var(--w-panel, #0e1116); }
+body[data-ui="new"][data-bgfx] .sidenav { background: var(--w-panel); }
+
+/* Home: cards and stat tiles already have solid panel backgrounds. Text
+   sitting directly on the background uses the stronger ink colour. */
+body[data-bgfx="home"] .w-head p,
+body[data-bgfx="home"] .w-head .w-faint { color: var(--w-ink-2); }
+
+/* Nova full page while its chat is empty. History and composer keep their
+   solid surfaces; the stream and shell become transparent. */
+body[data-bgfx="nova"] .nova-shell,
+body[data-bgfx="nova"] .nova-stream { background: transparent; }
+body[data-bgfx="nova"] .nova-bar { background: var(--w-panel); }
+body[data-bgfx="nova"] .nova-under [data-left]:not(:empty),
+body[data-bgfx="nova"] .nova-under .nova-models:not([hidden]):not(:empty) {
+  background: var(--w-panel);
+  border-radius: 8px;
+  padding: 2px 8px;
+}
+body[data-bgfx="nova"] .nova-under .nova-models:not([hidden]):not(:empty) {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+body[data-bgfx="nova"] .nova-under .nova-models select { max-width: 100%; }
+body[data-bgfx="nova"] .nova-under [data-left] { min-width: 0; overflow-wrap: anywhere; }
+body[data-bgfx="nova"] .nova-context {
+  background: var(--w-panel);
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+body[data-bgfx="nova"] .nova-notice {
+  background: linear-gradient(var(--w-warn-soft), var(--w-warn-soft)), var(--w-panel);
+}
+body[data-bgfx="nova"] .nova-prompts .btn { background: var(--w-panel); }
+body[data-bgfx="nova"] .nova-prompts .btn:hover {
+  background: linear-gradient(var(--w-accent-soft), var(--w-accent-soft)), var(--w-panel);
+}
+
+/* Still fallback when WebGL is unavailable or lost. Painted as the first
+   fixed layer behind content; the phone drawer's scrim uses body::after. */
+body[data-bgfx-still]::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(120% 90% at 12% 8%, rgba(185, 200, 251, .85) 0%, rgba(185, 200, 251, 0) 62%),
+    radial-gradient(110% 95% at 88% 18%, rgba(207, 188, 250, .8) 0%, rgba(207, 188, 250, 0) 64%),
+    radial-gradient(120% 110% at 50% 102%, rgba(238, 241, 254, .95) 0%, rgba(238, 241, 254, 0) 72%),
+    #f6f7f9;
+}
+body[data-theme="dark"][data-bgfx-still]::before {
+  background:
+    radial-gradient(120% 90% at 12% 8%, rgba(39, 66, 184, .7) 0%, rgba(39, 66, 184, 0) 62%),
+    radial-gradient(110% 95% at 88% 18%, rgba(91, 52, 201, .6) 0%, rgba(91, 52, 201, 0) 64%),
+    radial-gradient(120% 110% at 50% 102%, rgba(10, 14, 26, .95) 0%, rgba(10, 14, 26, 0) 72%),
+    #0f1420;
+}
+body[data-bgfx="login"][data-bgfx-still]::before {
+  background:
+    radial-gradient(120% 90% at 15% 8%, rgba(39, 66, 184, .6) 0%, rgba(39, 66, 184, 0) 60%),
+    radial-gradient(110% 95% at 85% 20%, rgba(91, 52, 201, .5) 0%, rgba(91, 52, 201, 0) 62%),
+    radial-gradient(120% 110% at 50% 102%, rgba(10, 14, 26, .95) 0%, rgba(10, 14, 26, 0) 72%),
+    #0e1116;
+}
+body[data-bgfx="home"][data-bgfx-still]::before { opacity: .5; }
+
+/* Login toggle for the moving background. On short screens it moves into
+   normal flow below the login card so it never covers it. */
+.bgfx-stop {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+  z-index: 1100;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 38px; padding: 8px 15px;
+  font: inherit; font-size: 12.5px; font-weight: 600; line-height: 1.2;
+  color: #e6e9ef; background: #161b22;
+  border: 1px solid #2a3140; border-radius: 999px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+  cursor: pointer; white-space: nowrap;
+}
+.bgfx-stop:hover { background: #1d2330; border-color: #3b4658; }
+.bgfx-stop:focus, .bgfx-stop:focus-visible { outline: 2px solid #9db6ff; outline-offset: 2px; }
+@media (max-height: 620px) {
+  .bgfx-stop {
+    position: static; left: auto; bottom: auto; transform: none;
+    display: flex; width: max-content; margin: 12px auto 24px;
+  }
+}
