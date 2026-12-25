@@ -22,6 +22,7 @@ from . import api, config, db, nova
 from .api import ApiError
 
 MAX_BODY = 1024 * 1024          # 1 MiB JSON cap
+MAX_NOVA_BODY = 4_200_000       # signed-in Nova attachments (base64)
 DRAIN_CAP = 10 * 1024 * 1024    # bodies beyond this are never read (hard close)
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -304,17 +305,18 @@ class Handler(BaseHTTPRequestHandler):
             return -1
         return length if length >= 0 else -1
 
-    def _read_json_body(self) -> dict:
+    def _read_json_body(self, limit: int = MAX_BODY) -> dict:
         length = self._parse_content_length()
         if length < 0:
             self.close_connection = True
             raise ApiError(400, "invalid Content-Length header")
+        too_big = f"request body exceeds {limit // 1024} KiB ({limit} bytes)"
         if length > DRAIN_CAP:
             # Beyond any reasonable size: do not read; drop the connection
             # so keep-alive cannot desync on unread bytes.
             self.close_connection = True
-            raise ApiError(413, f"request body exceeds {MAX_BODY // 1024} KiB")
-        if length > MAX_BODY:
+            raise ApiError(413, too_big)
+        if length > limit:
             # Over the JSON limit but drainable: read and discard in bounded
             # chunks so the client reliably receives the 413 without a reset.
             remaining = length
@@ -323,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 remaining -= len(chunk)
-            raise ApiError(413, f"request body exceeds {MAX_BODY // 1024} KiB")
+            raise ApiError(413, too_big)
         raw = self.rfile.read(length) if length else b""
         if not raw:
             return {}
@@ -519,7 +521,13 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_delivery_webhook()
             return
 
-        body = self._read_json_body() if self.command in ("POST", "PUT") else {}
+        body_limit = MAX_BODY
+        if (self.command == "POST"
+                and re.fullmatch(r"/api/assistant/threads(?:/[1-9][0-9]{0,17})?", path)):
+            from . import auth
+            if auth.validate_session(self.conn, self._session_token()) is not None:
+                body_limit = MAX_NOVA_BODY
+        body = self._read_json_body(body_limit) if self.command in ("POST", "PUT") else {}
 
         # Membership gate: everything except /api/auth/* and /api/meta
         # requires a valid session cookie.

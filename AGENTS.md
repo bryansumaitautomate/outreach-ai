@@ -21,7 +21,7 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - `outreach/history.py`: when a contact, company or campaign was added and every step since.
 - `outreach/worker.py`: scheduled sending and reply polling (`POST /api/worker/run`, every 15 min from n8n).
 - `outreach/assistant.py`: Nova's prompt and action validation. `nova.py`: chats, turns, approval cards.
-  Its actions run in `api._run_nova_action`.
+  Its actions run in `api._run_nova_action`. `outreach/filetext.py`: reads Nova's attached files and images (in memory only).
 - `outreach/pg.py`: makes Postgres look like `sqlite3`. `api/index.py`: Vercel entry point.
 - `web/js/new.js`: the UI. `web/js/providers.js`: AI provider cards. `web/js/nova.js`: Nova's chat, full page and widget. `web/js/places.js`: address search and map pin (Leaflet, in `web/vendor`). `web/js/updates.js`: the What's new page (add an entry for changes members will notice). `web/js/app.js`: shared helpers, boot, login. `web/css/new.css`: styles, including dark mode.
 
@@ -35,6 +35,8 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 - **Nova's cards:** its deletes, suppressions, sends and mail-releasing activations need a click on a server-written card.
   A typed "yes" never counts, and a card whose scope changed is refused.
 - **Nova's turns:** one at a time per chat. A retry with the same `request_id` returns the first outcome.
+- **Nova's files:** a Nova turn with attached files never runs actions and changes nothing; file contents are
+  never stored or logged (only names and the plain reply).
 - **No double sends:** live sends go through `models._transmit`, which claims the message before sending.
 - **Never fake a send:** when hosted with no working sender, hold the mail; don't mark it sent.
 - **Say why:** a failed send keeps its approval and records a plain reason (`mailer.explain`). It stops after

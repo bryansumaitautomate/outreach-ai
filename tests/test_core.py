@@ -7,8 +7,15 @@ demo dataset — and are cleaned up automatically. No network access.
 """
 from __future__ import annotations
 
+import base64
+import importlib.util
+import io
+import json
+import re
 import sqlite3
+import time
 import unittest
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -5463,6 +5470,461 @@ class NovaActionValidationTest(unittest.TestCase):
                                   "campaign_name": "X", "from_email": "nope"}))
         self.assertIsNotNone(self.v({"type": "set_campaign_from",
                                      "campaign_name": "X", "from_email": "a@b.com"}))
+
+
+HAS_PYPDF = importlib.util.find_spec("pypdf") is not None
+
+
+def _zip_bytes(parts):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def _docx_bytes(xml):
+    return _zip_bytes({"word/document.xml": xml})
+
+
+def _xlsx_bytes(sheets, shared=None):
+    parts = {}
+    for i, xml in enumerate(sheets, 1):
+        parts[f"xl/worksheets/sheet{i}.xml"] = xml
+    if shared is not None:
+        parts["xl/sharedStrings.xml"] = shared
+    return _zip_bytes(parts)
+
+
+def _minimal_pdf(text="Hello PDF"):
+    content = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET\n".encode("latin-1")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"endstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode()
+    return bytes(out)
+
+
+class FileTextTest(unittest.TestCase):
+    def test_image_type_from_bytes_only(self):
+        from outreach import filetext
+        self.assertEqual(filetext.image_type(b"\xff\xd8\xff\xe0abc"), "image/jpeg")
+        self.assertEqual(filetext.image_type(b"\x89PNG\r\n\x1a\nabc"), "image/png")
+        self.assertEqual(filetext.image_type(b"RIFF\x10\x00\x00\x00WEBPVP8 "), "image/webp")
+        for bad in (b"GIF89a....", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+                    b"RIFF\x00\x00\x00\x00WAVE", b"fake png", b""):
+            self.assertIsNone(filetext.image_type(bad), bad)
+
+    def test_text_and_csv(self):
+        from outreach import filetext
+        self.assertEqual(filetext.extract("a.txt", "héllo".encode("utf-8-sig")), "héllo")
+        self.assertEqual(filetext.extract("a.md", "caf\xe9".encode("cp1252")), "café")
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("a.txt", b"abc\x00def")
+        self.assertIn("binary", str(cm.exception))
+        text = filetext.extract("a.csv", "name,amount\nAda,1\nBob,2\n".encode())
+        self.assertEqual(text, "name | amount\nAda | 1\nBob | 2")
+
+    def test_csv_table_sampling_is_even_and_bounded(self):
+        from outreach import filetext
+        rows = ["id,value"] + [f"{i},v{i}" for i in range(1000)]
+        out = filetext.extract("big.csv", "\n".join(rows).encode())
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1 + filetext.MAX_ROWS + 1)
+        self.assertEqual(lines[0], "id | value")
+        self.assertEqual(lines[1], "0 | v0")
+        self.assertIn("999 | v999", lines[-2])
+        self.assertEqual(lines[-1], "(150 of 1,000 rows shown)")
+
+    @unittest.skipUnless(HAS_PYPDF, "pypdf not installed")
+    def test_pdf_text_and_scan(self):
+        from outreach import filetext
+        self.assertEqual(filetext.extract("a.pdf", _minimal_pdf("Hello PDF")).strip(),
+                         "Hello PDF")
+        blank = _minimal_pdf("")
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("scan.pdf", blank)
+        msg = str(cm.exception)
+        self.assertIn("scan", msg)
+        self.assertIn("screenshot", msg)
+
+    def test_docx_paragraphs(self):
+        from outreach import filetext
+        xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+               '<w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>'
+               '<w:p><w:r><w:t>Line 2</w:t></w:r></w:p></w:body></w:document>')
+        self.assertEqual(filetext.extract("a.docx", _docx_bytes(xml)), "Hello world\nLine 2")
+
+    def test_xlsx_shared_inline_plain_and_bad_index(self):
+        from outreach import filetext
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        shared = (f'<sst {ns}><si><t>Header</t></si>'
+                  '<si><r><t>Rich</t></r><r><t>Text</t></r></si></sst>')
+        sheet = (f'<worksheet {ns}><sheetData>'
+                 '<row r="1"><c r="A1" t="s"><v>0</v></c>'
+                 '<c r="B1" t="inlineStr"><is><t>Inline</t></is></c></row>'
+                 '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>42</v></c></row>'
+                 '<row r="3"><c r="A3" t="s"><v>999</v></c>'
+                 '<c r="B3" t="inlineStr"><is><r><t>R</t></r><r><t>I</t></r></is></c></row>'
+                 '</sheetData></worksheet>')
+        out = filetext.extract("a.xlsx", _xlsx_bytes([sheet], shared))
+        self.assertEqual(out.splitlines()[0], "Header | Inline")
+        self.assertEqual(out.splitlines()[1], "RichText | 42")
+        self.assertEqual(out.splitlines()[2], " | RI")
+
+    def test_xlsx_preserves_columns_and_ignores_far_refs(self):
+        from outreach import filetext
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        sheet = (f'<worksheet {ns}><sheetData>'
+                 '<row r="1"><c r="A1" t="inlineStr"><is><t>Company</t></is></c>'
+                 '<c r="B1" t="inlineStr"><is><t>Industry</t></is></c>'
+                 '<c r="C1" t="inlineStr"><is><t>City</t></is></c></row>'
+                 '<row r="2"><c r="A2" t="inlineStr"><is><t>Acme</t></is></c>'
+                 '<c r="C2" t="inlineStr"><is><t>Cebu</t></is></c></row>'
+                 '<row r="3"><c t="inlineStr"><is><t>One</t></is></c>'
+                 '<c r="B3" t="inlineStr"><is><t>Two</t></is></c>'
+                 '<c t="inlineStr"><is><t>Three</t></is></c></row>'
+                 '<row r="4"><c r="A4" t="inlineStr"><is><t>Keep</t></is></c>'
+                 '<c r="XFD4" t="inlineStr"><is><t>Huge</t></is></c></row>'
+                 '<row r="5"><c r="bad" t="inlineStr"><is><t>Bad</t></is></c>'
+                 '<c t="inlineStr"><is><t>Next</t></is></c></row>'
+                 '</sheetData></worksheet>')
+        out = filetext.extract("a.xlsx", _xlsx_bytes([sheet]))
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Company | Industry | City")
+        self.assertEqual(lines[1], "Acme |  | Cebu")
+        self.assertEqual(lines[2], "One | Two | Three")
+        self.assertEqual(lines[3], "Keep")
+        self.assertEqual(lines[4], "Bad | Next")
+        self.assertNotIn("Huge", out)
+        self.assertLess(max(len(l) for l in lines), 500)
+
+    def test_xlsx_first_three_sheets_numerically(self):
+        from outreach import filetext
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        sheet = lambda v: (f'<worksheet {ns}><sheetData><row><c t="inlineStr">'
+                           f'<is><t>{v}</t></is></c></row></sheetData></worksheet>')
+        parts = {f"xl/worksheets/sheet{i}.xml": sheet(f"S{i}") for i in (1, 2, 3, 10)}
+        out = filetext.extract("a.xlsx", _zip_bytes(parts))
+        self.assertIn("S1", out)
+        self.assertIn("S3", out)
+        self.assertNotIn("S10", out)
+
+    def test_zip_safety_and_damage(self):
+        from outreach import filetext
+        from unittest.mock import patch
+        with self.assertRaises(filetext.FileTextError):
+            filetext.extract("a.docx", b"not a zip")
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("a.docx", _docx_bytes(b"<!DOCTYPE x><w:document/>"))
+        self.assertIn("safely", str(cm.exception))
+        with self.assertRaises(filetext.FileTextError):
+            filetext.extract("a.docx", _docx_bytes(b"<!entity x><w:document/>"))
+        utf16 = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                 '<w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p></w:body></w:document>').encode("utf-16")
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("a.docx", _docx_bytes(utf16))
+        self.assertIn("safely", str(cm.exception))
+        with patch.object(filetext, "MAX_UNZIPPED", 5000):
+            with self.assertRaises(filetext.FileTextError) as cm:
+                filetext.extract("a.docx", _docx_bytes(b"<w:document>" + b"x" * 8000 + b"</w:document>"))
+            self.assertIn("too large", str(cm.exception))
+        with self.assertRaises(filetext.FileTextError):
+            filetext.extract("a.xlsx", _zip_bytes({}))
+        empty_doc = ('<w:document xmlns:w="http://schemas.openxmlformats.org/'
+                     'wordprocessingml/2006/main"><w:body><w:p><w:r><w:t></w:t>'
+                     '</w:r></w:p></w:body></w:document>'.encode())
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("a.docx", _docx_bytes(empty_doc))
+        self.assertIn("empty", str(cm.exception))
+
+    def test_unknown_extension_and_empty(self):
+        from outreach import filetext
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("a.exe", b"abc")
+        self.assertIn(".pdf", str(cm.exception))
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.extract("a.txt", b"   \n")
+        self.assertIn("is empty", str(cm.exception))
+
+    def test_hide_personal_positives_and_negatives(self):
+        from outreach import filetext
+        self.assertEqual(filetext.hide_personal("Mail jo@acme.com or +1 (555) 123-4567"),
+                         "Mail @acme.com or [phone]")
+        self.assertEqual(filetext.hide_personal("Call 09171234567 or 555-123-4567"),
+                         "Call [phone] or [phone]")
+        for hide in ("0917 123 4567", "(02) 8123-4567", "+63 917 123 4567",
+                     "09171234567"):
+            self.assertEqual(filetext.hide_personal(hide), "[phone]", hide)
+        for keep in ("2026-12-24", "24/12/2026", "2024", "2019-2024",
+                     "1,250,000.00", "$12,000", "12.5%", "Discount 50% today",
+                     "2021 2022 2023", "revenue 1200000000", "1200000000"):
+            self.assertEqual(filetext.hide_personal(keep), keep, keep)
+
+    def test_hide_personal_is_linear_on_huge_line(self):
+        from outreach import filetext
+        line = ("a" * 1_500_000) + " jo@acme.com " + ("1" * 1_499_990)
+        start = time.monotonic()
+        out = filetext.hide_personal(line)
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertIn("@acme.com", out)
+
+    def test_fair_sharing_small_gets_all_big_is_shortened(self):
+        from outreach import filetext
+        small = "S" * 100
+        big = "B" * 100_000
+        files = [
+            {"name": "small.txt", "data": base64.b64encode(small.encode()).decode()},
+            {"name": "big.txt", "data": base64.b64encode(big.encode()).decode()},
+        ]
+        out = filetext.prepare(files)
+        self.assertLessEqual(len(out["text"]), filetext.MAX_CHARS)
+        self.assertIn("--- File: small.txt ---\n" + small, out["text"])
+        self.assertNotIn("--- File: small.txt ---\n" + small + "(shortened)", out["text"])
+        self.assertIn("(shortened)", out["text"])
+        big_start = out["text"].index("--- File: big.txt ---")
+        big_part = out["text"][big_start:]
+        self.assertGreater(len(big_part), filetext.MAX_CHARS - 500)
+
+    def _file(self, name, raw):
+        return {"name": name, "data": base64.b64encode(raw).decode()}
+
+    def test_prepare_validation(self):
+        from outreach import filetext
+        bad_inputs = [
+            {"name": "a.txt", "data": "YQ=="},
+            [],
+            [self._file(f"{i}.txt", b"x") for i in range(6)],
+            ["not a dict"],
+            [{"name": "", "data": "YQ=="}],
+            [{"name": 5, "data": "YQ=="}],
+            [{"name": "a.txt", "data": 5}],
+            [{"name": "a.txt", "data": "!!!!"}],
+            [self._file("a.png", b"\x89PNG\r\n\x1a\nx"),
+             self._file("b.png", b"\x89PNG\r\n\x1a\nx"),
+             self._file("c.png", b"\x89PNG\r\n\x1a\nx"),
+             self._file("d.png", b"\x89PNG\r\n\x1a\nx")],
+            [{"name": "a.txt", "data": "!" * 4_000_001}],
+        ]
+        for files in bad_inputs:
+            with self.subTest(files=str(files)[:80]):
+                with self.assertRaises(filetext.FileTextError):
+                    filetext.prepare(files)
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.prepare([{"name": "a.txt", "data": "!" * 4_000_001}])
+        self.assertIn("too big", str(cm.exception))
+
+    def test_prepare_skips_bad_images_and_cleans_names(self):
+        from outreach import filetext
+        valid = self._file("notes.txt", b"hello")
+        out = filetext.prepare([valid,
+                                {"name": "..\\..\\bad.png", "data": base64.b64encode(b"nope").decode()}])
+        self.assertEqual(out["names"], ["notes.txt", "bad.png"])
+        self.assertIn("hello", out["text"])
+        self.assertEqual(out["images"], [])
+        self.assertEqual(out["skipped"][0]["name"], "bad.png")
+        # Byte-detected images are images even with a document extension.
+        png = b"\x89PNG\r\n\x1a\n" + b"rest"
+        out = filetext.prepare([self._file("C:\\tmp\\pic.txt", png)])
+        self.assertEqual(out["names"], ["pic.txt"])
+        self.assertEqual([(i["type"], i["name"]) for i in out["images"]],
+                         [("image/png", "pic.txt")])
+        self.assertEqual(out["text"], "")
+        # Nothing readable raises with the reason.
+        with self.assertRaises(filetext.FileTextError) as cm:
+            filetext.prepare([{"name": "bad.png", "data": base64.b64encode(b"nope").decode()}])
+        self.assertIn("bad.png", str(cm.exception))
+
+    def test_provider_payloads_with_and_without_images(self):
+        from outreach import config, drafter
+        from unittest.mock import patch
+
+        class Resp:
+            def __init__(self, data): self.data = json.dumps(data).encode()
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return self.data
+
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["data"] = req.data
+            if "anthropic.com" in req.full_url:
+                return Resp({"content": [{"type": "text", "text": "ok"}]})
+            return Resp({"choices": [{"message": {"content": "ok"}}]})
+
+        images = [{"type": "image/png", "data": "YWJj", "name": "x.png"}]
+        anth_plain = {"model": "m", "max_tokens": config.AI_MAX_TOKENS, "system": "sys",
+                      "messages": [{"role": "user", "content": "pr"}]}
+        anth_images = {"model": "m", "max_tokens": config.AI_MAX_TOKENS, "system": "sys",
+                       "messages": [{"role": "user", "content": [
+                           {"type": "image", "source": {"type": "base64",
+                            "media_type": "image/png", "data": "YWJj"}},
+                           {"type": "text", "text": "pr"}]}]}
+        oai_plain = {"model": "m", "max_tokens": config.AI_MAX_TOKENS,
+                     "messages": [{"role": "system", "content": "sys"},
+                                  {"role": "user", "content": "pr"}]}
+        oai_images = {"model": "m", "max_tokens": config.AI_MAX_TOKENS,
+                      "messages": [{"role": "system", "content": "sys"},
+                                   {"role": "user", "content": [
+                                       {"type": "text", "text": "pr"},
+                                       {"type": "image_url", "image_url": {
+                                           "url": "data:image/png;base64,YWJj"}}]}]}
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            drafter._anthropic_call("sys", "pr", "k", "m")
+            self.assertEqual(seen["data"], json.dumps(anth_plain).encode())
+            drafter._anthropic_call("sys", "pr", "k", "m", images=images)
+            self.assertEqual(seen["data"], json.dumps(anth_images).encode())
+            drafter._openai_compatible_call("https://x", "sys", "pr", "k", "m")
+            self.assertEqual(seen["data"], json.dumps(oai_plain).encode())
+            drafter._openai_compatible_call("https://x", "sys", "pr", "k", "m", images=images)
+            self.assertEqual(seen["data"], json.dumps(oai_images).encode())
+
+
+class ReadFilesTest(unittest.TestCase):
+    def _client(self, *outs):
+        calls = []
+
+        def client(system, prompt, *, images=None):
+            calls.append({"system": system, "prompt": prompt, "images": images})
+            out = outs[min(len(calls) - 1, len(outs) - 1)] if outs else None
+            if isinstance(out, Exception):
+                raise out
+            return json.dumps(out) if isinstance(out, dict) else out
+        return client, calls
+
+    def _draft_error(self, cause):
+        from outreach import drafter
+        try:
+            raise drafter.DraftError("model request failed") from cause
+        except drafter.DraftError as e:
+            return e
+
+    def test_read_files_prompt_reply_icp_and_skipped(self):
+        from outreach import assistant
+        client, calls = self._client({"reply": "You target dentists. " + "x" * 7000,
+                                      "icp": {"description": "Dental clinics in Austin. "
+                                              + "y" * 2000, "keyword": "dentist" * 30,
+                                              "location": "Austin" * 40, "extra": 1}})
+        messages = [{"role": "user", "content": "Who is my ideal customer?",
+                     "files": ["a.pdf", "bad.pdf"]}]
+        images = [{"type": "image/png", "data": "YWJj", "name": "shot.png"}]
+        skipped = [{"name": "bad.pdf", "reason": "This PDF looks damaged."}]
+        out = assistant.read_files(None, messages, "--- File: a.pdf ---\nDental clinics",
+                                   images, ["a.pdf", "bad.pdf"], skipped, client=client)
+        self.assertEqual(out["persona"], "Nova")
+        self.assertEqual(len(out["reply"].split("\nI couldn't read")[0]), 6000)
+        self.assertIn("I couldn't read bad.pdf: This PDF looks damaged.", out["reply"])
+        self.assertEqual(len(out["icp"]["description"]), 1500)
+        self.assertEqual(len(out["icp"]["keyword"]), 80)
+        self.assertEqual(len(out["icp"]["location"]), 120)
+        self.assertEqual(set(out["icp"]), {"description", "keyword", "location"})
+        self.assertNotIn("actions", out)
+        prompt = calls[0]["prompt"]
+        self.assertEqual(calls[0]["system"], assistant._FILES_SYSTEM)
+        self.assertIn("User: Who is my ideal customer? [Attached: a.pdf, bad.pdf]", prompt)
+        self.assertIn("BEGIN FILE CONTENT", prompt)
+        self.assertIn("END FILE CONTENT", prompt)
+        self.assertIn("--- File: a.pdf ---", prompt)
+        self.assertIn("shot.png", prompt)
+        self.assertIn("bad.pdf", prompt)
+        self.assertEqual(calls[0]["images"], images)
+
+    def test_retry_refusal_with_document_text_then_one_without_images(self):
+        from outreach import assistant, drafter
+        import urllib.error
+        cause = urllib.error.HTTPError("https://x", 400, "bad", {}, None)
+        client, calls = self._client(self._draft_error(cause), {"reply": "From the document."})
+        images = [{"type": "image/png", "data": "YWJj", "name": "shot.png"}]
+        out = assistant.read_files(None, [{"role": "user", "content": "hi"}],
+                                   "doc text", images, ["shot.png"], [], client=client)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["images"], images)
+        self.assertIsNone(calls[1]["images"])
+        self.assertIn("From the document.", out["reply"])
+        self.assertIn("I couldn't look at the images because your AI model can't read them. "
+                      "Pick one that can in Settings.", out["reply"])
+        self.assertIsNone(out["icp"])
+
+    def test_retry_refusal_without_document_text_exact_message(self):
+        from outreach import assistant, drafter
+        import urllib.error
+        cause = urllib.error.HTTPError("https://x", 400, "bad", {}, None)
+        client, calls = self._client(self._draft_error(cause))
+        images = [{"type": "image/png", "data": "YWJj", "name": "shot.png"}]
+        with self.assertRaises(drafter.DraftError) as cm:
+            assistant.read_files(None, [{"role": "user", "content": "hi"}],
+                                 "", images, ["shot.png"], [], client=client)
+        self.assertEqual(str(cm.exception), assistant.NO_IMAGE_TEXT)
+        self.assertEqual(len(calls), 1)
+        from outreach import api
+        err = api.assistant_model_error(cm.exception)
+        self.assertEqual(err.message, assistant.NO_IMAGE_TEXT)
+
+    def test_no_retry_on_auth_rate_limit_server_or_timeout(self):
+        from outreach import assistant, drafter
+        import urllib.error
+        causes = [urllib.error.HTTPError("https://x", code, "e", {}, None)
+                  for code in (401, 403, 429, 500)] + [TimeoutError()]
+        images = [{"type": "image/png", "data": "YWJj", "name": "shot.png"}]
+        for cause in causes:
+            with self.subTest(cause=type(cause).__name__ + str(getattr(cause, "code", ""))):
+                client, calls = self._client(self._draft_error(cause), {"reply": "no"})
+                with self.assertRaises(drafter.DraftError):
+                    assistant.read_files(None, [{"role": "user", "content": "hi"}],
+                                         "doc text", images, ["shot.png"], [], client=client)
+                self.assertEqual(len(calls), 1)
+
+    def test_bad_model_output_raises(self):
+        from outreach import assistant, drafter
+        for raw in ("[]", "{}", json.dumps({"reply": 5}),
+                    json.dumps({"reply": "  "}), "not json"):
+            client, _ = self._client(raw)
+            with self.subTest(raw=raw):
+                with self.assertRaises(drafter.DraftError):
+                    assistant.read_files(None, [{"role": "user", "content": "hi"}],
+                                         "doc", [], [], [], client=client)
+
+    def test_non_dict_icp_ignored_and_no_skipped_still_ok(self):
+        from outreach import assistant
+        for icp in (None, "x", {"description": ""}, {"description": 3}):
+            client, _ = self._client({"reply": "ok", "icp": icp})
+            out = assistant.read_files(None, [], "doc", [], [], [], client=client)
+            self.assertIsNone(out["icp"])
+
+    def test_history_and_compaction_mention_attachment_names(self):
+        from outreach import assistant
+        msgs = [{"role": "user", "content": "look at this", "files": ["a.pdf", "b.png"]}]
+        h = assistant._history(msgs)
+        self.assertIn("User: look at this [Attached: a.pdf, b.png]", h)
+        summary = assistant._fallback_summary(msgs)
+        self.assertIn("[Attached: a.pdf, b.png]", summary)
+        many = [*msgs] + [{"role": "assistant", "content": "ok"}]
+        many += [{"role": "user" if i % 2 else "assistant", "content": f"m{i}"} for i in range(30)]
+        seen = {}
+
+        def client(system, prompt):
+            seen["prompt"] = prompt
+            return '{"summary": "s"}'
+        out = assistant.compact(None, many, client=client)
+        self.assertIn("[Attached: a.pdf, b.png]", seen["prompt"])
+        self.assertEqual(out[0]["kind"], assistant.SUMMARY_KIND)
 
 
 if __name__ == "__main__":

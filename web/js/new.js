@@ -3124,6 +3124,14 @@ NV.prospect = async (el) => {
         <span class="w-faint">Big areas can be slow — narrow the location if it times out.</span></div>
     </div></div>
     <div id="pr_out"></div>`);
+  if (window.NOVA_ICP) {
+    const icp = window.NOVA_ICP;
+    window.NOVA_ICP = null;
+    const desc = $("#pr_desc");
+    if (desc && typeof icp.description === "string") desc.value = icp.description;
+    if ($("#pr_kw") && typeof icp.keyword === "string") $("#pr_kw").value = icp.keyword;
+    if ($("#pr_loc") && typeof icp.location === "string") $("#pr_loc").value = icp.location;
+  }
   const out = $("#pr_out");
   let currentCands = [];
   const describe = () => ($("#pr_desc") && $("#pr_desc").value.trim()) || "";

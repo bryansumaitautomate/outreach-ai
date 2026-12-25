@@ -157,6 +157,13 @@ class DraftError(RuntimeError):
     message; nothing is saved."""
 
 
+def refused_input(e: Exception) -> bool:
+    """True when the provider refused the request's content (e.g. images)."""
+    cause = getattr(e, "__cause__", None)
+    return (isinstance(cause, urllib.error.HTTPError)
+            and cause.code in (400, 404, 413, 415, 422))
+
+
 # -- Per-member key storage (bring-your-own-key) ---------------------------
 
 def _activate(conn, owner, profile):
@@ -346,9 +353,11 @@ def _tracked_client(conn, key, model, provider):
     owner = models.current_actor()
     client = _make_client(key, model, provider)
 
-    def call(system, prompt):
+    def call(system, prompt, *, images=None):
         try:
-            return client(system, prompt)
+            if not images:
+                return client(system, prompt)
+            return client(system, prompt, images=images)
         finally:
             # Includes failed attempts, but never estimate tokens or log prompts.
             usage = getattr(client, "usage", None)
@@ -376,24 +385,43 @@ def _make_client(api_key: str, model: str | None, provider: str = "anthropic"):
     provider = _norm_provider(provider)
     model = model or _default_model(provider)
 
-    def client(system: str, prompt: str) -> str:
+    def client(system: str, prompt: str, *, images=None) -> str:
         client.usage = {}
         spec = _OPENAI_COMPAT.get(provider)
         if spec is not None:
-            return _openai_compatible_call(spec[0], system, prompt, api_key, model, client.usage)
-        return _anthropic_call(system, prompt, api_key, model, client.usage)
+            if not images:
+                return _openai_compatible_call(spec[0], system, prompt, api_key, model, client.usage)
+            return _openai_compatible_call(spec[0], system, prompt, api_key, model,
+                                           client.usage, images=images)
+        if not images:
+            return _anthropic_call(system, prompt, api_key, model, client.usage)
+        return _anthropic_call(system, prompt, api_key, model, client.usage, images=images)
     return client
 
 
+def _image_content(images):
+    return [{"type": "image",
+             "source": {"type": "base64", "media_type": img["type"],
+                        "data": img["data"]}} for img in images]
+
+
+def _openai_user_content(prompt: str, images):
+    return ([{"type": "text", "text": prompt}] +
+            [{"type": "image_url",
+              "image_url": {"url": f"data:{img['type']};base64,{img['data']}"}}
+             for img in images])
+
+
 def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
-                            model: str, usage=None) -> str:
+                            model: str, usage=None, *, images=None) -> str:
     """POST to an OpenAI-compatible chat/completions endpoint (OpenRouter and
     friends) via stdlib urllib. Returns the assistant's text."""
+    user_content = _openai_user_content(prompt, images) if images else prompt
     payload = json.dumps({
         "model": model,
         "max_tokens": config.AI_MAX_TOKENS,
         "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": prompt}],
+                     {"role": "user", "content": user_content}],
     }).encode("utf-8")
     req = urllib.request.Request(
         url, data=payload, method="POST",
@@ -422,14 +450,17 @@ def _openai_compatible_call(url: str, system: str, prompt: str, api_key: str,
     return text
 
 
-def _anthropic_call(system: str, prompt: str, api_key: str, model: str, usage=None) -> str:
+def _anthropic_call(system: str, prompt: str, api_key: str, model: str, usage=None,
+                    *, images=None) -> str:
     """POST to the Anthropic Messages API via stdlib urllib, using the given
     key + model. Returns the assistant's text. Raises DraftError on failure."""
+    user_content = (([*_image_content(images), {"type": "text", "text": prompt}])
+                    if images else prompt)
     payload = json.dumps({
         "model": model,
         "max_tokens": config.AI_MAX_TOKENS,
         "system": system,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": user_content}],
     }).encode("utf-8")
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages", data=payload, method="POST",
@@ -500,7 +531,7 @@ def _extract_json(text: str):
         raise DraftError("could not parse the model output as JSON")
 
 
-def complete_json(conn, system: str, prompt: str, client=None):
+def complete_json(conn, system: str, prompt: str, client=None, *, images=None):
     """Call the acting member's model and parse the reply as JSON. Used for
     AI helpers beyond email drafting (e.g. prospect planning). ``client`` is
     injectable for tests; otherwise built from the member's own stored key.
@@ -510,7 +541,8 @@ def complete_json(conn, system: str, prompt: str, client=None):
         if not key:
             raise DraftError("add your AI key in Settings to use this")
         client = _tracked_client(conn, key, model, provider)
-    return _extract_json(client(system, prompt))
+    text = client(system, prompt) if not images else client(system, prompt, images=images)
+    return _extract_json(text)
 
 
 def draft_fields(contact: dict, company: dict, campaign: dict, step: int = 1,

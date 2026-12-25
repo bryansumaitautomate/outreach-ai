@@ -1,5 +1,6 @@
 """Nova's safeguards: chat turns that can be retried without acting twice, and
 approvals that only the member can give. Models and mail are always fakes."""
+import base64
 import json
 import sqlite3
 import threading
@@ -38,8 +39,9 @@ class NovaTestBase(ServerTestBase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _answer(self, conn, system, prompt, client=None):
+    def _answer(self, conn, system, prompt, client=None, *, images=None):
         self.prompt = prompt
+        self.images = images
         if isinstance(self.model, Exception):
             raise self.model
         return self.model(prompt) if callable(self.model) else self.model
@@ -823,6 +825,160 @@ class NovaUpgradeTest(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT revision,turn_id FROM nova_threads").fetchone(),
                          (0, None))
         conn.close()
+
+
+class NovaFilesTurnTest(NovaTestBase):
+    def item(self, name, raw):
+        return {"name": name, "data": base64.b64encode(raw).decode()}
+
+    def file_body(self, items, text=None, **extra):
+        body = {"workspace": ME, "files": items}
+        if text is not None:
+            body["text"] = text
+        body.update(extra)
+        return body
+
+    def test_files_turn_reply_and_icp_action(self):
+        raw = (b"Customer: dental clinics in Austin, Texas. "
+               b"Reach jo@acme.com or 555-123-4567.")
+        self.model = {"reply": "These are dental clinics.",
+                      "icp": {"description": "Dental clinics in Austin.",
+                              "keyword": "dentist", "location": "Austin"}}
+        status, chat, _, _ = self.post(
+            PATH, self.file_body([self.item("notes.txt", raw)],
+                                 text="Who should I target?"))
+        self.assertEqual(status, 200, chat)
+        user, reply = chat["messages"][-2], chat["messages"][-1]
+        self.assertEqual((user["role"], user["content"], user["files"]),
+                         ("user", "Who should I target?", ["notes.txt"]))
+        self.assertEqual(reply["icp"], {"description": "Dental clinics in Austin.",
+                                        "keyword": "dentist", "location": "Austin"})
+        self.assertEqual(reply["actions"], [{
+            "type": "navigate", "href": "#/prospect",
+            "label": "Find prospects like this"}])
+        self.assertIn("BEGIN FILE CONTENT", self.prompt)
+        self.assertIn("Customer: dental clinics in Austin", self.prompt)
+        self.assertNotIn("jo@acme.com", self.prompt)
+        self.assertNotIn("555-123-4567", self.prompt)
+
+    def test_empty_text_with_files_gets_default_message(self):
+        self.model = {"reply": "Read it."}
+        status, chat, _, _ = self.post(
+            PATH, self.file_body([self.item("notes.txt", b"hello")]))
+        self.assertEqual(status, 200, chat)
+        self.assertEqual(chat["messages"][0]["content"],
+                         "Analyze these files and work out my ideal customer.")
+
+    def test_actions_from_model_are_never_run_on_a_files_turn(self):
+        contact = self.post("/api/contacts", {"first_name": "Ann", "email": "ann@x.io"})[1]["id"]
+        self.model = {"reply": "I deleted Ann.", "actions": [
+            {"type": "delete_contact", "contact_id": contact}]}
+        status, chat, _, _ = self.post(
+            PATH, self.file_body([self.item("notes.txt", b"hello")], text="do it"))
+        self.assertEqual(status, 200, chat)
+        self.assertIn("Nothing was changed by this message.",
+                      chat["messages"][-1]["content"])
+        self.assertEqual(self.get(f"/api/contacts/{contact}")[0], 200)
+        self.assertNotIn("results", chat["messages"][-1])
+
+    def test_file_names_stored_but_contents_never_written_anywhere(self):
+        marker = "TOPSECRETMARKER42"
+        raw = (marker + "\n").encode() * 20
+        b64 = base64.b64encode(raw).decode()
+        self.model = {"reply": "I read it."}
+        status, chat, _, _ = self.post(
+            PATH, self.file_body([self.item("notes.txt", raw)], text="read"))
+        self.assertEqual(status, 200, chat)
+        self.assertEqual(chat["messages"][0]["files"], ["notes.txt"])
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if isinstance(conn, sqlite3.Connection):
+                tables = [r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+            else:
+                tables = [r[0] for r in conn.execute(
+                    "SELECT table_name AS name FROM information_schema.tables "
+                    "WHERE table_schema = current_schema()")]
+            dump = []
+            for t in tables:
+                for row in conn.execute(f'SELECT * FROM "{t}"'):
+                    dump.append(str(tuple(row)))
+        finally:
+            conn.close()
+        blob = "\n".join(dump)
+        self.assertNotIn(marker, blob)
+        self.assertNotIn(b64, blob)
+        self.assertNotIn(marker, json.dumps(chat))
+
+    def test_same_request_id_returns_first_answer_with_one_model_call(self):
+        calls = []
+
+        def answer(prompt):
+            calls.append(prompt)
+            return {"reply": "Only once."}
+        self.model = answer
+        body = self.file_body([self.item("notes.txt", b"hello")], text="read",
+                              request_id="files-once-123")
+        status1, chat1, _, _ = self.post(PATH, body)
+        status2, chat2, _, _ = self.post(PATH, body)
+        self.assertEqual((status1, status2), (200, 200))
+        self.assertEqual(chat1, chat2)
+        self.assertEqual(len(calls), 1)
+
+    def test_stale_revision_conflict_changes_nothing(self):
+        chat = self.ok("hello")
+        calls = []
+        self.model = lambda prompt: (calls.append(prompt), {"reply": "new"})[1]
+        status, body, _, _ = self.post(f"{PATH}/{chat['id']}", self.file_body(
+            [self.item("notes.txt", b"hello")], text="look", revision=0))
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body.get("code"), "conflict")
+        self.assertEqual(calls, [])
+        self.assertEqual(len(self.get(f"{PATH}/{chat['id']}")[1]["messages"]), 2)
+
+    def test_bad_files_refused_400_with_no_turn_or_chat_left(self):
+        before = sqlite3.connect(self.db_path).execute(
+            "SELECT COUNT(*) FROM nova_turns").fetchone()[0]
+        status, body, _, _ = self.post(PATH, {
+            "workspace": ME, "text": "hi",
+            "files": [{"name": "evil.exe", "data": base64.b64encode(b"x").decode()}]})
+        self.assertEqual(status, 400, body)
+        self.assertIn("error", body)
+        self.assertEqual(self.get(PATH)[1]["threads"], [])
+        conn = sqlite3.connect(self.db_path)
+        try:
+            after = conn.execute("SELECT COUNT(*) FROM nova_turns").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(after, before)
+
+    def test_files_with_a_decision_refused_400(self):
+        chat = self.ok("hello")
+        calls = []
+        self.model = lambda prompt: (calls.append(prompt), {"reply": "x"})[1]
+        status, body, _, _ = self.post(f"{PATH}/{chat['id']}", self.file_body(
+            [self.item("notes.txt", b"hello")], text="", revision=chat["revision"],
+            proposal=1, decision="approve"))
+        self.assertEqual(status, 400, body)
+        self.assertEqual(calls, [])
+
+    def test_no_ai_key_refused_for_files(self):
+        with patch("outreach.drafter.is_enabled", return_value=False):
+            status, body, _, _ = self.post(
+                PATH, self.file_body([self.item("notes.txt", b"hello")], text="hi"))
+        self.assertEqual(status, 400, body)
+        self.assertIn("AI key", body["error"])
+        self.assertEqual(self.get(PATH)[1]["threads"], [])
+
+    def test_later_turn_sees_attached_names_in_prompt(self):
+        self.model = {"reply": "It is about dental clinics."}
+        status, first, _, _ = self.post(
+            PATH, self.file_body([self.item("notes.txt", b"dental clinics")],
+                                 text="Look at this doc"))
+        self.assertEqual(status, 200, first)
+        self.model = {"reply": "ok"}
+        self.ok("What else?", chat=first)
+        self.assertIn("User: Look at this doc [Attached: notes.txt]", self.prompt)
 
 
 class ModelCallTest(unittest.TestCase):

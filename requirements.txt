@@ -19,3 +19,8 @@ cryptography
 # health (SPF/DMARC/MX lookups) — outreach/dns_checks.py. Without it those
 # checks fall back to syntax-only / guidance-only; nothing else is affected.
 dnspython
+#
+# pypdf: ONLY for reading PDF attachments in Nova (outreach/filetext.py).
+# Without it, PDF attachments are refused with a clear message (try a Word,
+# text or image file instead); nothing else is affected.
+pypdf

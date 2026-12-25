@@ -393,6 +393,30 @@ class BodyLimitTest(ServerTestBase):
         status, body, _, _ = self.post("/api/companies", big)
         self.assertEqual(status, 413)
 
+    def test_two_mb_threads_body_accepted_signed_in(self):
+        body = {"workspace": "member@example.com", "text": "show my memories",
+                "padding": "x" * 2_000_000}
+        self.assertGreater(len(json.dumps(body).encode()), 1_048_576)
+        status, out, _, _ = self.post("/api/assistant/threads", body)
+        self.assertEqual(status, 200, out)
+        self.assertIn("memories", json.dumps(out).lower())
+
+    def test_two_mb_threads_body_refused_413_signed_out(self):
+        self.cookie = None
+        body = {"workspace": "member@example.com", "text": "hi",
+                "padding": "x" * 2_000_000}
+        status, out, _, _ = self.post("/api/assistant/threads", body)
+        self.assertEqual(status, 413, out)
+        self.assertIn("1024 KiB", out["error"])
+        self.assertEqual(self.get("/api/meta")[0], 200)
+
+    def test_two_mb_body_refused_413_on_other_route(self):
+        body = {"name": "x" * 2_000_000}
+        status, out, _, _ = self.post("/api/companies", body)
+        self.assertEqual(status, 413, out)
+        self.assertIn("1024 KiB", out["error"])
+        self.assertEqual(self.get("/api/lists")[0], 200)
+
     def test_wrong_content_type_415(self):
         status, _, _, _ = self.request(
             "POST", "/api/companies", body=b"name=Nope",

@@ -23,7 +23,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from . import api, config, db as dbmod, models, scheduler, timezones
+from . import api, config, db as dbmod, filetext, models, scheduler, timezones
 from .api import ApiError
 
 LEASE = 180             # seconds without progress before a turn counts as cut off
@@ -227,9 +227,26 @@ def _post(conn, scope, thread_id, body):
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", request_id):
         raise ApiError(400, "Invalid request id")
     decision = body.get("decision")
+    raw_files = body.get("files")
+    if decision is not None and raw_files is not None:
+        raise ApiError(400, "Attachments can't be sent with a decision.")
     if decision is None:
-        text = api.req_str(body, "text", max_key="nova_text")
-        shown = api.memory_label(text) or text      # note contents stay out of history
+        if raw_files is not None:
+            text_val = body.get("text")
+            if text_val is None:
+                text_val = ""
+            if not isinstance(text_val, str):
+                raise ApiError(400, "'text' must be a string")
+            cap = api.LIMITS["nova_text"]
+            if len(text_val) > cap:
+                raise ApiError(400, f"'text' exceeds {cap} characters")
+            text = text_val.strip()
+            if not text:
+                text = "Analyze these files and work out my ideal customer."
+            shown = api.memory_label(text) or text
+        else:
+            text = api.req_str(body, "text", max_key="nova_text")
+            shown = api.memory_label(text) or text      # note contents stay out of history
     elif decision in ("approve", "cancel", "refresh") and thread_id \
             and type(body.get("proposal")) is int:
         text = shown = ""
@@ -243,6 +260,13 @@ def _post(conn, scope, thread_id, body):
         raise ApiError(409, "Nova is still working on that message.", "in_progress")
     if turn and turn["status"] == "done":           # a retry of finished work
         return _view(conn, scope, _thread(conn, scope, turn["thread_id"]))
+
+    prepared = None
+    if raw_files is not None:
+        try:
+            prepared = filetext.prepare(raw_files)
+        except filetext.FileTextError as e:
+            raise ApiError(400, str(e)) from None
 
     row = None
     if thread_id is not None:
@@ -293,7 +317,7 @@ def _post(conn, scope, thread_id, body):
     try:
         messages = json.loads(row["messages"]) if row else []
         extra = _take_turn(conn, scope, thread_id, turn_id, messages, text, shown,
-                           body, outcomes)
+                           body, outcomes, files=prepared)
     except _Lost:
         raise ApiError(409, "This took too long and was closed. Reopen the chat to see "
                             "what was done.", "conflict")
@@ -322,7 +346,8 @@ def _post(conn, scope, thread_id, body):
     return out
 
 
-def _take_turn(conn, scope, thread_id, turn_id, messages, text, shown, body, outcomes):
+def _take_turn(conn, scope, thread_id, turn_id, messages, text, shown, body, outcomes,
+               files=None):
     """Answer one claimed request and save it. Returns text to show only now."""
     from . import assistant, drafter
     began = time.monotonic()
@@ -338,29 +363,55 @@ def _take_turn(conn, scope, thread_id, turn_id, messages, text, shown, body, out
         if body["decision"] == "cancel":
             messages[-1]["settled"] = True      # the card already says so
     else:
-        memory = api.assistant_memory(conn, scope[0], "GET", {})
-        command = api._memory_command(conn, scope[0], text, memory, messages)
-        reply = command[1] if command else api._profile_command(conn, text)
-        messages.append({"role": "user", "content": shown})
-        nav, result = [], {"reply": reply}
-        with drafter.time_budget(TURN_BUDGET):
-            if not reply:
-                _, result = api.assistant_chat(conn, {}, {
-                    "messages": messages, "open_campaign_id": body.get("open_campaign_id")},
-                    memory=memory["notes"])
-                nav = run(result.get("actions") or [])
-            messages.append(_reply(result, outcomes, nav=nav))
-            if command and command[2]:
-                messages[-1]["memory_revision"] = memory["revision"]
-                lines = [f"{i}. {n}" for i, n in enumerate(memory["notes"], 1)]
-                extra = ("\n" + "\n".join(lines) + "\nSay “edit memory 1 to …” or “forget memory 1”."
-                         if lines else "\nNothing saved yet. Say “Remember that …” to add a note.")
-            # Fold a long chat's older turns into a summary. Without enough time
-            # left for the model, compact() writes a plain digest itself.
-            spent = time.monotonic() - began
-            with drafter.time_budget(max(0, TURN_BUDGET - spent)
-                                     if spent < TURN_BUDGET - COMPACT_RESERVE else 0):
-                messages = assistant.compact(conn, messages)
+        if files is not None:
+            if not drafter.is_enabled(conn):
+                raise ApiError(400, "add your AI key in AI setup to chat with the assistant")
+            names = list(files.get("names") or [])
+            messages.append({"role": "user", "content": shown, "files": names})
+            with drafter.time_budget(TURN_BUDGET):
+                try:
+                    result = assistant.read_files(
+                        conn, messages, files.get("text") or "",
+                        files.get("images") or [], names,
+                        files.get("skipped") or [])
+                except drafter.DraftError as e:
+                    print(f"[nova] model call failed: "
+                          f"{type(e.__cause__ or e).__name__}", flush=True)
+                    raise api.assistant_model_error(e)
+                msg = _reply(result, {}, nav=[])
+                if result.get("icp"):
+                    msg["icp"] = result["icp"]
+                    msg["actions"] = [{"type": "navigate", "href": "#/prospect",
+                                       "label": "Find prospects like this"}]
+                messages.append(msg)
+                spent = time.monotonic() - began
+                with drafter.time_budget(max(0, TURN_BUDGET - spent)
+                                         if spent < TURN_BUDGET - COMPACT_RESERVE else 0):
+                    messages = assistant.compact(conn, messages)
+        else:
+            memory = api.assistant_memory(conn, scope[0], "GET", {})
+            command = api._memory_command(conn, scope[0], text, memory, messages)
+            reply = command[1] if command else api._profile_command(conn, text)
+            messages.append({"role": "user", "content": shown})
+            nav, result = [], {"reply": reply}
+            with drafter.time_budget(TURN_BUDGET):
+                if not reply:
+                    _, result = api.assistant_chat(conn, {}, {
+                        "messages": messages, "open_campaign_id": body.get("open_campaign_id")},
+                        memory=memory["notes"])
+                    nav = run(result.get("actions") or [])
+                messages.append(_reply(result, outcomes, nav=nav))
+                if command and command[2]:
+                    messages[-1]["memory_revision"] = memory["revision"]
+                    lines = [f"{i}. {n}" for i, n in enumerate(memory["notes"], 1)]
+                    extra = ("\n" + "\n".join(lines) + "\nSay “edit memory 1 to …” or “forget memory 1”."
+                             if lines else "\nNothing saved yet. Say “Remember that …” to add a note.")
+                # Fold a long chat's older turns into a summary. Without enough time
+                # left for the model, compact() writes a plain digest itself.
+                spent = time.monotonic() - began
+                with drafter.time_budget(max(0, TURN_BUDGET - spent)
+                                         if spent < TURN_BUDGET - COMPACT_RESERVE else 0):
+                    messages = assistant.compact(conn, messages)
     messages[-1]["secs"] = max(1, round(time.monotonic() - began))
     if not _save(conn, thread_id, turn_id, messages):
         raise _Lost()

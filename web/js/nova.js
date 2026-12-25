@@ -6,6 +6,32 @@
    the server what became of that id instead of sending the message again. */
 "use strict";
 
+/* Keep dropping a file outside Nova's chat from navigating the browser to it.
+   Registered once at module level (and once for dragend highlight cleanup). */
+(function guardFileDrops() {
+  const hasFiles = (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    try { return Array.from(dt.types || []).includes("Files"); } catch { return false; }
+  };
+  const guard = (e) => hasFiles(e) && !e.defaultPrevented
+    && !(e.target && e.target.closest && e.target.closest("input[type=file]"));
+  window.addEventListener("dragover", (e) => {
+    if (!guard(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      try { e.dataTransfer.dropEffect = "none"; } catch { /* ignore */ }
+    }
+  });
+  window.addEventListener("drop", (e) => {
+    if (!guard(e)) return;
+    e.preventDefault();
+  });
+  document.addEventListener("dragend", () => {
+    document.querySelectorAll(".nova-drop").forEach((el) => el.classList.remove("nova-drop"));
+  });
+})();
+
 const NovaChat = (() => {
   const PATH = "/api/assistant/threads", FLIGHT = "nova_flight";
   const fresh = () => ({
@@ -13,7 +39,7 @@ const NovaChat = (() => {
     threads: [], chat: null,        // chat: the server's view, or null for a new one
     flight: null,                   // the one request in progress
     notice: null,                   // {text, action, label} shown above the composer
-    drafts: new Map(), view: 0, context: null, said: "",
+    drafts: new Map(), files: new Map(), view: 0, context: null, said: "",
   });
   let S = fresh(), owner = "";
   const views = new Set();
@@ -25,6 +51,198 @@ const NovaChat = (() => {
   const url = (id) => id ? `${PATH}/${id}` : PATH;
   const mine = (f) => f.view === S.view || (f.thread && f.thread === S.chat?.id);
 
+  // ---- attachments (kept per chat, in memory only; never saved) --------
+  const MAX_FILES = 5, MAX_IMAGES = 3, MAX_TOTAL = 3000000, MAX_IMAGE_SIDE = 1600;
+  const ALLOWED_EXTS = new Set([".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md",
+    ".jpg", ".jpeg", ".png", ".webp"]);
+  const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
+  let fileSeq = 0, addQueue = Promise.resolve();
+
+  const chatFiles = (s, k) => {
+    if (!s.files.has(k)) s.files.set(k, []);
+    return s.files.get(k);
+  };
+  const currentFiles = () => (S.files.get(key()) || []).slice();
+  const listFor = (s, k, id) => {
+    const direct = s.files.get(k);
+    if (direct && direct.some((a) => a.id === id)) return direct;
+    for (const arr of s.files.values()) {
+      if (arr.some((a) => a.id === id)) return arr;
+    }
+    return null;
+  };
+  const keyFor = (s, k, flight) => (k === 0 && flight && flight.landedChat)
+    ? flight.landedChat : k;
+  const extOf = (name) => {
+    const m = /\.[^.]+$/.exec(String(name || ""));
+    return m ? m[0].toLowerCase() : "";
+  };
+  const cleanFileName = (raw) => {
+    const base = String(raw || "").split(/[\\/]/).pop()
+      .replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120);
+    return base || "file";
+  };
+  const replaceExt = (name, ext) => {
+    const clean = cleanFileName(name);
+    const i = clean.lastIndexOf(".");
+    return (i > 0 ? clean.slice(0, i) : clean) + ext;
+  };
+  const readDataUrl = (blob) => new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(r.error || new Error("read failed"));
+    r.readAsDataURL(blob);
+  });
+  const removeAttachment = (s, k, id) => {
+    const arr = listFor(s, k, id);
+    if (!arr) return false;
+    const i = arr.findIndex((a) => a.id === id);
+    if (i < 0) return false;
+    arr.splice(i, 1);
+    if (!arr.length) {
+      for (const [kk, vv] of s.files) if (vv === arr) s.files.delete(kk);
+    }
+    return true;
+  };
+  const screenshotName = (arr) => {
+    const taken = new Set((arr || []).map((a) => a.name));
+    let n = 1, name = "Screenshot.jpg";
+    while (taken.has(name)) { n += 1; name = `Screenshot ${n}.jpg`; }
+    return name;
+  };
+  async function decodeImage(file) {
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+        if (bmp && (bmp.width || bmp.height)) {
+          return { source: bmp, w: bmp.width, h: bmp.height,
+            close: () => { try { bmp.close && bmp.close(); } catch { /* ignore */ } } };
+        }
+      } catch { /* fall back to <img> (older browsers) */ }
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      return await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve({ source: img, w: img.naturalWidth || img.width,
+          h: img.naturalHeight || img.height, close: () => {} });
+        img.onerror = () => reject(new Error("decode"));
+        img.src = url;
+      });
+    } finally { URL.revokeObjectURL(url); }
+  }
+  async function shrinkImage(file) {
+    const img = await decodeImage(file);
+    try {
+      const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(img.w || 1, img.h || 1));
+      const w = Math.max(1, Math.round((img.w || 1) * scale));
+      const h = Math.max(1, Math.round((img.h || 1) * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("canvas");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img.source, 0, 0, w, h);
+      return await new Promise((resolve, reject) => {
+        if (!canvas.toBlob) return reject(new Error("encode"));
+        canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("encode")),
+          "image/jpeg", 0.85);
+      });
+    } finally { img.close(); }
+  }
+
+  async function processOne(s, k0, file, opts, flight) {
+    if (!file) return;
+    const k = keyFor(s, k0, flight);
+    const rawName = cleanFileName(file.name || (opts.screenshot ? "Screenshot" : "file"));
+    let ext = extOf(rawName);
+    if (!ext && file.type && file.type.startsWith("image/")) {
+      const byType = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
+      ext = byType[file.type] || "";
+    }
+    if (!ALLOWED_EXTS.has(ext)) {
+      toast(`${rawName} isn't a supported file type. Attach a PDF, Word, Excel, CSV, text or image file.`, "bad");
+      return;
+    }
+    const isImage = IMAGE_EXTS.has(ext);
+    const arr = chatFiles(s, k);
+    if (arr.length >= MAX_FILES) {
+      toast(`You can attach at most ${MAX_FILES} files.`, "bad");
+      return;
+    }
+    if (isImage && arr.filter((a) => a.kind === "image").length >= MAX_IMAGES) {
+      toast(`You can attach at most ${MAX_IMAGES} images.`, "bad");
+      return;
+    }
+    if (!isImage) {
+      const total = arr.reduce((n, a) => n + (a.size || 0), 0);
+      if (total + (file.size || 0) > MAX_TOTAL) {
+        toast("Those files are too big. You can attach up to 3 MB in total.", "bad");
+        return;
+      }
+    }
+    const finalName = isImage
+      ? (opts.screenshot ? screenshotName(arr) : replaceExt(rawName, ".jpg"))
+      : rawName;
+    const att = { id: String(++fileSeq), name: finalName, kind: isImage ? "image" : "file",
+      size: file.size || 0, data: "", preview: "", busy: true, error: "" };
+    arr.push(att);
+    emit();
+    if (isImage) {
+      try {
+        const blob = await shrinkImage(file);
+        if (s !== S) return;
+        const cur = listFor(s, k, att.id);
+        if (!cur) return;
+        const others = cur.reduce((n, a) => n + (a.id === att.id ? 0 : (a.size || 0)), 0);
+        if (others + blob.size > MAX_TOTAL) {
+          removeAttachment(s, k, att.id);
+          emit();
+          toast("Those files are too big. You can attach up to 3 MB in total.", "bad");
+          return;
+        }
+        const dataUrl = await readDataUrl(blob);
+        if (s !== S || !listFor(s, k, att.id)) return;
+        Object.assign(att, { size: blob.size, data: dataUrl.slice(dataUrl.indexOf(",") + 1),
+          preview: dataUrl, busy: false, error: "" });
+        emit();
+      } catch {
+        const present = s === S && !!listFor(s, k, att.id);
+        if (present) { removeAttachment(s, k, att.id); emit(); }
+        if (present) toast(`${rawName} can't be opened as an image.`, "bad");
+      }
+      return;
+    }
+    try {
+      const dataUrl = await readDataUrl(file);
+      if (s !== S || !listFor(s, k, att.id)) return;
+      Object.assign(att, { data: dataUrl.slice(dataUrl.indexOf(",") + 1),
+        busy: false, error: "" });
+      emit();
+    } catch {
+      const present = s === S && !!listFor(s, k, att.id);
+      if (present) { removeAttachment(s, k, att.id); emit(); toast(`${rawName} couldn't be read.`, "bad"); }
+    }
+  }
+
+  function addFiles(fileList, opts = {}) {
+    const list = Array.from(fileList || []).filter(Boolean);
+    if (!list.length) return Promise.resolve();
+    const s = S, k = key(), flight = S.flight;
+    addQueue = addQueue.then(async () => {
+      for (const file of list) {
+        if (s !== S) break;
+        await processOne(s, k, file, opts, flight);
+      }
+    }).catch(() => {});
+    return addQueue;
+  }
+
+  function dropFile(id) {
+    if (removeAttachment(S, key(), String(id))) emit();
+  }
+
   // A different member or workspace never sees the previous one's chat.
   function sync() {
     const now = ME ? `${ME.email}|${ME.workspace}` : "";
@@ -33,8 +251,21 @@ const NovaChat = (() => {
 
   function remember(f) {
     try {
-      if (f) sessionStorage.setItem(FLIGHT, JSON.stringify({ ...f, owner, view: undefined }));
-      else sessionStorage.removeItem(FLIGHT);
+      if (f) {
+        const safe = { ...f, owner, view: undefined };
+        delete safe.attachments;          // in-memory only (never file data)
+        delete safe.restored;
+        if (safe.fields) {
+          const fields = { ...safe.fields };
+          const files = fields.files;
+          delete fields.files;            // never write base64 data to storage
+          safe.fields = fields;
+          if (Array.isArray(files) && files.length) {
+            safe.fileNames = files.map((x) => x && x.name).filter(Boolean);
+          }
+        }
+        sessionStorage.setItem(FLIGHT, JSON.stringify(safe));
+      } else sessionStorage.removeItem(FLIGHT);
     } catch { /* private mode: only a page reload loses track */ }
   }
   function recall() {
@@ -115,11 +346,17 @@ const NovaChat = (() => {
     : Date.now().toString(36) + Math.random().toString(36).slice(2) + "-nova");
 
   // fields: {text} for a message, or {proposal, decision, items} for a card.
-  function send(fields, { typed = false } = {}) {
+  function send(fields, { typed = false, draft = fields?.text } = {}) {
     if (S.flight) return;
     const campaign = /^#\/campaign\/(\d+)$/.exec(location.hash);
+    const hasFiles = Array.isArray(fields?.files) && fields.files.length > 0;
+    const atts = hasFiles ? currentFiles() : [];
+    if (hasFiles) S.files.delete(key());     // cleared when sent
     S.flight = {
-      id: newId(), thread: S.chat?.id || null, view: S.view, typed, fields,
+      id: newId(), thread: S.chat?.id || null, view: S.view, typed, draft, fields,
+      fileNames: hasFiles ? (atts.length ? atts.map((a) => a.name)
+        : fields.files.map((f) => f && f.name).filter(Boolean)) : undefined,
+      attachments: hasFiles && atts.length ? atts : undefined,
       body: {
         workspace: ME.workspace, revision: S.chat ? S.chat.revision : undefined,
         client_timezone: browserZone(),
@@ -197,8 +434,20 @@ const NovaChat = (() => {
     if (S.flight !== f) return;
     S.flight = null; remember(null);
     S.threads = [{ id: chat.id, title: chat.title }, ...S.threads.filter((t) => t.id !== chat.id)];
-    if (mine(f)) { S.chat = chat; S.notice = null; }
-    else toast(`Nova replied in “${chat.title}”`, "ok");
+    const isMine = mine(f);
+    if (isMine) {
+      if (f.thread == null) {           // the new chat got its real id
+        const moved = S.files.get(0) || [];
+        const existing = S.files.get(chat.id) || [];
+        if (moved.length) S.files.set(chat.id, [...existing, ...moved]);
+        S.files.delete(0);
+        const pendingDraft = S.drafts.get(0);
+        if (pendingDraft && !S.drafts.get(chat.id)) S.drafts.set(chat.id, pendingDraft);
+        S.drafts.delete(0);
+        f.landedChat = chat.id;         // queued/processing attachments follow the chat
+      }
+      S.chat = chat; S.notice = null;
+    } else toast(`Nova replied in “${chat.title}”`, "ok");
     const last = chat.messages[chat.messages.length - 1] || {};
     S.said = "Nova replied. " + String(last.lead || last.content || "").slice(0, 300);
     emit();
@@ -213,16 +462,59 @@ const NovaChat = (() => {
     if (stale && mine(f)) await refresh();
     if (s !== S || S.flight !== f) return;
     S.flight = null; remember(null);
+    const asked = Array.isArray(f.fields?.files) && f.fields.files.length > 0;
+    const names = Array.isArray(f.fileNames) ? f.fileNames
+      : (asked ? f.fields.files.map((x) => x && x.name).filter(Boolean) : []);
+    const restoredFiles = !asked && names.length > 0;   // flight restored without data
+    const attachAgain = restoredFiles
+      ? ` The files weren't kept after reload (${names.join(", ")}), so attach them again.` : "";
     // Typed words always come back to the composer they were typed in.
-    if (f.typed && !S.drafts.get(f.thread || 0)) S.drafts.set(f.thread || 0, f.fields.text);
-    if (!mine(f)) toast(e.message, "bad");
-    else if (e.code === "workspace") S.notice = { text: e.message, label: "Reload", action: () => location.reload() };
+    const restoreText = f.draft != null ? f.draft : (f.fields?.text || "");
+    const k = f.thread || 0;
+    if (f.typed && restoreText && !S.drafts.get(k)) S.drafts.set(k, restoreText);
+    if (Array.isArray(f.attachments) && f.attachments.length && !(S.files.get(k)?.length)) {
+      S.files.set(k, f.attachments.map((a) => ({ ...a })));   // come back with the text
+    }
+    if (!mine(f)) toast(e.message + attachAgain, "bad");
+    else if (e.code === "workspace") S.notice = { text: e.message + attachAgain,
+      label: "Reload", action: () => location.reload() };
     else if (stale) S.notice = { text: e.message + (f.typed
-      ? " It's up to date now. Your message is still here to send." : " It's up to date now.") };
+      ? " It's up to date now. Your message is still here to send." : " It's up to date now.") + attachAgain };
+    else if (restoredFiles) S.notice = { text: e.message + attachAgain };
     else S.notice = {
-      text: e.message, label: f.fields.text ? "Try again" : "",
+      text: e.message, label: (asked || f.fields?.text) ? "Try again" : "",
       // Same id: if the first attempt did land after all, it is not repeated.
-      action: () => { if (f.typed) S.drafts.delete(f.thread || 0); dispatch({ ...f, view: S.view, settling: false }); },
+      action: () => {
+        if (!asked) {                       // messages without files: as before
+          if (f.typed) S.drafts.delete(f.thread || 0);
+          dispatch({ ...f, view: S.view, settling: false });
+          return;
+        }
+        const orig = Array.isArray(f.attachments) ? f.attachments : [];
+        const tray = S.files.get(k) || [];
+        const draft = S.drafts.get(k) || "";
+        const sameTray = tray.length === orig.length
+          && tray.every((a, i) => a.id === orig[i].id);
+        const unchanged = sameTray && draft === restoreText;
+        if (unchanged) {
+          if (f.typed) S.drafts.delete(k);
+          S.files.delete(k);
+          dispatch({ ...f, view: S.view, settling: false });
+          return;
+        }
+        // Edited or removed: send the current tray and draft as a NEW message.
+        const text = draft.trim();
+        const busy = tray.some((a) => a.busy);
+        if (busy) return;
+        if (!text && !tray.length) {
+          S.notice = null;
+          emit();
+          return;
+        }
+        const fields = { text: text || NOVA_FILES_TEXT };
+        if (tray.length) fields.files = tray.map((a) => ({ name: a.name, data: a.data }));
+        send(fields, { typed: true, draft: text });
+      },
     };
     if (/AI key|saved key|AI setup/.test(e.message)) Object.assign(S.notice, { label: "Open settings", action: () => { location.hash = "#/settings"; } });
     if (S.notice) S.said = S.notice.text;
@@ -253,6 +545,7 @@ const NovaChat = (() => {
     await api(url(id), { method: "DELETE" });
     S.threads = S.threads.filter((t) => t.id !== id);
     S.drafts.delete(id);
+    S.files.delete(id);
     if (S.chat?.id === id) await open(null);
     emit();
   }
@@ -264,6 +557,8 @@ const NovaChat = (() => {
     retryLoad() { S.loadError = ""; load(); },
     draft(text) { if (text) S.drafts.set(key(), text); else S.drafts.delete(key()); },
     text: () => S.drafts.get(key()) || "",
+    files: () => { sync(); return currentFiles(); },
+    addFiles, dropFile,
     decide: (proposal, decision, items) => send({ proposal, decision, items }),
   };
 })();
@@ -325,10 +620,38 @@ function novaResultsHtml(m, chat, locked) {
   return list + cards.join("");
 }
 
+function novaFileChipsHtml(names) {
+  if (!Array.isArray(names) || !names.length) return "";
+  return `<div class="nova-filechips">${names.map((n) =>
+    `<span class="nova-filechip">${esc(n)}</span>`).join("")}</div>`;
+}
+
+function novaFileSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0).replace(/\.0$/, "")} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+function novaTrayHtml(files) {
+  return files.map((a) => {
+    const thumb = a.kind === "image"
+      ? (a.preview ? `<img class="nova-file-thumb" src="${esc(a.preview)}" alt="">`
+        : `<span class="nova-file-thumb nova-file-busy" aria-hidden="true"></span>`)
+      : `<span class="nova-file-thumb nova-file-doc" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span>`;
+    const size = a.busy ? "…" : novaFileSize(a.size);
+    return `<div class="nova-file" title="${esc(a.name)}">
+      ${thumb}
+      <span class="nova-file-meta"><span class="nova-file-name">${esc(a.name)}</span><span class="nova-file-size">${esc(size)}</span></span>
+      <button type="button" class="nova-x" data-drop="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">${wic("x")}</button>
+    </div>`;
+  }).join("");
+}
+
 function novaMessageHtml(m, chat, { last, locked }) {
   if (m.kind === "summary") return novaSummaryHtml(m);
   if (m.settled) return "";     // the cancelled card says it
-  if (m.role === "user") return `<div class="nova-msg me"><div class="nova-text">${fmtNova(m.content)}</div></div>`;
+  if (m.role === "user") return `<div class="nova-msg me"><div class="nova-text">${fmtNova(m.content)}</div>${novaFileChipsHtml(m.files)}</div>`;
   const text = m.results ? m.lead : m.content;
   const first = m.results?.every((r) => r.status === "waiting");   // say why, then show the card
   const extra = !last ? "" : [
@@ -406,6 +729,8 @@ function novaView(root, { botSize, onPaint, onLeave }) {
   const find = (s) => root.querySelector(s);
   const stream = find("[data-stream]"), form = find("form"), input = find("textarea"), note = find("[data-notice]");
   const status = find("[data-status]"), left = find("[data-left]"), chip = find("[data-context]");
+  const tray = find("[data-files]"), filesNote = find("[data-files-note]");
+  const fileInput = find("[data-file-input]");
   wireNovaVoice(input);
   let shown = "", key = null;
 
@@ -420,7 +745,10 @@ function novaView(root, { botSize, onPaint, onLeave }) {
     input.style.height = Math.min(input.scrollHeight, 160) + "px";
     const room = 4000 - input.value.length;
     left.textContent = room < 500 ? `${room} characters left` : "";
-    find("[type=submit]").disabled = !!NovaChat.state.flight || !input.value.trim();
+    const files = NovaChat.files();
+    const busy = files.some((a) => a.busy);
+    find("[type=submit]").disabled = !!NovaChat.state.flight || busy
+      || (!input.value.trim() && !files.length);
   };
 
   function paint(what) {
@@ -437,7 +765,8 @@ function novaView(root, { botSize, onPaint, onLeave }) {
         const list = S.chat?.messages || [];
         html = list.map((m, i) => novaMessageHtml(m, S.chat, { last: i === list.length - 1 && !working, locked: !!f })).join("");
         const text = here ? f.fields.text : S.chat?.pending?.text;
-        if (working && text) html += novaMessageHtml({ role: "user", content: text }, null, {});
+        const names = here && Array.isArray(f.fileNames) ? f.fileNames : [];
+        if (working && (text || names.length)) html += novaMessageHtml({ role: "user", content: text || "", files: names }, null, {});
         if (!html) html = working ? "" : intro();
         if (working) html += `<div class="nova-msg nova"><div class="nova-body nova-working">
           <span class="nova-typing" aria-hidden="true"><span></span><span></span><span></span></span><span data-doing>${esc(working)}</span></div></div>`;
@@ -452,6 +781,13 @@ function novaView(root, { botSize, onPaint, onLeave }) {
         window.NovaFur.paint(stream);
         stream.scrollTop = stay ? top : stream.scrollHeight;
       }
+      const files = NovaChat.files();
+      if (tray) {
+        const trayHtml = files.length ? novaTrayHtml(files) : "";
+        if (tray.dataset.html !== trayHtml) { tray.innerHTML = trayHtml; tray.dataset.html = trayHtml; }
+        tray.hidden = !files.length;
+      }
+      if (filesNote) filesNote.hidden = !files.length;
       note.hidden = !S.notice;
       if (S.notice) {
         note.innerHTML = `<span>${esc(S.notice.text)}</span>${S.notice.label
@@ -480,13 +816,22 @@ function novaView(root, { botSize, onPaint, onLeave }) {
   root.addEventListener("click", (e) => {
     const S = NovaChat.state, at = (s) => e.target.closest(s);
     let b;
+    if ((b = at("[data-attach]"))) { fileInput?.click(); return; }
+    if ((b = at("[data-drop]"))) { NovaChat.dropFile(b.dataset.drop); input?.focus(); return; }
     if ((b = at("[data-prompt]"))) {
       if (!input) return;
       input.value = b.dataset.prompt; NovaChat.draft(input.value); size(); input.focus();
     } else if ((b = at("[data-say]"))) NovaChat.send({ text: b.dataset.say });
     else if ((b = at("[data-go]"))) {
-      const a = S.chat?.messages.at(-1)?.actions?.[b.dataset.go];
-      if (a) { location.hash = a.type === "find_people" ? `#/company/${a.company_id}` : a.href; onLeave?.(); }
+      const last = S.chat?.messages.at(-1);
+      const a = last?.actions?.[b.dataset.go];
+      if (a) {
+        const href = a.type === "find_people" ? `#/company/${a.company_id}` : a.href;
+        if (href === "#/prospect" && last?.icp) window.NOVA_ICP = last.icp;
+        if (href === "#/prospect" && location.hash === "#/prospect") navigate();
+        else location.hash = href;
+        onLeave?.();
+      }
     } else if ((b = at("[data-decide]"))) {
       const pid = Number(b.dataset.pid);
       if (b.dataset.decide === "review") openNovaSendReview(pid);
@@ -497,17 +842,74 @@ function novaView(root, { botSize, onPaint, onLeave }) {
     else if (at("[data-context-x]")) { S.context = null; NovaChat.emit(); input?.focus(); }
     else if (at("[data-stream] a[href^='#/']")) onLeave?.();
   });
+  const hasFileDrag = (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    try { return Array.from(dt.types || []).includes("Files"); } catch { return false; }
+  };
+  const clearDrag = () => root.classList.remove("nova-drop");
+  root.addEventListener("dragenter", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    root.classList.add("nova-drop");
+  });
+  root.addEventListener("dragover", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) { try { e.dataTransfer.dropEffect = "copy"; } catch { /* ignore */ } }
+    root.classList.add("nova-drop");
+  });
+  root.addEventListener("dragleave", (e) => {
+    if (!root.classList.contains("nova-drop")) return;
+    const to = e.relatedTarget;
+    if (!to || !root.contains(to)) clearDrag();
+  });
+  root.addEventListener("drop", (e) => {
+    const files = e.dataTransfer?.files;
+    if (!hasFileDrag(e) && !(files && files.length)) return;
+    e.preventDefault();
+    clearDrag();
+    if (files && files.length) NovaChat.addFiles(files);
+  });
+  if (fileInput) {
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files.length) NovaChat.addFiles(fileInput.files);
+      fileInput.value = "";
+    });
+  }
   if (input) {
     input.oninput = () => { NovaChat.draft(input.value); size(); };
     input.onkeydown = (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
     };
+    input.addEventListener("paste", (e) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      let files = cd.files ? Array.from(cd.files) : [];
+      if (!files.length && cd.items) {
+        for (const it of cd.items) {
+          if (it.kind === "file") {
+            const f = it.getAsFile && it.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+      if (!files.length) return;
+      const text = (cd.getData && cd.getData("text/plain")) || "";
+      if (text && text.trim()) return;    // normal text paste
+      e.preventDefault();
+      NovaChat.addFiles(files, { screenshot: true });
+    });
     form.onsubmit = (e) => {
       e.preventDefault();
       const text = input.value.trim();
-      if (!text || NovaChat.state.flight || !NovaChat.state.ready) return;
+      const files = NovaChat.files();
+      if (NovaChat.state.flight || !NovaChat.state.ready || files.some((a) => a.busy)) return;
+      if (!text && !files.length) return;
       input.value = "";
-      NovaChat.send({ text }, { typed: true });
+      const fields = { text: text || NOVA_FILES_TEXT };
+      if (files.length) fields.files = files.map((a) => ({ name: a.name, data: a.data }));
+      NovaChat.send(fields, { typed: true, draft: text });
     };
   }
   NovaChat.attach({ alive: () => root.isConnected, paint });
@@ -515,12 +917,21 @@ function novaView(root, { botSize, onPaint, onLeave }) {
   return { input, paint };
 }
 
+const NOVA_FILES_TEXT = "Analyze these files and work out my ideal customer.";
+const NOVA_FILES_NOTE = "Sent to your AI provider. Files aren't saved. Emails and phone numbers are hidden in documents, but not in images.";
+const NOVA_CLIP = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.5l-8.5 8.5a5 5 0 01-7.1-7.1l8.5-8.5a3.4 3.4 0 014.8 4.8l-8.5 8.5a1.8 1.8 0 01-2.5-2.5l7.8-7.8"/></svg>';
 const novaComposer = (send) => `
   <div class="nova-notice" data-notice role="alert" hidden></div>
   <div class="nova-context" data-context hidden></div>
   <form class="nova-input" autocomplete="off">
-    <textarea rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
-    <button class="nova-send" type="submit" aria-label="Send" disabled>${send}</button>
+    <div class="nova-files" data-files hidden></div>
+    <div class="nova-files-note" data-files-note hidden>${NOVA_FILES_NOTE}</div>
+    <div class="nova-input-row">
+      <button class="nova-attach" type="button" data-attach aria-label="Attach files" title="Attach files">${NOVA_CLIP}</button>
+      <input type="file" data-file-input hidden multiple accept=".pdf,.docx,.xlsx,.csv,.txt,.md,.jpg,.jpeg,.png,.webp,image/*">
+      <textarea rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
+      <button class="nova-send" type="submit" aria-label="Send" disabled>${send}</button>
+    </div>
   </form>
   <div class="nova-under"><div class="nova-models" hidden></div><span data-left aria-live="polite"></span></div>`;
 const NOVA_SEND = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';

@@ -34,6 +34,7 @@ LIMITS = {
     "domain": 253, "industry": 100, "size": 50, "website": 300,
     "notes": 5000, "subject": 500, "body": 20000, "reason": 60, "note": 500,
     "campaign_name": 200, "from_name": 120, "from_email": 254,
+    "description": 2000,
 }
 
 
@@ -1514,6 +1515,15 @@ def _profile_command(conn, text):
         for p in profiles)
 
 
+def assistant_model_error(e: Exception) -> ApiError:
+    """The ApiError a member sees for a failed Nova model call."""
+    from . import assistant, drafter
+    raw = str(e)
+    if raw.startswith("Your AI model can't read images."):
+        return ApiError(502, raw, "provider")
+    return ApiError(502, drafter.friendly_error(e) + " Nothing was changed.", "provider")
+
+
 def assistant_chat(conn, params, body, *, memory=None):
     """Nova, the workspace assistant: BYOK chat that returns a reply plus
     validated actions. The threads endpoint carries out the actions (nova.py);
@@ -1533,6 +1543,12 @@ def assistant_chat(conn, params, body, *, memory=None):
         item = {"role": role, "content": content}
         if msg.get("kind") == assistant.SUMMARY_KIND and role == "assistant":
             item["kind"] = assistant.SUMMARY_KIND     # compaction summary
+        if role == "user" and isinstance(msg.get("files"), list):
+            names = [re.sub(r"[\x00-\x1f\x7f]", "", str(n)).strip()[:120]
+                     for n in msg["files"] if isinstance(n, str)]
+            names = [n for n in names if n][:5]
+            if names:
+                item["files"] = names            # names only, for later history
         clean.append(item)
     if not clean:
         raise ApiError(400, "no message content")
@@ -1546,7 +1562,7 @@ def assistant_chat(conn, params, body, *, memory=None):
         return 200, assistant.respond(conn, clean)
     except drafter.DraftError as e:
         print(f"[nova] model call failed: {type(e.__cause__ or e).__name__}", flush=True)
-        raise ApiError(502, drafter.friendly_error(e) + " Nothing was changed.", "provider")
+        raise assistant_model_error(e)
 
 
 def prospect_search(conn, params, body):
