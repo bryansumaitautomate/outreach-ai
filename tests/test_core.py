@@ -3154,8 +3154,9 @@ class MailboxTest(unittest.TestCase):
         seen = {}
         orig_r = inbox.run_once
 
-        def fake_run_once(conn, messages=None, settings=None):
+        def fake_run_once(conn, messages=None, settings=None, owner=None):
             seen["settings"] = settings
+            seen["owner"] = owner
             return {"seen": 0, "replies": 0, "bounces": 0, "review": 0,
                     "duplicates": 0, "errors": 0}
 
@@ -3166,6 +3167,7 @@ class MailboxTest(unittest.TestCase):
             inbox.run_once = orig_r
         self.assertEqual(seen["settings"].host, "imap.test")      # its own mailbox
         self.assertEqual(seen["settings"].password, "app-pw-123")
+        self.assertEqual(seen["owner"], self.OWNER)               # scoped to its owner
         self.assertEqual(summary["replies"], 0)
 
     def test_delete_removes_stored_secret(self):

@@ -1036,7 +1036,8 @@ views.campaigns = async (el) => {
   $$("[data-sim]", el).forEach((b) => b.addEventListener("click", async () => {
     try {
       const r = await api(`/api/campaigns/${b.dataset.sim}/simulate-send`, {body: {}});
-      const held = Object.entries(r.held).map(([k, v]) => `${k}: ${v}`).join(", ") || "none";
+      const heldLabel = { replies_unchecked: "waiting for a reply check" };
+      const held = Object.entries(r.held).map(([k, v]) => `${heldLabel[k] || k}: ${v}`).join(", ") || "none";
       toast(`SIMULATION ONLY — ${r.sent} marked sent. Held: ${held}`, "ok");
       navigate();
     } catch (e) { toast(e.message, "bad"); }
@@ -2779,5 +2780,5 @@ async function refreshLive() {
   syncUserChip();
   wireWorkspaceSwitcher();
   navigate();
-  if (ME) { refreshReviewBadge(); window.refreshCampaignAlerts?.(); }
+  if (ME) { refreshReviewBadge(); window.refreshCampaignAlerts?.(); window.refreshRepliesBadge?.(); }
 })();

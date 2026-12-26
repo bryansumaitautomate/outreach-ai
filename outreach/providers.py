@@ -27,6 +27,7 @@ import hashlib
 import http.client
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _TIMEOUT = 20
@@ -38,9 +39,12 @@ class ProviderError(RuntimeError):
     ``unconfirmed`` means the request was delivered but no usable answer came
     back, so the provider may have acted on it."""
 
-    def __init__(self, message: str, unconfirmed: bool = False):
+    def __init__(self, message: str, unconfirmed: bool = False,
+                 status: int | None = None, name: str | None = None):
         super().__init__(message)
         self.unconfirmed = unconfirmed
+        self.status = status
+        self.name = name
 
 
 # --------------------------------------------------------------------------
@@ -90,6 +94,30 @@ def _rec(label, rtype, name, value, ttl="Auto", priority=None, status=None) -> d
             "ttl": ttl, "priority": priority, "status": status}
 
 
+def _err_name(payload) -> str | None:
+    """Provider error `name`/`code` when present (e.g. restricted_api_key)."""
+    if isinstance(payload, dict):
+        for k in ("name", "code", "type"):
+            v = payload.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        err = payload.get("error") or payload.get("errors")
+        if isinstance(err, str) and err.strip() and not any(
+                ch.isspace() for ch in err.strip()):
+            return err.strip()
+        if isinstance(err, dict):
+            for k in ("name", "code", "type"):
+                v = err.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        if isinstance(err, list) and err and isinstance(err[0], dict):
+            for k in ("name", "code", "type"):
+                v = err[0].get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    return None
+
+
 def _err(label: str, payload, status: int) -> str:
     """Best-effort human message from a provider error body, across the shapes
     the providers actually use. Always ends up something the user can act on —
@@ -129,13 +157,71 @@ def _resend_headers(creds: dict) -> dict:
             "Content-Type": "application/json", "Accept": "application/json"}
 
 
-def _resend_status(raw: str | None) -> str:
+def _resend_receiving_mx(records) -> dict | None:
+    """The MX record used for receiving at a Resend domain, if any."""
+    mx = [r for r in (records or [])
+          if isinstance(r, dict)
+          and str(r.get("type") or "").strip().upper() == "MX"]
+    if not mx:
+        return None
+    preferred = [r for r in mx
+                 if "receiv" in str(r.get("record") or "").lower()]
+    if preferred:
+        return preferred[0]
+    if len(mx) > 1:
+        # A sending domain also has a "send" MX (the SPF feedback record);
+        # ignore those when choosing the receiving one.
+        rest = [r for r in mx
+                if not str(r.get("name") or "").strip().lower().startswith("send")]
+        return rest[0] if rest else None
+    return mx[0]
+
+
+def _resend_sending_partial_ok(p: dict) -> bool:
+    caps = p.get("capabilities")
+    caps = caps if isinstance(caps, dict) else {}
+    if str(caps.get("sending") or "").strip().lower() == "disabled":
+        return False
+    records = [r for r in (p.get("records") or []) if isinstance(r, dict)]
+    recv = _resend_receiving_mx(records)
+    sending = [r for r in records if r is not recv]
+    if not sending:
+        return False
+    return all(str(r.get("status") or "").strip().lower() == "verified"
+               for r in sending)
+
+
+def _resend_status(raw="", p: dict | None = None) -> str:
+    """Sending status. A domain with receiving enabled can sit in
+    partially_verified / partially_failed; its sending side is still verified
+    when sending isn't disabled and every non-receiving record is verified."""
+    if isinstance(raw, dict):
+        p, raw = raw, raw.get("status")
     raw = (raw or "").lower()
     if raw == "verified":
         return "verified"
+    if raw.startswith("partially_"):
+        return "verified" if (isinstance(p, dict) and
+                              _resend_sending_partial_ok(p)) else "pending"
     if raw in ("failed", "temporary_failure"):
         return "failed"
-    return "pending"          # not_started / pending / partially_verified
+    return "pending"          # not_started / pending / partially_*
+
+
+def _resend_reply_status(p: dict) -> str:
+    """Receiving status for a Resend reply domain."""
+    if not isinstance(p, dict):
+        p = {"status": p}
+    raw = str(p.get("status") or "").strip().lower()
+    records = p.get("records") or []
+    if raw == "verified":
+        return "verified"
+    mx = _resend_receiving_mx(records)
+    if mx is not None and str(mx.get("status") or "").strip().lower() == "verified":
+        return "verified"
+    if raw in ("failed", "temporary_failure"):
+        return "failed"
+    return "pending"
 
 
 def _resend_records(records) -> list[dict]:
@@ -178,7 +264,7 @@ def _resend_get(creds: dict, did: str, _opener=None) -> "dict | None":
 def _resend_adopt(creds: dict, match: dict, region: str, _opener=None) -> dict:
     full = _resend_get(creds, match.get("id"), _opener=_opener) or match
     return {"remote_id": match.get("id"),
-            "status": _resend_status(full.get("status")),
+            "status": _resend_status(full),
             "records": _resend_records(full.get("records")),
             "region": full.get("region") or region}
 
@@ -200,8 +286,9 @@ def resend_connect(creds: dict, domain: str, region: str | None = None,
         match = _resend_pick(resend_account_domains(creds, _opener=_opener), domain)
         if match:
             return _resend_adopt(creds, match, region, _opener=_opener)
-        raise ProviderError(_err("Resend", p, st))
-    return {"remote_id": p.get("id"), "status": _resend_status(p.get("status")),
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+    return {"remote_id": p.get("id"), "status": _resend_status(p),
             "records": _resend_records(p.get("records")), "region": region}
 
 
@@ -212,37 +299,157 @@ def resend_refresh(creds: dict, remote_id: str, _opener=None, **_) -> dict:
     st, p = _http("GET", f"{_RESEND_BASE}/domains/{remote_id}",
                   _resend_headers(creds), _opener=_opener)
     if st >= 400:
-        raise ProviderError(_err("Resend", p, st))
-    return {"status": _resend_status(p.get("status")),
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+    return {"status": _resend_status(p),
             "records": _resend_records(p.get("records"))}
 
 
+def _resend_receiving_enabled(p: dict) -> bool:
+    caps = p.get("capabilities") if isinstance(p, dict) else None
+    return isinstance(caps, dict) and \
+        str(caps.get("receiving") or "").strip().lower() == "enabled"
+
+
+def _resend_reply_adopt(creds: dict, match: dict, name: str, region: str,
+                        _opener=None) -> dict:
+    """Adopt an existing Resend domain for receiving: make sure Receiving is
+    enabled (PATCH when it isn't) and read its current records/status."""
+    did = match.get("id")
+    full = _resend_get(creds, did, _opener=_opener) or match
+    if not _resend_receiving_enabled(full):
+        st, p = _http("PATCH", f"{_RESEND_BASE}/domains/{did}",
+                      _resend_headers(creds),
+                      {"capabilities": {"receiving": "enabled"}},
+                      _opener=_opener)
+        if st >= 400:
+            raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+        if isinstance(p, dict) and any(
+                k in p for k in ("records", "status", "capabilities")):
+            merged = dict(full)
+            merged.update(p)
+            full = merged
+        else:
+            updated = _resend_get(creds, did, _opener=_opener)
+            if updated:
+                full = updated
+    return {"remote_id": did,
+            "status": _resend_reply_status(full),
+            "records": _resend_records(full.get("records")),
+            "region": full.get("region") or region}
+
+
+def resend_reply_connect(creds: dict, name: str, region: str | None = None,
+                         _opener=None) -> dict:
+    """Create (or adopt) a Resend domain for receiving replies at `name`."""
+    region = region if region in RESEND_REGIONS else "us-east-1"
+    items = resend_account_domains(creds, _opener=_opener)
+    match = _resend_pick(items, name)
+    if match:
+        return _resend_reply_adopt(creds, match, name, region, _opener=_opener)
+    st, p = _http(
+        "POST", f"{_RESEND_BASE}/domains", _resend_headers(creds),
+        {"name": name, "region": region,
+         "capabilities": {"sending": "disabled", "receiving": "enabled"}},
+        _opener=_opener)
+    if st >= 400:
+        match = _resend_pick(resend_account_domains(creds, _opener=_opener),
+                             name)
+        if match:
+            return _resend_reply_adopt(creds, match, name, region,
+                                       _opener=_opener)
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+    full = p if isinstance(p, dict) else {}
+    if full.get("id") and "records" not in full and "status" not in full:
+        got = _resend_get(creds, full.get("id"), _opener=_opener)
+        if got:
+            full = got
+    return {"remote_id": full.get("id") or "",
+            "status": _resend_reply_status(full),
+            "records": _resend_records(full.get("records")),
+            "region": full.get("region") or region}
+
+
+def resend_reply_refresh(creds: dict, remote_id: str, _opener=None,
+                         **_) -> dict:
+    _http("POST", f"{_RESEND_BASE}/domains/{remote_id}/verify",
+          _resend_headers(creds), _opener=_opener)
+    st, p = _http("GET", f"{_RESEND_BASE}/domains/{remote_id}",
+                  _resend_headers(creds), _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+    return {"status": _resend_reply_status(p),
+            "records": _resend_records(p.get("records"))}
+
+
+def resend_received_list(creds: dict, after=None, _opener=None) -> dict:
+    url = f"{_RESEND_BASE}/emails/receiving?limit=100"
+    if after not in (None, ""):
+        url += "&after=" + urllib.parse.quote(str(after), safe="")
+    st, p = _http("GET", url, _resend_headers(creds), _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+    return p if isinstance(p, dict) else {}
+
+
+def resend_received_get(creds: dict, received_id: str, _opener=None) -> dict:
+    rid = urllib.parse.quote(str(received_id), safe="")
+    st, p = _http("GET", f"{_RESEND_BASE}/emails/receiving/{rid}",
+                  _resend_headers(creds), _opener=_opener)
+    if st >= 400:
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
+    return p if isinstance(p, dict) else {}
+
+
 def resend_send(creds: dict, from_email, from_name, to, subject, text, html,
-                message_id=None, _opener=None) -> str:
+                message_id=None, reply_to=None, headers=None,
+                idempotency_key=None, _opener=None) -> str:
     frm = f"{from_name} <{from_email}>" if from_name else from_email
     payload = {"from": frm, "to": [to], "subject": subject or ""}
     if text is not None:
         payload["text"] = text
     if html:
         payload["html"] = html
+    if reply_to:
+        payload["reply_to"] = reply_to
+    hdrs: dict = {}
     if message_id is not None:
         from . import msgid
-        payload["headers"] = {"Message-ID": msgid.make(message_id)}
-    headers = _resend_headers(creds)
-    if message_id is not None:
+        hdrs["Message-ID"] = msgid.make(message_id)
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if k and v is not None:
+                hdrs[str(k)] = str(v)
+    if hdrs:
+        payload["headers"] = hdrs
+    send_headers = _resend_headers(creds)
+    if idempotency_key:
+        send_headers["Idempotency-Key"] = str(idempotency_key)
+    elif message_id is not None:
         # If Resend accepted an email but the reply was lost, the retry carries
         # the same key and Resend does not send it a second time (24 h window).
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8"))
-        headers["Idempotency-Key"] = f"outreach-{message_id}-{digest.hexdigest()[:32]}"
+        # reply_to is excluded: turning replies on must not change the key.
+        digest_payload = {k: v for k, v in payload.items()
+                          if k != "reply_to"}
+        digest = hashlib.sha256(
+            json.dumps(digest_payload, sort_keys=True).encode("utf-8"))
+        send_headers["Idempotency-Key"] = (
+            f"outreach-{message_id}-{digest.hexdigest()[:32]}")
     try:
-        st, p = _http("POST", f"{_RESEND_BASE}/emails", headers,
+        st, p = _http("POST", f"{_RESEND_BASE}/emails", send_headers,
                       payload, _opener=_opener)
     except ProviderError as e:
-        if message_id is not None:
+        if message_id is not None or idempotency_key:
             e.unconfirmed = False       # the key above makes a retry safe
         raise
     if st >= 400:
-        raise ProviderError(_err("Resend", p, st))
+        raise ProviderError(_err("Resend", p, st), status=st,
+                             name=_err_name(p))
     return p.get("id") or ""
 
 
@@ -312,7 +519,8 @@ def postmark_refresh(creds: dict, remote_id: str, _opener=None, **_) -> dict:
 
 
 def postmark_send(creds: dict, from_email, from_name, to, subject, text, html,
-                  message_id=None, _opener=None) -> str:
+                  message_id=None, reply_to=None, headers=None,
+                  idempotency_key=None, _opener=None) -> str:
     frm = f"{from_name} <{from_email}>" if from_name else from_email
     payload = {"From": frm, "To": to, "Subject": subject or "",
                "MessageStream": "outbound"}
@@ -320,9 +528,24 @@ def postmark_send(creds: dict, from_email, from_name, to, subject, text, html,
         payload["TextBody"] = text
     if html:
         payload["HtmlBody"] = html
+    if reply_to:
+        if isinstance(reply_to, (list, tuple)):
+            rt = ", ".join(str(x) for x in reply_to if x)
+        else:
+            rt = str(reply_to)
+        if rt:
+            payload["ReplyTo"] = rt
+    hdrs: dict = {}
     if message_id is not None:
         from . import msgid
-        payload["Headers"] = [{"Name": "Message-ID", "Value": msgid.make(message_id)}]
+        hdrs["Message-ID"] = msgid.make(message_id)
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if k and v is not None:
+                hdrs[str(k)] = str(v)
+    if hdrs:
+        payload["Headers"] = [{"Name": k, "Value": v}
+                              for k, v in hdrs.items()]
     st, p = _http("POST", f"{_PM_BASE}/email",
                   _pm_send_headers(creds.get("server_token", "")), payload,
                   _opener=_opener)
@@ -578,9 +801,11 @@ def refresh_domain(provider: str, creds: dict, remote_id: str) -> dict:
 
 
 def send(provider: str, creds: dict, from_email, from_name, to, subject,
-         text, html=None, message_id=None) -> str:
+         text, html=None, message_id=None, reply_to=None, headers=None,
+         idempotency_key=None) -> str:
     fn = _API.get(provider, {}).get("send")
     if not fn:
         raise ProviderError(f"{provider} cannot send through the API")
     return fn(creds, from_email, from_name, to, subject, text, html,
-              message_id=message_id)
+              message_id=message_id, reply_to=reply_to, headers=headers,
+              idempotency_key=idempotency_key)

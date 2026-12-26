@@ -258,6 +258,10 @@
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 5h6m-6 4h6m-6 4h4M5 3h14v18l-3-2-3 2-3-2-3 2zM9 17l2 2 4-4"/></svg>
       Review <span class="nav-count" id="nvReviewCount" hidden>0</span>
     </a>
+    <a href="#/replies" class="nav-item" data-view="replies">
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M9 7L4 12l5 5M4 12h10a6 6 0 016 6"/></svg>
+      Replies <span class="nav-count" id="nvRepliesCount" hidden>0</span>
+    </a>
     <div class="nav-section">Your list</div>
     <a href="#/contacts" class="nav-item" data-view="contacts">
       <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M17 4.6a3.5 3.5 0 010 6.8M21.5 20a6.5 6.5 0 00-4.5-6.2"/></svg>
@@ -534,7 +538,7 @@ function folderSvg(variant) {
 }
 
 // Routes that have their own sidebar entry — these need no back button.
-const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "assistant", "ai", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings", "updates"];
+const NV_NAV_ROUTES = ["home", "dashboard", "campaigns", "review", "replies", "assistant", "ai", "contacts", "companies", "prospect", "domain", "suppressions", "mailbox", "settings", "updates"];
 // For pages reached from Settings / deep links, where "back" should go.
 const NV_PARENT = {
   guide: "settings", suppressions: "settings", domain: "settings", data: "settings", members: "settings",
@@ -591,6 +595,7 @@ const HELD_REASON = {
   send_failed: "sending was stopped after a problem — open the campaign to see what to do",
   no_sender: "no connected mailbox or domain can send it",
   scheduled_future: "scheduled for a later time",
+  replies_unchecked: "waiting for a reply check",
 };
 function heldReasonText(k) { return HELD_REASON[k] || k.replace(/_/g, " "); }
 
@@ -621,6 +626,8 @@ NV.home = async (el) => {
   const m = dashR.metrics || {};
   const funnel = m.funnel || {};
   const pending = dashR.review_queue_count || 0;
+  const unreadReplies = Number(dashR.unread_replies) || 0;
+  setRepliesCount(unreadReplies);
   const camps = Array.isArray(campsR.campaigns) ? campsR.campaigns : [];
   paintCampaignAlerts(camps);
 
@@ -712,9 +719,17 @@ NV.home = async (el) => {
       <a class="w-dash-act" href="${r.href}">${esc(r.label)}</a>
     </li>`).join("")}</ul>`;
 
+  const replyTodo = unreadReplies > 0 ? {
+    dot: "info",
+    html: `${unreadReplies} new ${unreadReplies === 1 ? "reply" : "replies"}`,
+    label: "Read", href: "#/replies",
+  } : null;
+  const setupProblems = replyTodo ? [replyTodo, ...problemRows] : problemRows;
+
   // To do rows for normal mode, in priority order.
   const todoRows = [];
   if (!setupMode) {
+    if (replyTodo) todoRows.push(replyTodo);
     todoRows.push(...problemRows);
     if (!verified && mbxKnown) {
       if (hasMbx) {
@@ -845,7 +860,7 @@ NV.home = async (el) => {
   if (setupMode) {
     el.innerHTML = wrap(`
       ${headHtml}
-      ${problemRows.length ? `<section class="w-dash-card w-dash-todo-card">${todoList(problemRows)}</section>` : ""}
+      ${setupProblems.length ? `<section class="w-dash-card w-dash-todo-card">${todoList(setupProblems)}</section>` : ""}
       ${setupCard}
       ${campsCard}
     `);
@@ -1873,7 +1888,7 @@ async function approveFollowups(cid, list) {
   }
   return { approved, changed };
 }
-const NO_REPLIES_SEEN = `<strong>Outreach can’t see replies yet.</strong> Until you <a href="#/mailbox">connect an inbox for reading replies</a>, someone who answers can still get the follow-up. If they do answer, open the campaign and press <strong>They replied</strong>.`;
+const NO_REPLIES_SEEN = `<strong>Outreach can’t see replies yet.</strong> Until you <a href="#/domain">turn on replies</a> or <a href="#/mailbox">connect an inbox</a>, someone who answers can still get the follow-up. If they do answer, open the campaign and press <strong>They replied</strong>.`;
 
 // Compact per-campaign outcome chips for the list view. Shows what has
 // actually happened to this campaign's messages — sent / replied / bounced /
@@ -2546,7 +2561,7 @@ NV.campaign = async (el, id) => {
     unconfirmed = inState("unconfirmed");
   const goingOut = msgs.filter((m) => m.status === "approved" && !["failed", "blocked", "unconfirmed"].includes(m.issue?.state)).length;
   // One reason holding the whole campaign back, such as quiet hours.
-  const hold = msgs.find((m) => ["quiet_hours", "daily_limit"].includes(m.waiting?.reason))?.waiting.text;
+  const hold = msgs.find((m) => ["quiet_hours", "daily_limit", "replies_unchecked"].includes(m.waiting?.reason))?.waiting.text;
   const reasons = (list) => {
     const n = {};
     list.forEach((m) => { n[m.issue.text] = (n[m.issue.text] || 0) + 1; });
@@ -4403,6 +4418,271 @@ NV.review = async (el) => {
 };
 
 /* =====================================================================
+   Replies — answers received through Resend reply domains or mailboxes
+   ===================================================================== */
+function setRepliesCount(n) {
+  const el = document.getElementById("nvRepliesCount");
+  if (!el) return;
+  const count = Number(n) || 0;
+  el.hidden = !count;
+  el.textContent = String(count);
+}
+async function refreshRepliesBadge() {
+  try {
+    const d = await api("/api/dashboard");
+    setRepliesCount(d && d.unread_replies);
+  } catch (e) { /* next visit */ }
+}
+window.refreshRepliesBadge = refreshRepliesBadge;
+
+NV.replies = async (el) => {
+  const data = await api("/api/replies?limit=50");
+  let replies = Array.isArray(data.replies) ? data.replies.slice() : [];
+  let unread = Number(data.unread) || 0;
+  let connected = data.connected !== false;
+  let hasMore = !!data.has_more;
+
+  el.innerHTML = wrap(`
+    <div class="w-row">
+      <div class="w-grow">${wHead("Replies", "Answers to your campaign emails.")}</div>
+      <div class="w-row wrap">
+        <button type="button" class="btn" id="rpCheck">Check now</button>
+        <button type="button" class="btn" id="rpReadAll" ${unread > 0 ? "" : "hidden"}>Mark all read</button>
+      </div>
+    </div>
+    <div class="w-panel" id="rpPanel"></div>
+    <div class="w-row" style="justify-content:center;margin-top:12px" id="rpMoreWrap" hidden>
+      <button type="button" class="btn" id="rpMore">Show more</button>
+    </div>`);
+
+  const panel = $("#rpPanel", el);
+  const moreWrap = $("#rpMoreWrap", el);
+  const moreBtn = $("#rpMore", el);
+  const checkBtn = $("#rpCheck", el);
+  const readAllBtn = $("#rpReadAll", el);
+
+  const paintUnread = (n) => {
+    unread = Math.max(0, Number(n) || 0);
+    if (readAllBtn) readAllBtn.hidden = !(unread > 0);
+    setRepliesCount(unread);
+  };
+
+  const displayName = (r) => r.contact_name || r.from_name || r.from_email || "(no name)";
+  const rowHtml = (r) => {
+    const isUnread = !r.read;
+    return `<button type="button" class="w-reply-row${isUnread ? " is-unread" : ""}" data-reply="${esc(String(r.id))}">
+      <span class="w-reply-dot${isUnread ? "" : " is-read"}" aria-hidden="true"></span>
+      <span class="w-reply-main">
+        <span class="w-reply-top">
+          <span class="w-reply-name">${esc(displayName(r))}</span>
+          ${r.kind === "auto" ? `<span class="w-reply-tag">Auto-reply</span>` : ""}
+          <span class="w-reply-time" title="${esc(fmtDate(r.received_at, true))}">${esc(fmtWhen(r.received_at))}</span>
+        </span>
+        <span class="w-reply-subj">${esc(r.subject || "(no subject)")}</span>
+        ${r.preview ? `<span class="w-reply-prev">${esc(r.preview)}</span>` : ""}
+        ${r.campaign_id != null || r.campaign_name ? `<span class="w-reply-camp">${esc(r.campaign_name || "Campaign")}</span>` : ""}
+      </span>
+    </button>`;
+  };
+
+  const paintList = () => {
+    if (!replies.length) {
+      moreWrap.hidden = true;
+      if (!connected) {
+        panel.innerHTML = emptyState("mail", "Outreach can't see replies yet",
+          `Turn on replies for a Resend domain, or <a href="#/mailbox">connect an inbox</a> to check replies.`,
+          '<a class="btn primary" href="#/domain">Turn on replies</a>');
+      } else {
+        panel.innerHTML = `<div class="w-empty"><div class="w-empty-ic">${wic("inbox", "ic")}</div>
+          <h3>No replies yet.</h3> <p>Outreach checks about every 15 minutes.</p></div>`;
+      }
+      return;
+    }
+    panel.innerHTML = `<div class="w-reply-list">${replies.map(rowHtml).join("")}</div>`;
+    moreWrap.hidden = !hasMore;
+  };
+
+  const setLocalRead = (id, read) => {
+    const key = String(id);
+    replies.forEach((x) => { if (String(x.id) === key) x.read = !!read; });
+    const row = Array.from(panel.querySelectorAll("[data-reply]"))
+      .find((b) => b.dataset.reply === key);
+    if (!row) return;
+    row.classList.toggle("is-unread", !read);
+    const dot = row.querySelector(".w-reply-dot");
+    if (dot) dot.classList.toggle("is-read", !!read);
+  };
+
+  const showReplyModal = (r) => {
+    const fromHtml = r.from_name
+      ? `${esc(r.from_name)}${r.from_email ? ` &lt;${esc(r.from_email)}&gt;` : ""}`
+      : esc(r.from_email || "(unknown sender)");
+    const campaignHtml = r.campaign_id != null
+      ? `<a href="#/campaign/${esc(String(r.campaign_id))}">${esc(r.campaign_name || "Open campaign")}</a>`
+      : esc(r.campaign_name || "—");
+    const contactHtml = r.contact_id != null
+      ? `<a href="#/contact/${esc(String(r.contact_id))}">${esc(r.contact_name || "Open contact")}</a>`
+      : "—";
+    const target = String(r.reply_to || "").trim() || String(r.from_email || "").trim();
+    let subject = String(r.subject || "").trim();
+    if (subject && !/^re:/i.test(subject)) subject = "Re: " + subject;
+    else if (!subject) subject = "Re:";
+    const mailto = target
+      ? `mailto:${encodeURIComponent(target)}?subject=${encodeURIComponent(subject)}` : "";
+    const atts = Array.isArray(r.attachments) ? r.attachments.filter(Boolean).map(String) : [];
+    const attHtml = atts.length ? `
+      <div class="w-reply-attach">
+        <span class="w-label">Attachments</span>
+        <div class="w-reply-attnames">${atts.map((n) => `<span class="w-reply-attname">${esc(n)}</span>`).join("")}</div>
+        ${r.source === "resend"
+          ? `<a href="https://resend.com/emails" target="_blank" rel="noopener noreferrer">Open attachments in Resend</a>`
+          : `<span class="w-hint">Open the attachments in your mailbox.</span>`}
+      </div>` : "";
+    const note = r.kind === "auto"
+      ? "This looks like an automatic reply, so follow-ups were not stopped."
+      : "Follow-ups to this person in this campaign were stopped.";
+    const ferr = r.forward_error
+      ? `<div class="w-note warn">${wic("send")}<div>The email copy couldn't be sent.</div></div>` : "";
+    openModal(r.subject ? `Reply: ${r.subject}` : "Reply", `
+      <div class="w-reply-detail">
+        <div class="w-reply-fields">
+          <div><span class="k">From</span><span class="v">${fromHtml}</span></div>
+          <div><span class="k">Campaign</span><span class="v">${campaignHtml}</span></div>
+          <div><span class="k">Contact</span><span class="v">${contactHtml}</span></div>
+          <div><span class="k">Received</span><span class="v">${esc(fmtDate(r.received_at, true))}</span></div>
+        </div>
+        ${r.kind === "auto" ? `<div><span class="w-reply-tag">Auto-reply</span></div>` : ""}
+        <p class="w-hint" style="margin:0">${esc(note)}</p>
+        ${ferr}
+        <div class="w-reply-subject">${esc(r.subject || "(no subject)")}</div>
+        <div class="w-reply-body">${esc(r.body || "")}</div>
+        ${attHtml}
+      </div>
+      <div class="modal-actions">
+        ${mailto ? `<a class="btn primary" id="repAnswer" href="${esc(mailto)}">Answer by email</a>` : ""}
+        <button type="button" class="btn" id="repUnread">Mark unread</button>
+        <button type="button" class="btn danger" id="repDelete">Delete</button>
+        <button type="button" class="btn" id="repClose">Close</button>
+      </div>`);
+    const closeBtn = $("#repClose"), unreadBtn = $("#repUnread"), delBtn = $("#repDelete");
+    if (closeBtn) closeBtn.addEventListener("click", closeModal);
+    if (unreadBtn) unreadBtn.addEventListener("click", async () => {
+      if (unreadBtn.disabled) return;
+      unreadBtn.disabled = true;
+      const old = unreadBtn.textContent; unreadBtn.textContent = "Saving…";
+      try {
+        const m = await api(`/api/replies/${encodeURIComponent(String(r.id))}/read`, { body: { read: false } });
+        setLocalRead(r.id, false);
+        paintUnread(m && typeof m.unread === "number" ? m.unread : unread + 1);
+        closeModal();
+      } catch (e) {
+        toast((e && e.message) || "Something went wrong", "bad");
+        if (unreadBtn.isConnected) { unreadBtn.disabled = false; unreadBtn.textContent = old; }
+      }
+    });
+    if (delBtn) delBtn.addEventListener("click", async () => {
+      const question = r.source === "resend"
+        ? "Delete this reply from Outreach? It stays in Resend."
+        : "Delete this reply from Outreach? It stays in your mailbox.";
+      const ok = await confirmDialog(question,
+        { title: "Delete reply", confirmLabel: "Delete", danger: true });
+      if (!ok) { showReplyModal(r); return; }
+      try {
+        const m = await api(`/api/replies/${encodeURIComponent(String(r.id))}/delete`, { body: {} });
+        if (m && typeof m.unread === "number") setRepliesCount(m.unread);
+        closeModal();
+        toast("Reply deleted", "ok");
+        if (window.__navigate) window.__navigate(); else NV.replies(el);
+      } catch (e) {
+        toast((e && e.message) || "Something went wrong", "bad");
+        showReplyModal(r);
+      }
+    });
+  };
+
+  const openReplyDetail = async (id) => {
+    let reply;
+    try {
+      const r = await api(`/api/replies/${encodeURIComponent(String(id))}`);
+      reply = r && r.reply ? r.reply : null;
+    } catch (e) { toast((e && e.message) || "Couldn’t load this reply", "bad"); return; }
+    if (!reply) return toast("Couldn’t load this reply", "bad");
+    if (!reply.read) {
+      try {
+        const m = await api(`/api/replies/${encodeURIComponent(String(id))}/read`, { body: { read: true } });
+        reply.read = true;
+        setLocalRead(id, true);
+        paintUnread(m && typeof m.unread === "number" ? m.unread : Math.max(0, unread - 1));
+      } catch (e) { toast((e && e.message) || "Something went wrong", "bad"); }
+    }
+    showReplyModal(reply);
+  };
+
+  panel.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-reply]");
+    if (!row || !panel.contains(row)) return;
+    openReplyDetail(row.dataset.reply);
+  });
+
+  if (moreBtn) moreBtn.addEventListener("click", async () => {
+    if (moreBtn.disabled || !replies.length) return;
+    const before = replies[replies.length - 1].id;
+    moreBtn.disabled = true;
+    const old = moreBtn.textContent; moreBtn.textContent = "Loading…";
+    try {
+      const r = await api(`/api/replies?limit=50&before=${encodeURIComponent(String(before))}`);
+      const more = Array.isArray(r.replies) ? r.replies : [];
+      replies = replies.concat(more);
+      hasMore = !!r.has_more;
+      if (r.unread != null) paintUnread(r.unread);
+      const list = $(".w-reply-list", panel);
+      if (list && more.length) list.insertAdjacentHTML("beforeend", more.map(rowHtml).join(""));
+      else if (!list) paintList();
+      moreWrap.hidden = !hasMore;
+    } catch (e) {
+      toast((e && e.message) || "Something went wrong", "bad");
+    } finally {
+      if (moreBtn.isConnected) { moreBtn.disabled = false; moreBtn.textContent = old; }
+    }
+  });
+
+  if (checkBtn) checkBtn.addEventListener("click", async () => {
+    if (checkBtn.disabled) return;
+    checkBtn.disabled = true;
+    const old = checkBtn.textContent; checkBtn.textContent = "Checking…";
+    try {
+      const r = await api("/api/replies/check", { body: {} });
+      if (r && r.error) toast(r.error, "bad");
+      else {
+        const n = Number(r && r.new) || 0;
+        toast(n > 0 ? `${n} new repl${n === 1 ? "y" : "ies"}` : "No new replies", n > 0 ? "ok" : "");
+      }
+      if (window.__navigate) window.__navigate(); else NV.replies(el);
+    } catch (e) {
+      toast((e && e.message) || "Something went wrong", "bad");
+      if (checkBtn.isConnected) { checkBtn.disabled = false; checkBtn.textContent = old; }
+    }
+  });
+
+  if (readAllBtn) readAllBtn.addEventListener("click", async () => {
+    if (readAllBtn.disabled) return;
+    readAllBtn.disabled = true;
+    const old = readAllBtn.textContent; readAllBtn.textContent = "Marking…";
+    try {
+      await api("/api/replies/read-all", { body: {} });
+      toast("All marked read", "ok");
+      if (window.__navigate) window.__navigate(); else NV.replies(el);
+    } catch (e) {
+      toast((e && e.message) || "Something went wrong", "bad");
+      if (readAllBtn.isConnected) { readAllBtn.disabled = false; readAllBtn.textContent = old; }
+    }
+  });
+
+  paintUnread(unread);
+  paintList();
+};
+
+/* =====================================================================
    Contacts
    ===================================================================== */
 function emailChip(status) {
@@ -5310,7 +5590,7 @@ NV.domain = async (el) => {
   const rows = saved.map((d) => `
     <tr data-domrow="${d.id}"><td style="font-family:var(--w-mono)">${esc(d.domain)}</td>
       <td><span class="w-status ${d.role === "sending" ? "review" : "neutral"}">${esc(d.role)}</span></td>
-      <td>${statusCell(d)}${provCell(d)}</td>
+      <td>${statusCell(d)}${provCell(d)}${repliesRowHtml(d)}</td>
       <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-prov="${d.id}">${d.provider ? "Manage provider" : "Connect provider"}</button>
         <button class="btn sm primary" data-verify="${d.id}" data-domain="${esc(d.domain)}">Check DNS</button>
         <button class="btn sm ghost" data-del-domain="${d.id}">Remove</button></td></tr>`).join("")
@@ -5327,8 +5607,7 @@ NV.domain = async (el) => {
           <input type="text" id="dm_selector" placeholder="DKIM selector (optional)" style="max-width:190px">
           <button class="btn primary sm" id="dm_add">Save domain</button></div>
         <p class="w-hint">“Check DNS” connects a domain by confirming its SPF &amp; DMARC (and DKIM, if you give the selector) are published. Add the records below first, then check.</p></div></div>
-    ${saved.filter(d => d.provider === "resend").map(d =>
-      `<div class="w-panel"><div class="w-panel-body">${replyGuide(d.domain)}</div></div>`).join("")}
+    ${saved.some(d => d.provider === "resend") ? `<div class="w-note" style="margin-bottom:14px">${wic("mail")}<div>${replyNoteHtml()}</div></div>` : ""}
     <div class="w-panel"><div class="w-panel-head"><h2>DNS record guidance</h2></div><div class="w-panel-body">
       <div class="w-row wrap">
         <input type="text" id="dr_domain" placeholder="example.com" style="max-width:220px" list="dm_saved">
@@ -5355,7 +5634,8 @@ NV.domain = async (el) => {
       // Update this row's status badge in place (no full re-render — keeps the modal).
       const row = el.querySelector(`tr[data-domrow="${b.dataset.verify}"]`);
       const domain = byId(b.dataset.verify);
-      if (row && row.children[2]) row.children[2].innerHTML = statusCell(r) + provCell(domain);
+      if (domain) { domain.verified_at = r.verified_at; domain.last_checked_at = r.last_checked_at; }
+      if (row && row.children[2]) row.children[2].innerHTML = statusCell(r) + provCell(domain) + repliesRowHtml(domain);
       domainVerifyModal(b.dataset.domain, r, domain.provider);
     } catch (e) { toast(e.message, "bad"); }
     finally { b.disabled = false; b.textContent = label; }
@@ -5367,6 +5647,12 @@ NV.domain = async (el) => {
   }));
   $$("[data-prov]", el).forEach((b) => b.addEventListener("click", () =>
     domainProviderModal(byId(b.dataset.prov), CAT, pcat.secrets_available !== false)));
+  el.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-replies]");
+    if (!b || !el.contains(b)) return;
+    const d = byId(b.dataset.replies);
+    if (d) openDomainRepliesModal(d);
+  });
   $("#dr_go").addEventListener("click", async () => {
     const p = new URLSearchParams();
     p.set("domain", $("#dr_domain").value.trim());
@@ -5385,20 +5671,8 @@ NV.domain = async (el) => {
     } catch (e) { toast(e.message, "bad"); }
   });
 };
-function replyGuide(domain, expanded = false) {
-  return `<details ${expanded ? "open" : ""}>
-    <summary style="cursor:pointer"><strong>Receive replies at @${esc(domain)} · GoDaddy + Resend</strong></summary>
-    <p>Sending and receiving are separate. Choose where replies should arrive before editing DNS.</p>
-    <p class="w-note">Already use a mailbox for this domain? Keep its MX records. To track replies in Outreach, connect the receiving account in <a href="#/mailbox" data-reply-mailbox>My Mailbox</a>, verify Replies (IMAP), then select <strong>Check inbox now</strong>.</p>
-    <p>To receive all mail for this domain in Resend instead, follow these steps.</p>
-    <ol style="padding-left:20px;line-height:1.6">
-      <li>Open <a href="https://resend.com/domains" target="_blank" rel="noopener">Resend Domains</a>, select <strong>${esc(domain)}</strong> and enable <strong>Receiving</strong>. Copy the receiving MX value and priority.</li>
-      <li>In <a href="https://dcc.godaddy.com/" target="_blank" rel="noopener">GoDaddy Domain Portfolio</a>, select your domain → DNS → Add New Record → MX. For the root domain enter <code>@</code> as Name. For a subdomain enter only its prefix. Paste the value and priority from Resend, keep the default TTL and save. Leave the existing <code>send</code> record alone.</li>
-      <li>In Resend, select <strong>Verify DNS Records</strong>. Once verified, run <strong>Check DNS</strong> here and compare the incoming MX host with Resend.</li>
-      <li>From another account, email your exact campaign sender address. Open <a href="https://resend.com/emails" target="_blank" rel="noopener">Resend Emails</a> → <strong>Receiving</strong> and look for the test message.</li>
-    </ol>
-    <p class="w-hint">Outreach does not import replies directly from Resend. Check Resend before sending follow-ups. <a href="https://resend.com/docs/guides/dns/godaddy" target="_blank" rel="noopener">GoDaddy setup guide</a></p>
-  </details>`;
+function replyNoteHtml() {
+  return `To track replies, turn on replies for a verified Resend domain with <strong>Turn on replies</strong>, or connect a mailbox in <a href="#/mailbox" data-reply-mailbox>My Mailbox</a>.`;
 }
 
 function replyMxStatus(mx) {
@@ -5406,6 +5680,236 @@ function replyMxStatus(mx) {
   if (!mx.found) return "No incoming MX record found. Check your reply setup.";
   if (!(mx.hosts || []).some(Boolean)) return "This domain declares that it does not accept mail.";
   return "MX found. Send a test message to confirm delivery.";
+}
+
+function recRows(recs) {
+  return (recs && recs.length)
+    ? `<div class="w-provrecs">${recs.map((r) => {
+        const name = r.name == null ? "" : String(r.name);
+        const value = r.value == null ? "" : String(r.value);
+        const copy = (text, label) => text !== ""
+          ? `<button type="button" class="btn sm w-copy" data-copy="${esc(text)}" aria-label="Copy ${esc(label)}">Copy</button>` : "";
+        return `<div class="w-provrec">
+          <span class="w-provrec-tag">${esc(r.label || r.type || "Record")} · ${esc(r.type || "")}${r.status ? ` <span class="w-status ${r.status === "verified" ? "sent" : (r.status === "failed" ? "warn" : "neutral")}" style="margin-left:6px">${esc(r.status)}</span>` : ""}</span>
+          <div class="w-provrec-kv"><span class="w-muted">Name</span><code>${esc(name)}</code>${copy(name, "name")}</div>
+          <div class="w-provrec-kv"><span class="w-muted">Value</span><code>${esc(value)}</code>${copy(value, "value")}</div>
+          ${r.priority != null ? `<div class="w-provrec-kv"><span class="w-muted">Priority</span><code>${esc(String(r.priority))}</code>${copy(String(r.priority), "priority")}</div>` : ""}
+        </div>`;
+      }).join("")}</div>`
+    : `<p class="w-hint">No DNS records returned yet.</p>`;
+}
+
+async function copyToClipboard(text) {
+  const value = String(text == null ? "" : text);
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (e) { /* try the fallback below */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (e) { return false; }
+}
+
+function wireCopyButtons(root) {
+  if (!root) return;
+  root.querySelectorAll("[data-copy]").forEach((b) => {
+    if (b.dataset.copyWired) return;
+    b.dataset.copyWired = "1";
+    b.addEventListener("click", async () => {
+      const ok = await copyToClipboard(b.dataset.copy || "");
+      const old = b.textContent;
+      b.textContent = ok ? "Copied" : "Copy failed";
+      if (!ok) toast("Couldn’t copy. Select the text instead.", "bad");
+      setTimeout(() => { if (b.isConnected) b.textContent = old; }, 1400);
+    });
+  });
+}
+
+function repliesStatusInfo(r) {
+  const s = (r && r.status) || "off";
+  if (s === "verified") return { s, label: "On", cls: "sent" };
+  if (s === "pending") return { s, label: "Waiting for DNS", cls: "scheduled" };
+  if (s === "failed") return { s, label: "Problem", cls: "bounced" };
+  return { s: "off", label: "Off", cls: "neutral" };
+}
+
+function repliesRowHtml(d) {
+  if (!d || d.provider !== "resend" || d.provider_status !== "verified") return "";
+  const info = repliesStatusInfo(d.replies);
+  const sid = esc(String(d.id));
+  return `<div class="w-replies-row" data-replies-for="${sid}">
+    <span class="w-status ${info.cls}">Replies: ${esc(info.label)}</span>
+    <button type="button" class="btn sm" data-replies="${sid}">${info.s === "off" ? "Turn on replies" : "Replies"}</button>
+  </div>`;
+}
+
+function refreshDomainRepliesRow(dom) {
+  if (!dom) return;
+  const row = Array.from(document.querySelectorAll("tr[data-domrow]"))
+    .find((tr) => tr.dataset.domrow === String(dom.id));
+  if (!row) return;
+  const old = row.querySelector("[data-replies-for]");
+  const html = repliesRowHtml(dom);
+  if (old) {
+    if (html) old.outerHTML = html; else old.remove();
+  } else if (html && row.children[2]) {
+    row.children[2].insertAdjacentHTML("beforeend", html);
+  }
+}
+
+function openDomainRepliesModal(dom) {
+  if (!dom) return;
+  const idPart = encodeURIComponent(String(dom.id));
+
+  const finish = (next) => {
+    dom.replies = next || {};
+    refreshDomainRepliesRow(dom);
+    render();
+  };
+
+  const busy = (pressed, label) => {
+    const all = $$("#modalBody button");
+    const saved = all.map((b) => ({ b, text: b.textContent, disabled: b.disabled }));
+    all.forEach((b) => { b.disabled = true; });
+    if (pressed) pressed.textContent = label;
+    return () => saved.forEach(({ b, text, disabled }) => {
+      if (b.isConnected) { b.disabled = disabled; b.textContent = text; }
+    });
+  };
+
+  const runBtn = async (btn, busyLabel, path, payload, after) => {
+    if (!btn || btn.disabled) return;
+    const restore = busy(btn, busyLabel);
+    try {
+      const r = await api(path, { body: payload || {} });
+      finish(r && r.replies);
+      if (after) after(r && r.replies || {});
+    } catch (e) {
+      restore();
+      toast((e && e.message) || "Something went wrong", "bad");
+    }
+  };
+
+  function render() {
+    const body = $("#modalBody");
+    if (!body) return;
+    const r = Object.assign({
+      status: "off", records: [], forward_to: null, checked_at: null, error: null,
+    }, dom.replies || {});
+    const status = r.status || "off";
+
+    if (status === "pending" || status === "failed") {
+      const recs = Array.isArray(r.records) ? r.records : [];
+      const intro = r.checked_at
+        ? "Replies stopped working because the DNS records can't be found. Check these records."
+        : status === "failed"
+          ? "Replies still need DNS records before they will work."
+          : "Add these DNS records to finish turning on replies.";
+      body.innerHTML = `
+        <p style="margin:0 0 12px">${intro}</p>
+        ${r.error ? `<div class="w-note ${status === "failed" ? "bad" : "warn"}" style="margin-bottom:12px">${wic("send")}<div>${esc(r.error)}</div></div>` : ""}
+        <label class="w-label">DNS records to publish</label>
+        ${recs.length ? recRows(recs)
+          : `<p class="w-hint">Open <a href="https://resend.com/domains" target="_blank" rel="noopener noreferrer">Resend Domains</a> and copy the records from there.</p>`}
+        <label class="w-label" style="margin-top:14px">Where to add these</label>
+        ${dnsHostGuideHtml("rp", dom.domain)}
+        <p class="w-hint">DNS changes can take a few minutes to a few hours.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="rp_close">Close</button>
+          <button type="button" class="btn primary" id="rp_check">Check again</button>
+        </div>`;
+      wireDnsHostGuide("rp", dom.domain);
+      $("#rp_close", body).addEventListener("click", closeModal);
+      $("#rp_check", body).addEventListener("click", (e) => {
+        runBtn(e.currentTarget, "Checking…", `/api/domains/${idPart}/replies/refresh`, {}, (next) => {
+          if (next.status === "verified") toast("Replies are on", "ok");
+          else if (next.status === "failed") toast(next.error || "Replies aren’t working yet", "bad");
+          else toast("Still waiting for DNS", "warn");
+        });
+      });
+      wireCopyButtons(body);
+      return;
+    }
+
+    if (status === "verified") {
+      const replyAddr = r.domain || (dom.domain ? "reply." + dom.domain : "");
+      body.innerHTML = `
+        <div class="w-note ok" style="margin:0 0 14px">${wic("check")}<div><strong>Replies are on</strong>${replyAddr ? `<br><span class="w-li-sub">Answers go to <code>${esc(replyAddr)}</code></span>` : ""}${r.checked_at ? `<br><span class="w-li-sub">Checked ${esc(fmtWhen(r.checked_at))}</span>` : ""}</div></div>
+        ${r.error ? `<div class="w-note bad" style="margin-bottom:14px">${wic("send")}<div>${esc(r.error)}</div></div>` : ""}
+        <div class="w-field">
+          <label class="w-label" for="rp_forward">Send me a copy at</label>
+          <input type="email" id="rp_forward" value="${esc(r.forward_to || "")}" placeholder="you@example.com" autocomplete="email">
+          <p class="w-hint">Answer the copy and it goes straight to the person. Leave empty for no copy.</p>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn danger" id="rp_off">Turn off</button>
+          <span class="w-grow"></span>
+          <button type="button" class="btn" id="rp_close">Close</button>
+          <button type="button" class="btn primary" id="rp_save">Save</button>
+        </div>`;
+      $("#rp_close", body).addEventListener("click", closeModal);
+      $("#rp_save", body).addEventListener("click", (e) => {
+        const forward = $("#rp_forward", body).value.trim();
+        runBtn(e.currentTarget, "Saving…", `/api/domains/${idPart}/replies/update`, { forward_to: forward },
+          () => toast("Saved", "ok"));
+      });
+      $("#rp_off", body).addEventListener("click", async () => {
+        const ok = await confirmDialog("Replies to emails you already sent won't be tracked any more, and those people can still get follow-ups.",
+          { title: "Turn off replies", confirmLabel: "Turn off", danger: true });
+        if (!ok) { openDomainRepliesModal(dom); return; }
+        try {
+          const res = await api(`/api/domains/${idPart}/replies/disable`, { body: {} });
+          dom.replies = (res && res.replies) || {};
+          refreshDomainRepliesRow(dom);
+          closeModal();
+          toast("Replies turned off", "ok");
+        } catch (e) {
+          toast((e && e.message) || "Something went wrong", "bad");
+          openDomainRepliesModal(dom);
+        }
+      });
+      return;
+    }
+
+    { // off
+      body.innerHTML = `
+        <p style="margin:0 0 14px">People's answers will go to <code>reply.${esc(dom.domain)}</code>. Outreach reads them, stops that person's follow-ups in the campaign and shows them on the Replies page. Your current email and sending records stay as they are.</p>
+        <div class="w-field">
+          <label class="w-label" for="rp_forward">Send me a copy at</label>
+          <input type="email" id="rp_forward" value="${esc((ME && ME.email) || "")}" placeholder="you@example.com" autocomplete="email">
+          <p class="w-hint">Answer the copy and it goes straight to the person. Leave empty for no copy.</p>
+        </div>
+        <p class="w-hint">Uses one of your Resend domains (3 on the free plan). Your Resend key needs Full access.</p>
+        <p class="w-hint">Only emails sent after this is on are covered.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="rp_close">Cancel</button>
+          <button type="button" class="btn primary" id="rp_enable">Turn on replies</button>
+        </div>`;
+      $("#rp_close", body).addEventListener("click", closeModal);
+      $("#rp_enable", body).addEventListener("click", (e) => {
+        const forward = $("#rp_forward", body).value.trim();
+        runBtn(e.currentTarget, "Turning on…", `/api/domains/${idPart}/replies/enable`, { forward_to: forward }, (next) => {
+          if (next.status === "verified") toast("Replies are on", "ok");
+          else if (next.status === "failed") toast(next.error || "Couldn’t turn on replies yet", "bad");
+          else toast("Add the DNS records to finish", "ok");
+        });
+      });
+    }
+  }
+
+  openModal(`Replies for ${dom.domain}`, "");
+  render();
 }
 
 function domainVerifyModal(domain, r, provider) {
@@ -5433,7 +5937,7 @@ function domainVerifyModal(domain, r, provider) {
       : `<strong>${esc(domain)}</strong> is missing one or more records. Generate them below, add them at your DNS host, wait for DNS to propagate (minutes to a few hours), then check again.`}</p>
     <ul class="w-list" style="border:1px solid var(--w-line);border-radius:8px;overflow:hidden">${items}</ul>
     <p class="w-hint">Checked live in DNS via ${esc(r.via || "lookup")}.${r.dkim ? "" : " Add a DKIM selector on the domain to check DKIM too."}</p>
-    ${provider === "resend" ? replyGuide(domain, !hosts.length) : ""}
+    ${provider === "resend" ? `<div class="w-note" style="margin:12px 0 0">${wic("mail")}<div>${replyNoteHtml()}</div></div>` : ""}
     <div class="modal-actions"><button class="btn primary" id="dv_close">Close</button></div>`);
   $("#dv_close").addEventListener("click", closeModal);
   $("#modalBody [data-reply-mailbox]")?.addEventListener("click", closeModal);
@@ -5448,21 +5952,13 @@ function domainProviderModal(dom, catalog, secretsOk) {
   let cur = Object.assign({}, dom);
   let picked = cur.provider || null;
 
-  const recRows = (recs) => (recs && recs.length)
-    ? `<div class="w-provrecs">${recs.map((r) => `
-        <div class="w-provrec">
-          <span class="w-provrec-tag">${esc(r.label || r.type)} · ${esc(r.type)}${r.status ? ` <span class="w-status ${r.status === "verified" ? "sent" : (r.status === "failed" ? "warn" : "neutral")}" style="margin-left:6px">${esc(r.status)}</span>` : ""}</span>
-          <div class="w-provrec-kv"><span class="w-muted">Name</span><code>${esc(r.name)}</code></div>
-          <div class="w-provrec-kv"><span class="w-muted">Value</span><code>${esc(r.value)}</code></div>
-          ${r.priority != null ? `<div class="w-provrec-kv"><span class="w-muted">Priority</span><code>${esc(String(r.priority))}</code></div>` : ""}
-        </div>`).join("")}</div>`
-    : `<p class="w-hint">No DNS records returned yet.</p>`;
-
   const steps = (p) => `<ol class="w-steps">${(p.steps || []).map((s) => `<li>${esc(s)}</li>`).join("")}</ol>`;
 
   function renderConnected() {
     const p = catalog.find((c) => c.id === cur.provider) || { label: cur.provider };
     const verified = cur.provider_status === "verified";
+    const repliesOn = ((cur.replies && cur.replies.status) || "off") === "verified";
+    const showNextReplies = verified && cur.provider === "resend" && !repliesOn;
     $("#modalBody").innerHTML = `
       <div class="w-note ${verified ? "ok" : "warn"}" style="margin:0 0 14px">${wic(verified ? "check" : "mail")}
         <div><strong>${esc(p.label)} — ${verified ? "verified" : (cur.provider_status || "pending")}.</strong>
@@ -5476,11 +5972,25 @@ function domainProviderModal(dom, catalog, secretsOk) {
         ${dnsHostGuideHtml("prov", dom.domain)}
         <p class="w-hint">DNS changes take a few minutes to a couple of hours; click Re-check until it verifies.${p.verify_note ? " " + esc(p.verify_note) : ""}</p>` : ""}
       <p class="w-hint" style="margin-top:12px">From address for this domain: <code>${esc(cur.from_email || "—")}</code>${cur.from_name ? ` (${esc(cur.from_name)})` : ""}</p>
+      ${showNextReplies ? `<div class="w-row" style="margin-top:12px">
+        <span class="w-grow w-hint" style="margin:0">Next, let Outreach receive replies for this domain.</span>
+        <button type="button" class="btn sm primary" id="prov_next_replies">Next: turn on replies</button></div>` : ""}
       <div class="modal-actions">
         <button class="btn" id="prov_disc">Disconnect</button>
         <button class="btn primary" id="prov_recheck">Re-check verification</button>
       </div>`;
     wireDnsHostGuide("prov", dom.domain);
+    wireCopyButtons($("#modalBody"));
+    const nextReplies = $("#prov_next_replies");
+    if (nextReplies) nextReplies.addEventListener("click", () => {
+      Object.assign(dom, {
+        provider: cur.provider, provider_status: cur.provider_status,
+        verified_at: cur.verified_at, provider_records: cur.provider_records,
+        from_email: cur.from_email || dom.from_email, from_name: cur.from_name || dom.from_name,
+      });
+      closeModal();
+      openDomainRepliesModal(dom);
+    });
     $("#prov_recheck").addEventListener("click", async (e) => {
       const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Checking…";
       try {

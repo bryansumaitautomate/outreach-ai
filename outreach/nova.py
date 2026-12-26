@@ -850,7 +850,8 @@ _HELD = {"quiet_hours": "it is quiet hours", "daily_limit_reached": "today's lim
          "rate_capped": "they go out in batches", "suppressed": "on your do-not-email list",
          "send_error": "sending failed, and the reason is on each contact in the campaign",
          "send_failed": "sending was stopped after a problem, and the campaign shows what to do",
-         "recipient_changed": "the address changed", "stale_state": "the draft or campaign changed"}
+         "recipient_changed": "the address changed", "stale_state": "the draft or campaign changed",
+         "replies_unchecked": "waiting for a reply check"}
 
 
 def _send(conn, action, chosen):

@@ -58,9 +58,9 @@
 <li>contacts, such as names, email addresses, phone numbers, titles, LinkedIn and location details, custom fields, and email deliverability status;</li>
 <li>lists, campaign settings, email templates, schedules and time zones;</li>
 <li>drafts and sent emails, including subjects, bodies, recipients and status;</li>
-<li>records of replies and bounces, the suppression list of addresses that must not be emailed, meetings, and activity history that shows when items were added and what happened to them.</li>
+<li>records of replies and bounces, including for replies the sender, subject, text, received time and attachment names, the suppression list of addresses that must not be emailed, meetings, and activity history that shows when items were added and what happened to them.</li>
 </ul>
-<p>Contacts and other data can also be imported from a CSV file or added through Nova. When a member connects an email service or mailbox, the app sends approved emails through it and may receive delivery information from it.</p>
+<p>Contacts and other data can also be imported from a CSV file or added through Nova. When a member connects an email service or mailbox, the app sends approved emails through it and may receive delivery information from it. Replies received through a Resend reply address or matched in a connected mailbox are stored as described under <a href="#keys-mailboxes-inbox">Keys, mailboxes and inbox</a>.</p>
 </section>
 
 <section class="legal-section" id="nova-and-ai">
@@ -76,7 +76,8 @@
 <section class="legal-section" id="keys-mailboxes-inbox">
 <h2>Keys, mailboxes and inbox</h2>
 <p>Saved AI provider keys, people-enrichment keys (Hunter and Apollo), email provider credentials and mailbox passwords are stored encrypted. They are not shown again in full. Key records may keep a short hint, such as the last few characters, so you can recognise them.</p>
-<p>If you connect a mailbox, Outreach stores the connection details (server addresses, ports, username, from address, display name and the encrypted password or key). Once reply checking (IMAP) is verified for a mailbox, the scheduled worker reads it automatically about every 15 minutes. A member can also press Check inbox now. Outreach opens the mailbox read-only and uses peek reads, so messages are not marked as read. It looks at recent messages from about the last 14 days (up to 100 at a time) in the chosen mailbox folder, reading them generally to find replies and bounces, and other messages for review, not only replies. For each processed message, we keep its Message-ID (or a hash of the message), whether it was a reply, bounce or unclear, the matched address and sent email, the action taken and a short detail line. We do not keep the full message body in Outreach. A matched reply stops later follow-ups, and a hard bounce adds the address to the suppression list. Removing the mailbox stops this checking.</p>
+<p>If you connect a mailbox, Outreach stores the connection details (server addresses, ports, username, from address, display name and the encrypted password or key). Once reply checking (IMAP) is verified for a mailbox, the scheduled worker reads it automatically about every 15 minutes. A member can also press Check inbox now. Outreach opens the mailbox read-only and uses peek reads, so messages are not marked as read. It looks at recent messages from about the last 14 days (up to 100 at a time) in the chosen mailbox folder, reading them generally to find replies and bounces, and other messages for review, not only replies. For each processed message, we keep its Message-ID (or a hash of the message), whether it was a reply, bounce or unclear, the matched address and sent email, the action taken and a short detail line. When a message is matched as a reply, we also store its sender, subject, text, received time and attachment names (not attachment files). A matched reply stops later follow-ups, and a hard bounce adds the address to the suppression list. Removing the mailbox stops this checking.</p>
+<p>If a member turns on replies for a Resend domain, Outreach reads emails sent to that member's reply addresses from their Resend account about every 15 minutes. It stores the sender, subject, text, received time and attachment names (not attachment files), and shows them to people in that workspace. It can also send a copy to the address the member chose. Replies matched in a connected mailbox are stored the same way. Members can delete stored replies. Replies are checked before scheduled follow-ups are sent; if Outreach cannot check for replies, follow-ups wait.</p>
 </section>
 
 <section class="legal-section" id="outside-services">
@@ -86,7 +87,7 @@
 <li><strong>Vercel</strong> hosts the app. As the host, it may process technical data such as IP addresses and request logs.</li>
 <li><strong>Supabase</strong> hosts the database.</li>
 <li><strong>Your AI provider</strong> receives the chat content, memory notes, workspace summary, contact details or file contents needed for Nova or AI drafting. The providers offered are Anthropic (Claude), OpenAI, Google (Gemini), Groq, OpenRouter, DeepSeek and xAI. Their own terms and privacy policies apply, and their charges are yours.</li>
-<li><strong>Your email service or mailbox</strong> sends emails and may receive delivery and reply data. Examples include Resend, Postmark, SendGrid, Amazon SES, Mailgun, Brevo or your own SMTP server; Outreach also supports other providers.</li>
+<li><strong>Your email service or mailbox</strong> sends emails and may receive delivery and reply data. Examples include Resend, Postmark, SendGrid, Amazon SES, Mailgun, Brevo or your own SMTP server; Outreach also supports other providers. When a member turns on replies for a Resend domain, Outreach reads replies from that member's Resend account.</li>
 <li><strong>Hunter and Apollo</strong> receive a company domain and your key when you ask Outreach to find people and have added your own key for that provider.</li>
 <li><strong>OpenStreetMap-based services</strong> (Nominatim, Overpass, Photon and OpenStreetMap map tiles) receive search text, addresses or map positions when you search for places or companies, or use the map.</li>
 <li><strong>Public DNS services</strong>, including Google's public DNS service, receive domain names when the app checks email deliverability or a sending domain's DNS records.</li>
@@ -104,7 +105,7 @@
 
 <section class="legal-section" id="choices">
 <h2>Your choices</h2>
-<p>You can edit your display name and password. You can edit or delete contacts, companies, campaigns, chats and memory notes. You can remove saved AI, enrichment and email-provider keys, and remove mailboxes. The app offers CSV export for contacts and companies. You can also remove people from a campaign, delete lists and remove suppression-list entries you are allowed to manage.</p>
+<p>You can edit your display name and password. You can edit or delete contacts, companies, campaigns, chats, memory notes and stored replies. You can remove saved AI, enrichment and email-provider keys, and remove mailboxes. The app offers CSV export for contacts and companies. You can also remove people from a campaign, delete lists and remove suppression-list entries you are allowed to manage.</p>
 <p>Members cannot delete their own account in the app yet. To remove an account, ask the person who gave you access to Outreach. A workspace owner can remove other members from their workspace.</p>
 <p>Some records, such as opt-outs and bounce entries, may be kept after deletion so that people are not emailed again, unless a member allowed to manage that entry removes it. Deleting something in Outreach does not delete copies held by outside services, such as your AI provider or email provider.</p>
 </section>

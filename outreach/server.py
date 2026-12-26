@@ -142,6 +142,16 @@ ROUTES = [
     ("POST",   r"^/api/domains/(?P<domain_id>\d+)/provider/connect$", api.domain_provider_connect),
     ("POST",   r"^/api/domains/(?P<domain_id>\d+)/provider/refresh$", api.domain_provider_refresh),
     ("POST",   r"^/api/domains/(?P<domain_id>\d+)/provider/disconnect$", api.domain_provider_disconnect),
+    ("POST",   r"^/api/domains/(?P<domain_id>\d+)/replies/enable$", api.domain_replies_enable),
+    ("POST",   r"^/api/domains/(?P<domain_id>\d+)/replies/refresh$", api.domain_replies_refresh),
+    ("POST",   r"^/api/domains/(?P<domain_id>\d+)/replies/update$", api.domain_replies_update),
+    ("POST",   r"^/api/domains/(?P<domain_id>\d+)/replies/disable$", api.domain_replies_disable),
+    ("GET",    r"^/api/replies$", api.replies_list),
+    ("POST",   r"^/api/replies/check$", api.replies_check),
+    ("POST",   r"^/api/replies/read-all$", api.replies_read_all),
+    ("GET",    r"^/api/replies/(?P<reply_id>\d+)$", api.reply_get),
+    ("POST",   r"^/api/replies/(?P<reply_id>\d+)/read$", api.reply_read),
+    ("POST",   r"^/api/replies/(?P<reply_id>\d+)/delete$", api.reply_delete),
     ("GET",    r"^/api/domain-records$", api.domain_records),
     ("GET",    r"^/api/readiness$", api.readiness_get),
     ("POST",   r"^/api/readiness/smtp-check$", api.readiness_smtp_check),
@@ -526,6 +536,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_api(self, path: str, params: dict) -> None:
         from . import models
         models.set_actor(None)  # clear any stale actor if the thread is reused
+        api.set_login_email(None)
 
         # Inbound delivery webhook (bounces/complaints): handled BEFORE the JSON
         # body is read, because signature verification needs the exact raw
@@ -574,6 +585,7 @@ class Handler(BaseHTTPRequestHandler):
             # owner_email, so reads/writes and event attribution all follow the
             # active workspace. Falls back to the member's own if access lapsed.
             models.set_actor(auth.active_workspace_for(self.conn, user))
+            api.set_login_email(user["email"])
 
         if path == "/api/assistant/memory":
             self._json(200, api.assistant_memory(self.conn, user["id"], self.command, body))

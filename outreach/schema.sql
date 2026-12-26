@@ -191,6 +191,14 @@ CREATE TABLE IF NOT EXISTS sending_domains (
     return_path_domain TEXT,
     from_email TEXT,
     from_name TEXT,
+    -- Receiving replies through Resend (reply.<domain>). NULL=off.
+    reply_domain TEXT,
+    reply_remote_id TEXT,
+    reply_status TEXT,
+    reply_records TEXT,
+    reply_forward_to TEXT,
+    reply_checked_at TEXT,
+    reply_error TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -310,10 +318,40 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     status           TEXT NOT NULL DEFAULT 'active',
     smtp_verified_at TEXT,
     imap_verified_at TEXT,
+    check_error      TEXT,
+    checked_at       TEXT,
     created_at       TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_mailboxes_owner ON mailboxes(owner_email);
+
+-- Replies read by polling Resend's receiving API or a member's IMAP mailbox.
+-- The uid is the same ledger uid recorded in inbound_events, so deleting a
+-- row here never causes the same email to be imported again.
+CREATE TABLE IF NOT EXISTS replies (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_email      TEXT,
+    uid              TEXT NOT NULL UNIQUE,
+    message_id       INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    campaign_id      INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+    contact_id       INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+    kind             TEXT NOT NULL,
+    from_email       TEXT,
+    from_name        TEXT,
+    reply_to         TEXT,
+    subject          TEXT,
+    body             TEXT,
+    attachments      TEXT NOT NULL DEFAULT '[]',
+    received_at      TEXT,
+    read_at          TEXT,
+    forward_to       TEXT,
+    forwarded_at     TEXT,
+    forward_attempts INTEGER NOT NULL DEFAULT 0,
+    forward_error    TEXT,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_replies_owner_received
+    ON replies(owner_email, received_at);
 
 CREATE TABLE IF NOT EXISTS nova_threads (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

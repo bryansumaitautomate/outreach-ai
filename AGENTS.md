@@ -19,6 +19,7 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
 
 - `outreach/server.py`: routes, auth gate. `api.py`: handlers. `models.py`: data and business rules.
 - `outreach/history.py`: when a contact, company or campaign was added and every step since.
+- `outreach/replies.py`: polling Resend's receiving API (per-message signed `reply.<domain>` addresses) and forwarding reply copies; stores replies and stops follow-ups together. `msgid.py`: signed outbound Message-IDs and reply addresses.
 - `outreach/worker.py`: scheduled sending and reply polling (`POST /api/worker/run`, every 15 min from n8n).
 - `outreach/assistant.py`: Nova's prompt and action validation. `nova.py`: chats, turns, approval cards.
   Its actions run in `api._run_nova_action`. `outreach/filetext.py`: reads Nova's attached files and images (in memory only).
@@ -61,6 +62,7 @@ It needs `psycopg`, `cryptography` and a scratch server, never one with real dat
   it automatically (`mailer.UNCONFIRMED`); a person picks "It was sent" or "Send again". Resend is exempt: it gets an
   idempotency key, valid for 24 hours.
 - **Isolation:** scope every member-facing query with `models._scope()`. No actor (worker, tests) means unscoped.
+- **Replies:** replies are checked before follow-ups send; if a check fails follow-ups wait; reply addresses are signed; only mail to a signed address is stored; a stored reply and its stop commit together.
 - **Suppression:** opt-outs and bounces always win. Rows with a NULL owner apply to every workspace.
 - **Time zones:** quiet hours use the campaign's own zone.
 - **Secrets:** stored encrypted through `secrets.py`; never log or return them.

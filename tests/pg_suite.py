@@ -269,7 +269,10 @@ def main():
     admin.execute(f"CREATE DATABASE {PREFIX}tpl")
     config.PG_DSN = dsn(PREFIX + "tpl")
     pg.connect().close()
-    names = ["tests.test_core", "tests.test_server", "tests.test_nova", "tests.pg_suite"]
+    names = sys.argv[1:] or [
+        "tests.test_core", "tests.test_server", "tests.test_nova",
+        "tests.test_replies", "tests.pg_suite",
+    ]
     count = collections.Counter(t.id().rsplit(".", 1)[0] for t in _tests(load(names))
                                 if t._testMethodName not in SQLITE_ONLY)
     groups = [[0, []] for _ in range(WORKERS)]

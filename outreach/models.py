@@ -51,6 +51,16 @@ def _scope(column: str = "owner_email") -> tuple[str, list]:
     return f" AND ({column} = ? OR {column} IS NULL)", [actor]
 
 
+def reply_source_condition(alias: str = "") -> str:
+    """SQL rule for a sending_domains row that can receive replies: replies
+    were turned on (reply_domain set) and the domain is verified or has been
+    checked successfully before (a later DNS blip must not stop polling)."""
+    p = f"{alias}." if alias else ""
+    return (f"{p}reply_domain IS NOT NULL AND {p}reply_domain != '' AND ("
+            f"LOWER(IFNULL({p}reply_status,''))='verified' "
+            f"OR {p}reply_checked_at IS NOT NULL)")
+
+
 # --------------------------------------------------------------------------
 # Events / activity
 # --------------------------------------------------------------------------
@@ -2467,18 +2477,24 @@ def record_delivery_event(conn, email: str, event_type: str,
             "reason": reason, "already": already}
 
 
-def sent_message_to(conn, recipient: str) -> int | None:
+def sent_message_to(conn, recipient: str, owner: str | None = None) -> int | None:
     """The id of the most recent message actually dispatched to `recipient`
     (by approved_recipient — the exact address a send covered), or None. Used
     to tie an inbound reply/bounce to one of our outbound messages before
-    acting on it; an inbound with no match is left for review."""
+    acting on it; an inbound with no match is left for review. When `owner` is
+    given, only that workspace's campaigns are considered."""
     norm = verify.normalize(recipient)
     if not norm:
         return None
-    row = conn.execute(
-        "SELECT id FROM messages WHERE status IN ('sent','replied','bounced') "
-        "AND LOWER(IFNULL(approved_recipient,''))=? "
-        "ORDER BY datetime(sent_at) DESC LIMIT 1", (norm,)).fetchone()
+    sql = ("SELECT m.id FROM messages m JOIN campaigns c ON c.id=m.campaign_id "
+           "WHERE m.status IN ('sent','replied','bounced') "
+           "AND LOWER(IFNULL(m.approved_recipient,''))=?")
+    args: list[Any] = [norm]
+    if owner is not None:
+        sql += " AND LOWER(IFNULL(c.owner_email,''))=LOWER(?)"
+        args.append(owner)
+    sql += " ORDER BY datetime(m.sent_at) DESC LIMIT 1"
+    row = conn.execute(sql, args).fetchone()
     return int(row["id"]) if row else None
 
 
@@ -2512,6 +2528,29 @@ def stop_followups_for_recipient(conn, recipient: str) -> dict:
             "stopped": stopped}
 
 
+def _stop_followups_for_message(conn, msg: dict) -> dict:
+    """Inner helper for stop_followups_for_message / reply storage: marks the
+    matched message replied and stops that campaign's unsent follow-ups to the
+    same contact. Caller owns the transaction (uses safe_commit)."""
+    message_id = int(msg["id"])
+    cur0 = conn.execute(
+        "UPDATE messages SET status='replied', updated_at=? "
+        "WHERE id=? AND status='sent'", (_now_iso(), message_id))
+    replied = cur0.rowcount == 1
+    cur = conn.execute(
+        "UPDATE messages SET status='skipped', updated_at=? "
+        "WHERE campaign_id=? AND contact_id=? "
+        "AND status IN ('pending_approval','approved','scheduled')",
+        (_now_iso(), msg["campaign_id"], msg["contact_id"]))
+    stopped = cur.rowcount
+    log_event(conn, "reply_received", msg.get("approved_recipient") or "",
+              meta={"message_id": message_id,
+                    "campaign_id": msg["campaign_id"],
+                    "followups_stopped": stopped})
+    return {"message_id": message_id, "campaign_id": msg["campaign_id"],
+            "replied": replied, "stopped": stopped}
+
+
 def stop_followups_for_message(conn, message_id: int) -> dict:
     """A reply matched to an EXACT outbound message: mark that message
     'replied' (if dispatched) and stop not-yet-sent follow-ups to the same
@@ -2522,36 +2561,28 @@ def stop_followups_for_message(conn, message_id: int) -> dict:
     if msg is None:
         raise ValueError("message not found")
     with dbmod.atomic(conn):
-        cur0 = conn.execute(
-            "UPDATE messages SET status='replied', updated_at=? "
-            "WHERE id=? AND status='sent'", (_now_iso(), message_id))
-        replied = cur0.rowcount == 1
-        cur = conn.execute(
-            "UPDATE messages SET status='skipped', updated_at=? "
-            "WHERE campaign_id=? AND contact_id=? "
-            "AND status IN ('pending_approval','approved','scheduled')",
-            (_now_iso(), msg["campaign_id"], msg["contact_id"]))
-        stopped = cur.rowcount
-        log_event(conn, "reply_received", msg.get("approved_recipient") or "",
-                  meta={"message_id": message_id,
-                        "campaign_id": msg["campaign_id"],
-                        "followups_stopped": stopped})
-    return {"message_id": message_id, "campaign_id": msg["campaign_id"],
-            "replied": replied, "stopped": stopped}
+        return _stop_followups_for_message(conn, msg)
 
 
-def outbound_candidates(conn, recipient: str) -> dict:
+def outbound_candidates(conn, recipient: str,
+                        owner: str | None = None) -> dict:
     """Map campaign_id -> latest dispatched message id to `recipient`. Used to
     decide, when an inbound carries no Message-ID, whether an address match is
-    unambiguous (exactly one campaign) or must go to review (two or more)."""
+    unambiguous (exactly one campaign) or must go to review (two or more).
+    When `owner` is given, only that workspace's campaigns are considered."""
     norm = verify.normalize(recipient)
     if not norm:
         return {}
-    rows = conn.execute(
-        "SELECT campaign_id, id FROM messages "
-        "WHERE status IN ('sent','replied','bounced') "
-        "AND LOWER(IFNULL(approved_recipient,''))=? "
-        "ORDER BY datetime(sent_at) DESC", (norm,)).fetchall()
+    sql = ("SELECT m.campaign_id, m.id FROM messages m "
+           "JOIN campaigns c ON c.id=m.campaign_id "
+           "WHERE m.status IN ('sent','replied','bounced') "
+           "AND LOWER(IFNULL(m.approved_recipient,''))=?")
+    args: list[Any] = [norm]
+    if owner is not None:
+        sql += " AND LOWER(IFNULL(c.owner_email,''))=LOWER(?)"
+        args.append(owner)
+    sql += " ORDER BY datetime(m.sent_at) DESC"
+    rows = conn.execute(sql, args).fetchall()
     out: dict = {}
     for r in rows:
         out.setdefault(r["campaign_id"], int(r["id"]))  # first seen = latest
@@ -2618,7 +2649,7 @@ def _mark_simulated_sent(conn, message_id: int, evaluated_status: str,
 
 def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
                         send_fn=None, max_send: int | None = None,
-                        only_ids=None) -> dict:
+                        only_ids=None, hold_followups: bool = False) -> dict:
     """Run a dispatch pass honoring all safeguards.
 
     When ``send_fn`` is None (the default) nothing goes on the wire — this is
@@ -2672,7 +2703,7 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
         # rendered subject/body needed to actually transmit in live mode.
         msgs = conn.execute(
             "SELECT m.id, m.status, m.approved_at, m.approved_recipient, "
-            "       m.revision, m.scheduled_at, m.subject, m.body, "
+            "       m.revision, m.scheduled_at, m.step_number, m.subject, m.body, "
             "       m.send_attempts, ct.email AS email "
             "FROM messages m JOIN contacts ct ON ct.id=m.contact_id "
             "WHERE m.campaign_id=? AND m.status IN "
@@ -2684,15 +2715,23 @@ def run_send_simulation(conn, campaign_id: int, now: datetime | None = None,
         msgs = [m for m in msgs if m["send_attempts"] < MAX_SEND_ATTEMPTS]
         sup_emails, sup_domains = suppression_sets(conn, campaign["owner_email"])
 
+        by_id = {m["id"]: m for m in msgs}
+        sent, held = 0, {"send_failed": given_up} if given_up else {}
+        eval_msgs = msgs
+        if hold_followups:
+            blocked = {m["id"] for m in msgs
+                       if int(m.get("step_number") or 1) > 1
+                       and m["status"] in ("approved", "scheduled")}
+            if blocked:
+                held["replies_unchecked"] = held.get("replies_unchecked", 0) + len(blocked)
+                eval_msgs = [m for m in msgs if m["id"] not in blocked]
         decisions = scheduler.evaluate(
-            msgs, now=now,
+            eval_msgs, now=now,
             quiet_start=campaign["quiet_start"], quiet_end=campaign["quiet_end"],
             daily_limit=campaign["daily_limit"], already_sent_today=already,
             suppressed_emails=sup_emails, suppressed_domains=sup_domains,
             tz=quiet_tz, max_send=max_send,
         )
-        by_id = {m["id"]: m for m in msgs}
-        sent, held = 0, {"send_failed": given_up} if given_up else {}
         to_send: list[dict] = []
         when_iso = now.replace(microsecond=0).isoformat()
         for d in decisions:
@@ -2782,6 +2821,25 @@ def _transmit(conn, campaign: dict, m: dict, send_fn, when_iso: str,
     return "sent"
 
 
+def has_due_followups(conn, campaign_id: int,
+                      now: datetime | None = None) -> bool:
+    """True when this campaign has an approved/scheduled follow-up
+    (step_number > 1) that is due now."""
+    now = now or datetime.now(timezone.utc)
+    rows = conn.execute(
+        "SELECT status, approved_at, scheduled_at FROM messages "
+        "WHERE campaign_id=? AND step_number > 1 "
+        "AND status IN ('approved','scheduled')", (campaign_id,)).fetchall()
+    for r in rows:
+        if not (r["approved_at"] or "").strip():
+            continue
+        if r["status"] == "approved":
+            return True
+        if scheduler._due(r["scheduled_at"], now) is True:
+            return True
+    return False
+
+
 def add_send_issues(conn, msgs: list[dict], owner: str | None) -> None:
     """Give each approved email that isn't going out an ``issue``: what state
     it is in and why, so nobody has to guess."""
@@ -2818,6 +2876,21 @@ def add_waiting(conn, msgs: list[dict], campaign: dict, now: datetime | None = N
         return f"{when.hour % 12 or 12}:{when.minute:02d} {'AM' if when.hour < 12 else 'PM'} {day}"
 
     qs, qe = campaign["quiet_start"], campaign["quiet_end"]
+    reply_unchecked = False
+    if campaign["status"] == "active":
+        camp_owner = campaign.get("owner_email") or ""
+        if camp_owner:
+            row = conn.execute(
+                "SELECT 1 FROM sending_domains "
+                "WHERE (LOWER(IFNULL(owner_email,''))=LOWER(?) OR owner_email IS NULL) "
+                "AND " + reply_source_condition() + " "
+                "AND reply_error IS NOT NULL "
+                "UNION ALL "
+                "SELECT 1 FROM mailboxes "
+                "WHERE LOWER(IFNULL(owner_email,''))=LOWER(?) AND status='active' "
+                "AND imap_verified_at IS NOT NULL AND check_error IS NOT NULL "
+                "LIMIT 1", (camp_owner, camp_owner)).fetchone()
+            reply_unchecked = row is not None
     if campaign["status"] != "active":
         every = ("inactive", "This campaign isn’t active. Activate it to send.")
     elif campaign.get("send_problem"):
@@ -2844,6 +2917,11 @@ def add_waiting(conn, msgs: list[dict], campaign: dict, now: datetime | None = N
             elif not due:
                 when = timezones.to_zone(datetime.fromisoformat(m["scheduled_at"].strip()), zone)
                 reason, text = "scheduled", f"Scheduled for {clock(when)} ({zone})."
+        if (reply_unchecked and int(m.get("step_number") or 1) > 1
+                and reason not in ("inactive", "scheduled", "schedule_invalid")):
+            reason = "replies_unchecked"
+            text = ("Outreach couldn’t check for replies, so this follow-up is "
+                    "waiting. It tries again every 15 minutes.")
         m["waiting"] = {"reason": reason, "text": text}
 
 

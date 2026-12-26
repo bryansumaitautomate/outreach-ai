@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 
 from . import config, csv_io, db as dbmod, history, models, scheduler, timezones
@@ -23,6 +24,19 @@ class ApiError(Exception):
         self.status = status
         self.message = message
         self.code = code        # lets the UI react without parsing the text
+
+
+# The signed-in user (not the workspace owner) is needed for defaults such as
+# the reply-copy forwarding address. server.py sets it per request.
+_login_tls = threading.local()
+
+
+def set_login_email(email: str | None) -> None:
+    _login_tls.email = (email or None)
+
+
+def _login_email() -> str | None:
+    return getattr(_login_tls, "email", None)
 
 
 # ---- validation helpers ---------------------------------------------------
@@ -124,6 +138,7 @@ def dashboard(conn, params, body):
         "upcoming_meetings": models.list_meetings(conn, upcoming_only=True, limit=6),
         "review_queue_count": len(models.list_messages(conn, status="pending_approval",
                                                        limit=10000)),
+        "unread_replies": _unread_replies(conn),
     }
 
 
@@ -669,7 +684,9 @@ def campaign_followups(conn, params, body, campaign_id: int):
     if not camp:
         raise ApiError(404, "campaign not found")
     return 200, {"items": models.followup_plan(conn, campaign_id),
-                 "replies_seen": mailboxes.replies_seen(conn, camp.get("owner_email"))}
+                 "replies_seen": mailboxes.replies_seen(
+                     conn, camp.get("owner_email"),
+                     from_email=camp.get("from_email"))}
 
 
 def campaign_followups_approve(conn, params, body, campaign_id: int):
@@ -844,6 +861,63 @@ def _resolve_live_send_fn(conn, from_email=None):
     return mailer.send, "the configured mailbox"
 
 
+def _owner_has_reply_source(conn, owner: str | None) -> bool:
+    if not owner:
+        return False
+    from . import mailboxes
+    try:
+        if any(o == owner for o, _ in mailboxes.verified_imap_boxes(conn)):
+            return True
+    except Exception:
+        pass
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sending_domains WHERE "
+            "(LOWER(IFNULL(owner_email,''))=LOWER(?) OR owner_email IS NULL) "
+            "AND " + models.reply_source_condition() + " LIMIT 1",
+            (owner,)).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _check_replies_before_live_send(conn, campaign: dict) -> bool:
+    """Before a manual live send, if due approved/scheduled follow-ups exist
+    and the owner has a reply source connected, check replies first. Returns
+    True when follow-ups must be held because the check failed."""
+    if not campaign:
+        return False
+    owner = campaign.get("owner_email") or ""
+    if not owner:
+        return False
+    try:
+        if not models.has_due_followups(conn, campaign["id"]):
+            return False
+    except Exception:
+        return False
+    if not _owner_has_reply_source(conn, owner):
+        return False
+    from . import replies
+    try:
+        summary, failed = replies.check_owner(conn, owner)
+    except Exception as e:
+        try:
+            models.log_event(
+                conn, "reply_check_error",
+                f"manual send reply check failed for campaign {campaign['id']}",
+                entity=f"campaign:{campaign['id']}",
+                meta={"error": str(e)[:300]})
+        except Exception:
+            pass
+        return True
+    key = owner.strip().lower()
+    if any(o is None for o in failed):
+        return True
+    if any((o or "").strip().lower() == key for o in failed):
+        return True
+    return bool(summary.get("error"))
+
+
 def campaign_review(conn, params, body, campaign_id: int):
     """The one review screen's data: auto-draft any missing step-1 drafts for
     eligible contacts, then return every pending/approved draft with the EXACT
@@ -973,10 +1047,14 @@ def campaign_approve_send(conn, params, body, campaign_id: int, max_send=None):
     if live:
         send_fn, via = _resolve_live_send_fn(conn, campaign.get("from_email"))
     approved, held_review = models.approve_batch(conn, campaign_id, batch)
+    hold_followups = False
+    if live and send_fn is not None:
+        hold_followups = _check_replies_before_live_send(conn, campaign)
     try:
         result = models.run_send_simulation(
             conn, campaign_id, send_fn=send_fn, max_send=max_send,
-            only_ids=None if auto else set(approved))
+            only_ids=None if auto else set(approved),
+            hold_followups=hold_followups)
     except KeyError:
         raise ApiError(404, "campaign not found")
     except mailer.MailerError as e:
@@ -1054,8 +1132,11 @@ def campaign_send(conn, params, body, campaign_id: int):
     if not campaign:
         raise ApiError(404, "campaign not found")
     send_fn, via = _resolve_live_send_fn(conn, campaign.get("from_email"))
+    hold_followups = _check_replies_before_live_send(conn, campaign)
     try:
-        result = models.run_send_simulation(conn, campaign_id, send_fn=send_fn)
+        result = models.run_send_simulation(
+            conn, campaign_id, send_fn=send_fn,
+            hold_followups=hold_followups)
     except KeyError:
         raise ApiError(404, "campaign not found")
     except mailer.MailerError as e:
@@ -2139,9 +2220,32 @@ def events_list(conn, params, body):
 
 # ---- Sending domains --------------------------------------------------------
 
+def _replies_public(row) -> dict:
+    d = dict(row)
+    status = (d.get("reply_status") or "off").strip().lower()
+    if status not in ("off", "pending", "verified", "failed"):
+        status = "off"
+    recs = d.get("reply_records")
+    try:
+        records = json.loads(recs) if recs else []
+    except (ValueError, TypeError):
+        records = []
+    if not isinstance(records, list):
+        records = []
+    return {
+        "status": status,
+        "domain": d.get("reply_domain"),
+        "records": records,
+        "forward_to": d.get("reply_forward_to"),
+        "checked_at": d.get("reply_checked_at"),
+        "error": d.get("reply_error"),
+    }
+
+
 def _domain_public(row) -> dict:
     """A sending_domains row safe to return: never the encrypted-secret ref,
-    and provider_records parsed from its stored JSON into a list."""
+    provider_records parsed from its stored JSON into a list, and reply
+    settings in one nested 'replies' object (raw reply_* columns removed)."""
     d = dict(row)
     d.pop("provider_secret_ref", None)
     recs = d.get("provider_records")
@@ -2150,6 +2254,10 @@ def _domain_public(row) -> dict:
             d["provider_records"] = json.loads(recs)
         except (ValueError, TypeError):
             d["provider_records"] = []
+    d["replies"] = _replies_public(row)
+    for key in list(d):
+        if key.startswith("reply_"):
+            d.pop(key, None)
     return d
 
 
@@ -2378,8 +2486,10 @@ def domain_provider_disconnect(conn, params, body, domain_id: int):
     conn.execute(
         "UPDATE sending_domains SET provider=NULL, provider_secret_ref=NULL, "
         "provider_remote_id=NULL, provider_status=NULL, provider_records=NULL, "
-        "provider_region=NULL, return_path_domain=NULL, verified_at=NULL "
-        "WHERE id=?", (domain_id,))
+        "provider_region=NULL, return_path_domain=NULL, verified_at=NULL, "
+        "reply_domain=NULL, reply_remote_id=NULL, reply_status=NULL, "
+        "reply_records=NULL, reply_forward_to=NULL, reply_checked_at=NULL, "
+        "reply_error=NULL WHERE id=?", (domain_id,))
     dbmod.safe_commit(conn)
     if ref:
         try:
@@ -2387,6 +2497,275 @@ def domain_provider_disconnect(conn, params, body, domain_id: int):
         except Exception:
             pass
     return 200, {"ok": True}
+
+
+# ---- Replies: Resend receiving domain + inbox -----------------------------
+
+def _replies_for_domain(conn, domain_id: int, owner: str | None) -> dict:
+    row = _domain_row(conn, domain_id, owner) if owner else None
+    if row is None:
+        raise ApiError(404, "domain not found")
+    return _domain_public(row)["replies"]
+
+
+def domain_replies_enable(conn, params, body, domain_id: int):
+    from . import providers, replies
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner) if owner else None
+    if row is None:
+        raise ApiError(404, "domain not found")
+    if "forward_to" in body:
+        fwd = body.get("forward_to")
+        if not isinstance(fwd, str):
+            raise ApiError(400, "Enter one valid email address.")
+    else:
+        fwd = _login_email() or models.current_actor() or ""
+    try:
+        replies.enable(conn, dict(row), fwd)
+    except replies.ReplyError as e:
+        raise ApiError(400, str(e))
+    except providers.ProviderError as e:
+        raise ApiError(400, replies._plain_provider_error(e, "connect"))
+    return 200, {"ok": True,
+                 "replies": _replies_for_domain(conn, domain_id, owner)}
+
+
+def domain_replies_refresh(conn, params, body, domain_id: int):
+    from . import providers, replies
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner) if owner else None
+    if row is None:
+        raise ApiError(404, "domain not found")
+    try:
+        replies.refresh(conn, dict(row))
+    except replies.ReplyError as e:
+        raise ApiError(400, str(e))
+    except providers.ProviderError as e:
+        raise ApiError(400, replies._plain_provider_error(e, "refresh"))
+    return 200, {"ok": True,
+                 "replies": _replies_for_domain(conn, domain_id, owner)}
+
+
+def domain_replies_update(conn, params, body, domain_id: int):
+    from . import replies
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner) if owner else None
+    if row is None:
+        raise ApiError(404, "domain not found")
+    if "forward_to" not in body or not isinstance(body.get("forward_to"), str):
+        raise ApiError(400, "Enter one valid email address.")
+    try:
+        replies.set_forward(conn, dict(row), body.get("forward_to"))
+    except replies.ReplyError as e:
+        raise ApiError(400, str(e))
+    return 200, {"ok": True,
+                 "replies": _replies_for_domain(conn, domain_id, owner)}
+
+
+def domain_replies_disable(conn, params, body, domain_id: int):
+    from . import replies
+    owner = models.current_actor()
+    row = _domain_row(conn, domain_id, owner) if owner else None
+    if row is None:
+        raise ApiError(404, "domain not found")
+    replies.disable(conn, dict(row))
+    return 200, {"ok": True,
+                 "replies": _replies_for_domain(conn, domain_id, owner)}
+
+
+# ---- Replies inbox --------------------------------------------------------
+
+def _reply_owner(conn) -> str:
+    who = models.current_actor()
+    if not who:
+        raise ApiError(401, "authentication required")
+    return who
+
+
+def _unread_replies(conn) -> int:
+    s, a = models._scope("r.owner_email")
+    row = conn.execute(
+        "SELECT COUNT(*) FROM replies r WHERE r.kind='reply' "
+        "AND r.read_at IS NULL" + s, a).fetchone()
+    return int(row[0] or 0)
+
+
+def _replies_connected(conn, owner: str) -> bool:
+    from . import mailboxes
+    try:
+        if any(o == owner for o, _ in mailboxes.verified_imap_boxes(conn)):
+            return True
+    except Exception:
+        pass
+    row = conn.execute(
+        "SELECT 1 FROM sending_domains WHERE "
+        "(LOWER(IFNULL(owner_email,''))=LOWER(?) OR owner_email IS NULL) "
+        "AND " + models.reply_source_condition() + " LIMIT 1",
+        (owner,)).fetchone()
+    return row is not None
+
+
+def _reply_public(row, detail: bool = False) -> dict:
+    d = dict(row)
+    body = d.get("body") or ""
+    preview = " ".join(str(body).split())[:160]
+    try:
+        attachments = json.loads(d.get("attachments") or "[]")
+    except (ValueError, TypeError):
+        attachments = []
+    if not isinstance(attachments, list):
+        attachments = []
+    contact_name = " ".join(
+        p for p in (d.get("contact_first") or "", d.get("contact_last") or "")
+        if p).strip()
+    uid = str(d.get("uid") or "")
+    source = "resend" if uid.startswith("resend:") else "imap"
+    out = {
+        "id": int(d["id"]),
+        "kind": d.get("kind"),
+        "source": source,
+        "from_email": d.get("from_email"),
+        "from_name": d.get("from_name"),
+        "subject": d.get("subject") or "",
+        "preview": preview,
+        "received_at": d.get("received_at"),
+        "read": bool(d.get("read_at")),
+        "campaign_id": d.get("campaign_id"),
+        "campaign_name": d.get("campaign_name") or "",
+        "contact_id": d.get("contact_id"),
+        "contact_name": contact_name,
+        "attachments": attachments,
+        "forwarded": bool(d.get("forwarded_at")),
+        "forward_error": d.get("forward_error"),
+    }
+    if detail:
+        out["body"] = d.get("body") or ""
+        out["reply_to"] = d.get("reply_to")
+    return out
+
+
+def _reply_limit(params: dict, default: int = 50) -> int:
+    raw = params.get("limit")
+    if raw in (None, ""):
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise ApiError(400, "'limit' must be a whole number from 1 to 500")
+    if value < 1 or value > 500:
+        raise ApiError(400, "'limit' must be a whole number from 1 to 500")
+    return value
+
+
+def replies_list(conn, params, body):
+    owner = _reply_owner(conn)
+    limit = _reply_limit(params)
+    before = _id_param(params, "before")
+    s, a = models._scope("r.owner_email")
+    sql = ("SELECT r.*, cp.name AS campaign_name, "
+           "ct.first_name AS contact_first, ct.last_name AS contact_last "
+           "FROM replies r LEFT JOIN campaigns cp ON cp.id=r.campaign_id "
+           "LEFT JOIN contacts ct ON ct.id=r.contact_id WHERE 1=1" + s)
+    args: list = list(a)
+    if before is not None:
+        sql += " AND r.id < ?"
+        args.append(before)
+    sql += " ORDER BY r.id DESC LIMIT ?"
+    args.append(limit + 1)
+    rows = conn.execute(sql, args).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return 200, {
+        "replies": [_reply_public(r) for r in rows],
+        "unread": _unread_replies(conn),
+        "has_more": has_more,
+        "connected": _replies_connected(conn, owner),
+    }
+
+
+def reply_get(conn, params, body, reply_id: int):
+    _reply_owner(conn)
+    s, a = models._scope("r.owner_email")
+    row = conn.execute(
+        "SELECT r.*, cp.name AS campaign_name, "
+        "ct.first_name AS contact_first, ct.last_name AS contact_last "
+        "FROM replies r LEFT JOIN campaigns cp ON cp.id=r.campaign_id "
+        "LEFT JOIN contacts ct ON ct.id=r.contact_id WHERE r.id=?" + s,
+        [reply_id, *a]).fetchone()
+    if row is None:
+        raise ApiError(404, "reply not found")
+    return 200, {"reply": _reply_public(row, detail=True)}
+
+
+def reply_read(conn, params, body, reply_id: int):
+    _reply_owner(conn)
+    if "read" not in body or not isinstance(body.get("read"), bool):
+        raise ApiError(400, "'read' must be true or false")
+    s, a = models._scope("owner_email")
+    if body.get("read"):
+        cur = conn.execute(
+            "UPDATE replies SET read_at=COALESCE(read_at, ?) "
+            "WHERE id=?" + s, [datetime.now(timezone.utc).isoformat(), reply_id, *a])
+    else:
+        cur = conn.execute(
+            "UPDATE replies SET read_at=NULL WHERE id=?" + s,
+            [reply_id, *a])
+    if cur.rowcount == 0:
+        raise ApiError(404, "reply not found")
+    dbmod.safe_commit(conn)
+    return 200, {"ok": True, "unread": _unread_replies(conn)}
+
+
+def replies_read_all(conn, params, body):
+    _reply_owner(conn)
+    s, a = models._scope("owner_email")
+    conn.execute(
+        "UPDATE replies SET read_at=? WHERE read_at IS NULL" + s,
+        [datetime.now(timezone.utc).isoformat(), *a])
+    dbmod.safe_commit(conn)
+    return 200, {"ok": True, "unread": _unread_replies(conn)}
+
+
+def reply_delete(conn, params, body, reply_id: int):
+    _reply_owner(conn)
+    s, a = models._scope("owner_email")
+    cur = conn.execute("DELETE FROM replies WHERE id=?" + s, [reply_id, *a])
+    if cur.rowcount == 0:
+        raise ApiError(404, "reply not found")
+    dbmod.safe_commit(conn)
+    return 200, {"ok": True, "unread": _unread_replies(conn)}
+
+
+def replies_check(conn, params, body):
+    from . import replies
+    owner = _reply_owner(conn)
+    try:
+        summary, failed = replies.check_owner(conn, owner, max_age=0)
+    except Exception as e:
+        try:
+            models.log_event(
+                conn, "reply_check_error", "manual reply check failed",
+                entity="replies", meta={"error": str(e)[:300]})
+        except Exception:
+            pass
+        return 200, {"ok": False, "new": 0,
+                     "error": "Outreach couldn’t check for replies. "
+                              "It will try again shortly."}
+    try:
+        replies.forward_pending(conn, owner=owner)
+    except Exception as e:
+        try:
+            models.log_event(
+                conn, "reply_forward_error", "reply forward pass failed",
+                entity="replies", meta={"error": str(e)[:300]})
+        except Exception:
+            pass
+    error = summary.get("error")
+    if not error and failed:
+        error = "Outreach couldn’t check for replies. It will try again shortly."
+    ok = not failed and not error
+    return 200, {"ok": ok, "new": int(summary.get("new", 0) or 0),
+                 "error": error}
 
 
 def domain_records(conn, params, body):

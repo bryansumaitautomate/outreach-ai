@@ -5,10 +5,15 @@ out automatically — follow-ups drip at their scheduled time without a human
 clicking send. Each campaign is processed by models.run_send_simulation,
 which already enforces every safeguard (approval evidence, recipient binding,
 suppression, daily limit, quiet hours, and scheduled_at due-time). In live
-mode it sends over SMTP; otherwise it is the labeled simulation.
+mode it sends over SMTP/API; otherwise it is the labeled simulation.
 
-Only campaigns with status 'active' are processed, so drafting or pausing a
-campaign stops the worker from touching it.
+When polling is on, each pass FIRST checks connected reply sources (Resend
+receiving domains and verified IMAP mailboxes) so a reply stops its follow-ups
+before they can go out. If an owner's reply check fails, that owner's
+follow-ups are held ('replies_unchecked') while first emails still go out;
+after sending it forwards copies of new human replies to their forward_to
+addresses. Only campaigns with status 'active' are processed, so drafting or
+pausing a campaign stops the worker from touching it.
 
 Two ways to run:
   * One pass — for a cron / serverless scheduler (e.g. Vercel Cron):
@@ -57,11 +62,20 @@ def _provider_sender_for(conn, owner: str,
     except ValueError:
         return None
     dom_from, dom_name = d.get("from_email"), d.get("from_name")
+    reply_domain = (d.get("reply_domain") or "").strip()
+    reply_on = ((d.get("reply_status") or "").strip().lower() == "verified"
+                and bool(reply_domain))
 
     def send_fn(to_email, subject, body_text, from_email=None, from_name=None,
-                message_id=None, _p=provider, _c=creds, _fe=dom_from, _fn=dom_name):
-        providers.send(_p, _c, (from_email or _fe), (from_name or _fn), to_email,
-                       subject, body_text, message_id=message_id)
+                message_id=None, _p=provider, _c=creds, _fe=dom_from,
+                _fn=dom_name, _rd=reply_domain if reply_on else None):
+        kwargs = {}
+        if _rd and message_id is not None:
+            from . import msgid
+            kwargs["reply_to"] = msgid.reply_address(message_id, _rd)
+        providers.send(_p, _c, (from_email or _fe), (from_name or _fn),
+                       to_email, subject, body_text, message_id=message_id,
+                       **kwargs)
     return send_fn, f"{provider} {dom_from}"
 
 
@@ -91,21 +105,18 @@ def _sender_for(conn, campaign) -> tuple[object, str]:
     return None, "simulation"
 
 
+def _inbox_counts(summary: dict | None) -> dict:
+    summary = summary or {}
+    return {k: int(summary.get(k, 0) or 0)
+            for k in ("mailboxes", "replies", "bounces", "review", "errors")}
+
+
 def _poll_replies(conn) -> dict:
-    """Poll every member's IMAP-verified mailbox once for replies/bounces.
-    A confirmed reply stops that sequence; a hard bounce auto-suppresses."""
-    from . import mailboxes
-    agg = {"mailboxes": 0, "replies": 0, "bounces": 0, "review": 0, "errors": 0}
-    for owner, mbid in mailboxes.verified_imap_boxes(conn):
-        agg["mailboxes"] += 1
-        try:
-            s = mailboxes.poll(conn, owner, mbid)
-            for k in ("replies", "bounces", "review"):
-                agg[k] += int(s.get(k, 0) or 0)
-        except Exception as e:  # one mailbox's failure must not sink the pass
-            agg["errors"] += 1
-            print(f"[worker] mailbox {mbid} poll error: {e!r}", flush=True)
-    return agg
+    """Check every connected reply source once (Resend receiving domains and
+    verified IMAP mailboxes). Returns the inbox summary counts."""
+    from . import replies
+    summary, _ = replies.check_all(conn)
+    return _inbox_counts(summary)
 
 
 def _note_problem(conn, campaign, text) -> None:
@@ -115,16 +126,41 @@ def _note_problem(conn, campaign, text) -> None:
         print(f"[worker] note error c{campaign['id']}: {e!r}", flush=True)
 
 
+def _owner_key(value) -> str:
+    return (value or "").strip().lower()
+
+
 def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
-    """One autonomous pass: send every active campaign's due, approved
-    messages from its owner's verified mailbox (env/simulation fallback), then
-    poll member mailboxes for replies/bounces. Every safeguard still runs in
-    run_send_simulation; only fully-approved, due messages are sent.
+    """One autonomous pass: check reply sources FIRST (when poll is on), then
+    draft due follow-ups, send every active campaign's due, approved messages
+    from its owner's verified mailbox/provider domain (env/simulation
+    fallback), then forward copies of new human replies to members. Every
+    safeguard still runs in run_send_simulation; only fully-approved, due
+    messages are sent. If a reply check fails, follow-ups for that owner are
+    held ('replies_unchecked') and first emails still go out.
 
     ``live`` forces the env-mailbox branch on/off for campaigns without an
     owner mailbox (default: whatever env live sending is set to)."""
+    from . import replies
     campaigns = [c for c in models.list_campaigns(conn)
                  if c.get("status") == "active"]
+    failed_owners: set = set()
+    inbox_summary: dict | None = None
+    if poll:
+        try:
+            summary, failed_owners = replies.check_all(conn)
+            inbox_summary = _inbox_counts(summary)
+        except Exception as e:  # checking must never sink the sending pass
+            print(f"[worker] reply check error: {e!r}", flush=True)
+            inbox_summary = {"mailboxes": 0, "replies": 0, "bounces": 0,
+                             "review": 0, "errors": 1}
+            try:
+                failed_owners = replies.connected_owners(conn)
+            except Exception:
+                failed_owners = set()
+    failed_all = any(o is None for o in failed_owners)
+    failed_keys = {_owner_key(o) for o in failed_owners
+                   if o is not None and _owner_key(o)}
     sent = 0
     held: dict[str, int] = {}
     per = []
@@ -141,9 +177,9 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
     sent_today = models.sent_today_by_owner(conn) if day_cap else {}
     batch_left: dict[str, int] = {}
     day_left: dict[str, int] = {}
-    # Autonomous follow-ups: before the send pass, draft any sequence steps that
-    # have come due (prior step sent wait_days ago, no reply/bounce). These land
-    # in pending_approval — the approval gate still governs the actual send.
+    # Autonomous follow-ups: after the reply check, draft any sequence steps
+    # that have come due (prior step sent wait_days ago, no reply/bounce).
+    # These land in pending_approval — the approval gate still governs send.
     followups = 0
     for c in campaigns:
         if (c.get("step_count") or 0) > 1:
@@ -161,6 +197,7 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
             day_left.setdefault(owner, max(0, day_cap - sent_today.get(owner, 0)))
             caps.append(day_left[owner])
         max_send = min(caps) if caps else None
+        hold_followups = failed_all or _owner_key(owner) in failed_keys
         # One campaign's problem (say, a mailbox password that no longer
         # decrypts) must not stop everyone else's sending.
         try:
@@ -183,8 +220,9 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
                 continue
             if send_fn is not None:
                 any_live = True
-            r = models.run_send_simulation(conn, c["id"], send_fn=send_fn,
-                                           max_send=max_send)
+            r = models.run_send_simulation(
+                conn, c["id"], send_fn=send_fn, max_send=max_send,
+                hold_followups=hold_followups)
         except Exception as e:
             errors += 1
             print(f"[worker] send error c{c['id']}: {e!r}", flush=True)
@@ -216,11 +254,16 @@ def run_once(conn, live: bool | None = None, poll: bool = True) -> dict:
         except Exception as e:  # pragma: no cover - defensive
             print(f"[worker] complete-check error c{c['id']}: {e}", flush=True)
         per.append(entry)
+    if poll:
+        try:
+            replies.forward_pending(conn)
+        except Exception as e:  # forwarding is best effort
+            print(f"[worker] reply forward error: {e!r}", flush=True)
     result = {"live": any_live, "campaigns": len(campaigns), "sent": sent,
               "held": held, "per_campaign": per, "followups_drafted": followups,
               "completed": completed, "errors": errors}
     if poll:
-        result["inbox"] = _poll_replies(conn)
+        result["inbox"] = inbox_summary or _inbox_counts(None)
     return result
 
 

@@ -95,14 +95,18 @@ def _parse_dsn(msg):
     return action, status, final
 
 
-def _is_auto_reply(msg) -> bool:
-    auto = str(msg.get("Auto-Submitted", "")).strip().lower()
+def _is_auto_reply_headers(get_header) -> bool:
+    auto = str(get_header("Auto-Submitted") or "").strip().lower()
     if auto.startswith("auto-replied") or auto.startswith("auto-generated"):
         return True
-    if msg.get("X-Autoreply") or msg.get("X-Autorespond"):
+    if get_header("X-Autoreply") or get_header("X-Autorespond"):
         return True
-    return str(msg.get("Precedence", "")).strip().lower() in (
+    return str(get_header("Precedence") or "").strip().lower() in (
         "auto_reply", "bulk", "junk")
+
+
+def _is_auto_reply(msg) -> bool:
+    return _is_auto_reply_headers(msg.get)
 
 
 def classify(msg) -> dict:
@@ -137,18 +141,47 @@ _ACTION = {"reply": "replied_stopped", "bounce": "suppressed",
            "ambiguous": "review"}
 
 
-def _match_reply(conn, msg, raw):
+def _message_owned(conn, message_id: int, owner: str | None) -> bool:
+    if owner is None:
+        return models.get_message(conn, message_id) is not None
+    row = conn.execute(
+        "SELECT c.owner_email FROM messages m "
+        "JOIN campaigns c ON c.id=m.campaign_id WHERE m.id=?",
+        (message_id,)).fetchone()
+    return row is not None and \
+        (row["owner_email"] or "").strip().lower() == owner.strip().lower()
+
+
+def _message_exists(conn, message_id: int) -> bool:
+    return conn.execute("SELECT 1 FROM messages WHERE id=?",
+                        (int(message_id),)).fetchone() is not None
+
+
+def _match_reply(conn, msg, raw, owner: str | None = None):
     """Return (message_id, detail) for a reply, matching to the EXACT outbound
     message. Prefer the Message-ID our send embedded, quoted back in
     In-Reply-To / References. Fall back to an address match only when it is
     unambiguous (the contact is in a single sequence); two or more sequences
-    to the same person is left for review."""
+    to the same person is left for review. When `owner` is given only that
+    mailbox owner's campaigns are considered."""
     ids = msgid.extract(msg.get("In-Reply-To"), msg.get("References"))
-    for mid in ids:
-        if models.get_message(conn, mid) is not None:
-            return mid, "matched In-Reply-To/References"
+    if owner is None:
+        for mid in ids:
+            if _message_owned(conn, mid, None):
+                return mid, "matched In-Reply-To/References"
+    else:
+        foreign = False
+        for mid in ids:
+            if _message_owned(conn, mid, owner):
+                return mid, "matched In-Reply-To/References"
+            if _message_exists(conn, mid):
+                foreign = True
+        if foreign:
+            # A quoted Message-ID that belongs to another workspace must not
+            # fall through to an address-only match here.
+            return None, "reply quotes another workspace's message"
     sender = parseaddr(str(msg.get("From", "")))[1].lower()
-    cands = models.outbound_candidates(conn, sender) if sender else {}
+    cands = models.outbound_candidates(conn, sender, owner=owner) if sender else {}
     if len(cands) == 1:
         return next(iter(cands.values())), "matched sole outbound to sender"
     if len(cands) > 1:
@@ -156,28 +189,42 @@ def _match_reply(conn, msg, raw):
     return None, "no matching outbound"
 
 
-def _match_bounce(conn, msg, raw):
+def _match_bounce(conn, msg, raw, owner: str | None = None):
     """Return (message_id, recipient, detail) for a bounce. Prefer the
     original Message-ID embedded in the returned headers; fall back to the
     DSN's Final-Recipient address."""
     text = raw.decode("utf-8", "replace")
     ids = msgid.extract(text)  # scans the embedded original headers
-    mid = next((i for i in ids if models.get_message(conn, i) is not None), None)
+    mid = None
+    if owner is None:
+        mid = next((i for i in ids if _message_owned(conn, i, None)), None)
+    else:
+        foreign = False
+        for i in ids:
+            if _message_owned(conn, i, owner):
+                mid = i
+                break
+            if _message_exists(conn, i):
+                foreign = True
+        if mid is None and foreign:
+            return None, None, "bounce quotes another workspace's message"
     _, _, final = _parse_dsn(msg)
     recip = parseaddr(final or "")[1].lower() or None
     if recip is None and mid is not None:
-        om = models.get_message(conn, mid)
-        recip = (om.get("approved_recipient") or "").lower() or None
+        om = conn.execute("SELECT approved_recipient FROM messages WHERE id=?",
+                          (mid,)).fetchone()
+        recip = (om["approved_recipient"] or "").lower() or None if om else None
     if mid is not None:
         return mid, recip, "matched original Message-ID"
-    if recip and models.sent_message_to(conn, recip) is not None:
+    if recip and models.sent_message_to(conn, recip, owner=owner) is not None:
         return None, recip, "matched Final-Recipient address"
     return None, recip, "no matching outbound"
 
 
-def process_raw(conn, raw) -> dict:
+def process_raw(conn, raw, owner: str | None = None) -> dict:
     """Process one inbound email given as raw bytes. Idempotent by uid, and
-    tied to the EXACT outbound message where possible."""
+    tied to the EXACT outbound message where possible. `owner` is the mailbox
+    owner for member mailboxes (None for the env mailbox)."""
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
     msg = message_from_bytes(raw, policy=_default_policy)
@@ -189,14 +236,38 @@ def process_raw(conn, raw) -> dict:
     matched = None
 
     if kind == "reply":
-        matched, detail = _match_reply(conn, msg, raw)
+        matched, detail = _match_reply(conn, msg, raw, owner=owner)
         if matched is None:
             kind = "ambiguous"  # unmatched or more than one candidate sequence
     elif kind == "bounce":
-        matched, recipient, detail = _match_bounce(conn, msg, raw)
+        matched, recipient, detail = _match_bounce(conn, msg, raw, owner=owner)
         if matched is None and (recipient is None or
-                                models.sent_message_to(conn, recipient) is None):
+                                models.sent_message_to(conn, recipient,
+                                                       owner=owner) is None):
             kind = "ambiguous"
+
+    if kind == "reply":
+        from . import replies
+        mrow = conn.execute("SELECT * FROM messages WHERE id=?",
+                            (matched,)).fetchone()
+        if mrow is not None:
+            mdict = dict(mrow)
+            camp = conn.execute(
+                "SELECT owner_email FROM campaigns WHERE id=?",
+                (mdict["campaign_id"],)).fetchone()
+            owner_email = camp["owner_email"] if camp is not None else owner
+            fields = replies.email_message_fields(msg)
+            stored = replies.record_imap_reply(
+                conn, uid=uid, msg=mdict, owner_email=owner_email,
+                fields=fields, detail=detail)
+            if not stored.get("newly"):
+                return {"uid": uid, "status": "duplicate"}
+            res = stored.get("stop") or {}
+            return {"uid": uid, "status": "processed", "kind": "reply",
+                    "message_id": matched,
+                    "campaign_id": res.get("campaign_id", mdict["campaign_id"]),
+                    "stopped": res.get("stopped", 0), "detail": detail}
+        kind = "ambiguous"
 
     action = _ACTION[kind]
 
@@ -208,11 +279,6 @@ def process_raw(conn, raw) -> dict:
     if not newly:
         return {"uid": uid, "status": "duplicate"}
 
-    if kind == "reply":
-        res = models.stop_followups_for_message(conn, matched)
-        return {"uid": uid, "status": "processed", "kind": "reply",
-                "message_id": matched, "campaign_id": res["campaign_id"],
-                "stopped": res["stopped"], "detail": detail}
     if kind == "bounce":
         models.record_delivery_event(conn, recipient, "hard_bounce",
                                      note="imap bounce notice")
@@ -222,7 +288,8 @@ def process_raw(conn, raw) -> dict:
             "recipient": recipient, "detail": detail}
 
 
-def run_once(conn, messages=None, settings: "ImapSettings | None" = None) -> dict:
+def run_once(conn, messages=None, settings: "ImapSettings | None" = None,
+             owner: str | None = None) -> dict:
     """Process a batch of inbound emails. `messages` is an iterable of raw
     bytes; when omitted, messages are pulled over IMAP (requires config).
     `settings` selects the mailbox (env main mailbox by default, or a member
@@ -232,7 +299,7 @@ def run_once(conn, messages=None, settings: "ImapSettings | None" = None) -> dic
     results = []
     for raw in messages:
         try:
-            results.append(process_raw(conn, raw))
+            results.append(process_raw(conn, raw, owner=owner))
         except Exception as e:  # one bad message must not sink the batch
             results.append({"status": "error", "error": str(e)})
     def _n(pred):

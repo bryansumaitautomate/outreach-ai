@@ -398,6 +398,47 @@ def _m24_campaign_people_and_custom(conn: sqlite3.Connection) -> None:
         "ON campaign_people(contact_id)")
 
 
+def _m25_replies(conn: sqlite3.Connection) -> None:
+    """Receiving replies through Resend (reply domains) and storing them,
+    plus IMAP reply-check status. Additive; nothing existing is rewritten."""
+    cols = _table_columns(conn, "sending_domains")
+    for col in ("reply_domain", "reply_remote_id", "reply_status",
+                "reply_records", "reply_forward_to", "reply_checked_at",
+                "reply_error"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE sending_domains ADD COLUMN {col} TEXT")
+    mcols = _table_columns(conn, "mailboxes")
+    if "check_error" not in mcols:
+        conn.execute("ALTER TABLE mailboxes ADD COLUMN check_error TEXT")
+    if "checked_at" not in mcols:
+        conn.execute("ALTER TABLE mailboxes ADD COLUMN checked_at TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS replies ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "owner_email TEXT, "
+        "uid TEXT NOT NULL UNIQUE, "
+        "message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL, "
+        "campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL, "
+        "contact_id INTEGER REFERENCES contacts(id) ON DELETE CASCADE, "
+        "kind TEXT NOT NULL, "
+        "from_email TEXT, "
+        "from_name TEXT, "
+        "reply_to TEXT, "
+        "subject TEXT, "
+        "body TEXT, "
+        "attachments TEXT NOT NULL DEFAULT '[]', "
+        "received_at TEXT, "
+        "read_at TEXT, "
+        "forward_to TEXT, "
+        "forwarded_at TEXT, "
+        "forward_attempts INTEGER NOT NULL DEFAULT 0, "
+        "forward_error TEXT, "
+        "created_at TEXT NOT NULL DEFAULT (datetime('now')))")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_replies_owner_received "
+        "ON replies(owner_email, received_at)")
+
+
 MIGRATIONS = [
     (1, "messages.token_notes", _m1_messages_token_notes),
     (2, "messages.approved_at", _m2_messages_approved_at),
@@ -423,6 +464,7 @@ MIGRATIONS = [
     (22, "followup_approvals", _m22_followup_approvals),
     (23, "campaign_removed", _m23_campaign_removed),
     (24, "campaign_people_and_custom", _m24_campaign_people_and_custom),
+    (25, "replies", _m25_replies),
 ]
 
 

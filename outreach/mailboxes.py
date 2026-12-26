@@ -29,7 +29,8 @@ _PUBLIC = (
     "id", "owner_email", "provider", "label", "from_email", "from_name",
     "smtp_host", "smtp_port", "smtp_security", "smtp_user",
     "imap_host", "imap_port", "imap_security", "imap_user", "imap_mailbox",
-    "status", "smtp_verified_at", "imap_verified_at", "created_at", "updated_at",
+    "status", "smtp_verified_at", "imap_verified_at", "check_error",
+    "checked_at", "created_at", "updated_at",
 )
 
 
@@ -78,10 +79,27 @@ def default_sender(conn, owner: str) -> dict | None:
     return None
 
 
-def replies_seen(conn, owner: str | None) -> bool:
-    """Whether any of this owner's inboxes is read for replies. Without one,
-    the app can't know that somebody answered."""
-    return any(o == owner for o, _ in verified_imap_boxes(conn))
+def replies_seen(conn, owner: str | None, from_email: str | None = None) -> bool:
+    """Whether this owner has a way to see replies: a verified IMAP mailbox,
+    or the provider sending domain that would send for `from_email` has
+    Resend receiving verified. Without one, the app can't know somebody
+    answered."""
+    if any(o == owner for o, _ in verified_imap_boxes(conn)):
+        return True
+    if not owner:
+        return False
+    rows = conn.execute(
+        "SELECT domain, reply_status FROM sending_domains "
+        "WHERE (owner_email = ? OR owner_email IS NULL) "
+        "AND provider IS NOT NULL AND provider_status = 'verified' "
+        "AND from_email IS NOT NULL AND from_email != '' ORDER BY id",
+        (owner,)).fetchall()
+    if not rows:
+        return False
+    wanted = (from_email or "").strip().lower().rpartition("@")[2]
+    d = next((r for r in rows
+              if (r["domain"] or "").strip().lower() == wanted), rows[0])
+    return (d["reply_status"] or "").strip().lower() == "verified"
 
 
 def verified_imap_boxes(conn) -> list[tuple[str, int]]:
@@ -317,6 +335,43 @@ def send_test(conn, owner: str, mailbox_id: int, to_email: str,
     return {"ok": True, "from": st.from_email, "to": to_email}
 
 
+def _plain_poll_error(e) -> str:
+    from . import inbox
+    if isinstance(e, inbox.InboxError):
+        msg = str(e).strip()
+        if msg:
+            return msg
+    msg = str(e or "").lower()
+    if "login" in msg or "auth" in msg:
+        return "Outreach couldn’t sign in to this mailbox. Check its password."
+    if "connect" in msg or "timed out" in msg or "timeout" in msg:
+        return "Could not reach this mailbox to check for replies. It will try again shortly."
+    return "Outreach couldn’t check this mailbox for replies. It will try again shortly."
+
+
+def record_check_error(conn, owner: str, mailbox_id: int, text: str,
+                       raw_error: str | None = None) -> None:
+    """Store this mailbox's plain check error and log ONE event only when the
+    text changes from what was already stored there."""
+    row = conn.execute(
+        "SELECT check_error FROM mailboxes WHERE id=? AND owner_email=?",
+        (mailbox_id, owner)).fetchone()
+    old = row["check_error"] if row is not None else None
+    conn.execute(
+        "UPDATE mailboxes SET check_error=? WHERE id=? AND owner_email=?",
+        (text, mailbox_id, owner))
+    dbmod.safe_commit(conn)
+    if text is not None and text != old:
+        try:
+            models.log_event(
+                conn, "mailbox_poll_failed",
+                f"read mailbox {mailbox_id} failed",
+                entity=f"mailbox:{mailbox_id}",
+                meta={"error": raw_error if raw_error is not None else text})
+        except Exception:
+            pass
+
+
 def poll(conn, owner: str, mailbox_id: int) -> dict:
     """Read this member's IMAP mailbox once and process replies/bounces
     through the exact-match pipeline (inbox.run_once): a confirmed reply stops
@@ -329,10 +384,35 @@ def poll(conn, owner: str, mailbox_id: int) -> dict:
     if not pub.get("imap_verified_at"):
         raise MailboxError("verify IMAP for this mailbox before checking replies")
     st = imap_settings(conn, owner, mailbox_id)
-    summary = inbox.run_once(conn, settings=st)
-    models.log_event(
-        conn, "mailbox_polled",
-        f"read mailbox {mailbox_id}: {summary.get('replies', 0)} reply(s), "
-        f"{summary.get('bounces', 0)} bounce(s), {summary.get('review', 0)} for review",
-        entity=f"mailbox:{mailbox_id}")
+    try:
+        summary = inbox.run_once(conn, settings=st, owner=owner)
+    except Exception as e:
+        text = _plain_poll_error(e)
+        record_check_error(conn, owner, mailbox_id, text,
+                           raw_error=str(e)[:300])
+        raise
+    now = models._now_iso()
+    errors = int(summary.get("errors", 0) or 0)
+    if errors:
+        text = (f"Outreach couldn’t read {errors} email(s) in this mailbox. "
+                "It will try again shortly.")
+        conn.execute(
+            "UPDATE mailboxes SET checked_at=? WHERE id=? AND owner_email=?",
+            (now, mailbox_id, owner))
+        dbmod.safe_commit(conn)
+        record_check_error(conn, owner, mailbox_id, text)
+        summary = dict(summary)
+        summary["error"] = text
+    else:
+        conn.execute(
+            "UPDATE mailboxes SET checked_at=?, check_error=NULL "
+            "WHERE id=? AND owner_email=?",
+            (now, mailbox_id, owner))
+        dbmod.safe_commit(conn)
+    if not errors:
+        models.log_event(
+            conn, "mailbox_polled",
+            f"read mailbox {mailbox_id}: {summary.get('replies', 0)} reply(s), "
+            f"{summary.get('bounces', 0)} bounce(s), {summary.get('review', 0)} for review",
+            entity=f"mailbox:{mailbox_id}")
     return summary
