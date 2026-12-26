@@ -2,6 +2,10 @@
    To announce something, add an entry at the TOP of UPDATES, in plain words a
    member would use. `items` are [kind, text, optional link]; kind is new|better|fixed. */
 const UPDATES = [
+  { id: "2026-12-26g", date: "26 December 2026", title: "Pick your AI model in the chat box", items: [
+    ["new", "Click the model name in Nova's message box to search and switch AI models, or to pick another saved provider key. Nova uses it for chats and drafting.", "#/assistant"],
+    ["better", "The + button's File option now shows documents and text files, not images. Use Image for pictures.", "#/assistant"],
+  ] },
   { id: "2026-12-26f", date: "26 December 2026", title: "See replies and stop follow-ups automatically", items: [
     ["new", "Turn on replies for a Resend domain. Outreach reads the answers, stops that person's follow-ups in the campaign and shows them on the new Replies page.", "#/domain"],
     ["new", "Get a copy of each reply in your own inbox. Answer it there and it goes straight to the person.", "#/replies"],

@@ -920,7 +920,11 @@ function wireNovaVoice(input) {
   mic.title = "Type with your voice";
   mic.setAttribute("aria-label", mic.title);
   mic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>';
-  input.after(mic);
+  const voiceRow = input.closest(".nova-input-row") || input.parentElement;
+  const submitBtn = input.closest("form")?.querySelector("[type=submit]");
+  if (submitBtn && submitBtn.parentElement === voiceRow) submitBtn.before(mic);
+  else if (voiceRow) voiceRow.appendChild(mic);
+  else input.after(mic);
 
   const row = document.createElement("div");
   row.className = "nova-dictation";
@@ -1320,17 +1324,12 @@ function wireNovaVoice(input) {
   return voiceApi;
 }
 
-function novaProfileOptions(ai) {
-  const profiles = ai.profiles?.length ? ai.profiles : [ai];
-  return profiles.map(p => `<option value="${p.id || ""}" ${p.active ? "selected" : ""}>${esc(p.provider)} · ${esc(p.model)} · …${esc(p.hint)}</option>`).join("");
-}
 let novaAiSeq = 0;
 window.NovaAi = window.NovaAi || null;
 function novaUsage(u) {
   return `${u?.requests || 0} requests · ${Number(u?.tokens || 0).toLocaleString()} tokens${u?.unreported ? " (partial)" : ""}`;
 }
 async function refreshNovaModels() {
-  const bars = $$(".nova-models");
   const seq = ++novaAiSeq;
   try {
     const ai = await api("/api/ai/key");
@@ -1344,23 +1343,8 @@ async function refreshNovaModels() {
       const panel = document.getElementById("aiSetupPanel");
       wireAiSetup(panel, ai, () => NV.settings(document.getElementById("main")));
     }
-    for (const bar of bars) {
-      if (!ai.configured) { bar.hidden = true; continue; }
-      bar.hidden = false;
-      bar.innerHTML = `<select aria-label="Active AI profile">${novaProfileOptions(ai)}</select>`;
-      const picker = bar.querySelector("select");
-      picker.disabled = (ai.profiles?.length || 0) < 2;
-      picker.onchange = async () => {
-        picker.disabled = true;
-        try {
-          await api("/api/ai/key", {method: "PUT", body: {profile_id: Number(picker.value)}});
-          toast("Model switched for Nova and drafting", "ok");
-        } catch (err) { toast(err.message, "bad"); }
-        await refreshNovaModels();
-      };
-    }
     return ai;
-  } catch { bars.forEach(bar => bar.hidden = true); return window.NovaAi; }
+  } catch { return window.NovaAi; }
 }
 
 async function openNovaMemory() {

@@ -735,6 +735,19 @@ async function openNovaSendReview(pid) {
 
 /* ---- one view of the chat: wires a stream, composer and status line ---- */
 
+/* Short visible label for a model id: drop a leading vendor/ and mark :free. */
+function novaModelLabel(id) {
+  let s = String(id || "").trim();
+  s = s.replace(/^[^/]+\//, "");
+  if (/:free$/i.test(s)) return s.replace(/:free$/i, "") + " (free)";
+  return s;
+}
+// Models that obviously don't chat, hidden from the picker (never the current one).
+const NOVA_MODEL_SKIP = /(?:embed|whisper|tts|transcribe|speech|dall-e|imagen|gpt-image|image-generation|-image(?![a-z])|veo|sora|moderation|guard|rerank|realtime|-audio|aqa|lyria)/i;
+// Successful model lists by owner + active profile id, kept in memory only.
+const novaModelCache = new Map();
+const novaOwnerKey = () => (typeof ME !== "undefined" && ME ? `${ME.email}|${ME.workspace}` : "");
+
 let novaUiSeq = 0, openPopCloser = null;
 const novaLiveViews = new Set();
 function pruneNovaViews() {
@@ -778,7 +791,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     '<circle class="nova-ring-arc" cx="12" cy="12" r="9" pathLength="100" stroke-dasharray="100 100"/>' +
     '</svg>';
   if (micBtn) micBtn.before(ring);
-  else if (input) input.after(ring);
+  else if (inputRow?.querySelector("[type=submit]")) inputRow.querySelector("[type=submit]").before(ring);
   else inputRow?.appendChild(ring);
   const ringArc = ring.querySelector(".nova-ring-arc");
   const pop = document.createElement("div");
@@ -911,6 +924,400 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     else openPop();
   });
 
+  /* ---- AI model button and popup ---- */
+  const modelBtn = find("[data-model]");
+  const modelName = modelBtn?.querySelector(".nova-model-name");
+  const modelPopId = `nova-model-pop-${++novaUiSeq}`;
+  const modelPop = document.createElement("div");
+  modelPop.className = "nova-model-pop";
+  modelPop.id = modelPopId;
+  modelPop.setAttribute("role", "dialog");
+  modelPop.setAttribute("aria-label", "Choose AI model");
+  modelPop.hidden = true;
+  if (modelBtn) modelBtn.setAttribute("aria-controls", modelPopId);
+
+  let modelPopOpen = false, modelLoading = false, modelError = "";
+  let modelSearch = "", modelData = null, modelLoadedKey = "";
+  let modelSaving = false, modelSwitching = false;
+  let modelLoadSeq = 0, modelActionSeq = 0;
+
+  const novaProviderName = (p) => ({
+    google: "Google", groq: "Groq", openrouter: "OpenRouter", openai: "OpenAI",
+    anthropic: "Anthropic", xai: "xAI", deepseek: "DeepSeek",
+  }[p] || String(p || ""));
+
+  function activeAiInfo(ai) {
+    const profiles = Array.isArray(ai?.profiles) ? ai.profiles : [];
+    const active = profiles.find((p) => p.active) || null;
+    return {
+      active,
+      id: active && active.id != null ? String(active.id) : "",
+      provider: String(ai?.provider || active?.provider || ""),
+      model: String(ai?.model || active?.model || ""),
+    };
+  }
+  const modelProfileKey = (ai) => {
+    const cur = activeAiInfo(ai);
+    const hint = cur.active?.hint ?? ai?.hint ?? "";
+    return `${novaOwnerKey()}|${cur.id || `p:${cur.provider}`}|${cur.provider}|${String(hint)}`;
+  };
+  function syncModelBtn() {
+    if (!modelBtn) return;
+    const ai = window.NovaAi;
+    if (!ai || !ai.configured) { modelBtn.hidden = true; return; }
+    const cur = activeAiInfo(ai);
+    modelBtn.hidden = false;
+    if (modelName) modelName.textContent = novaModelLabel(cur.model) || cur.model;
+    modelBtn.title = cur.provider && cur.model ? `${cur.provider} · ${cur.model}`
+      : (cur.model || cur.provider || "AI model");
+  }
+  function modelChoices(ai) {
+    const cur = activeAiInfo(ai).model;
+    const out = [], seen = new Set();
+    if (cur) { out.push(cur); seen.add(cur); }
+    for (const raw of (Array.isArray(modelData) ? modelData : [])) {
+      const id = String(raw || "");
+      if (!id || seen.has(id) || NOVA_MODEL_SKIP.test(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+  function modelShown(all) {
+    const q = modelSearch.trim().toLowerCase();
+    return q ? all.filter((m) => m.toLowerCase().includes(q)) : all;
+  }
+  function modelOptionHtml(id, current, disabled) {
+    const sel = id === current;
+    return `<button type="button" role="option" class="nova-model-opt" data-model-id="${esc(id)}" aria-selected="${sel ? "true" : "false"}"${disabled ? " disabled" : ""}>
+      <span class="nova-model-opt-txt">${esc(id)}</span>${sel ? `<span class="nova-model-tick" aria-hidden="true">${wic("check")}</span>` : ""}</button>`;
+  }
+  function modelResultsHtml(ai) {
+    const cur = activeAiInfo(ai).model;
+    const shown = modelShown(modelChoices(ai));
+    const disabled = modelSaving || modelSwitching;
+    let html = `<div class="nova-model-listbox" role="listbox" aria-label="Models" data-model-list>${
+      shown.map((m) => modelOptionHtml(m, cur, disabled)).join("")}</div>`;
+    if (modelLoading) html += `<p class="nova-model-msg" role="status">Loading models…</p>`;
+    else if (modelError) html += `<p class="nova-model-msg is-bad" role="alert">Couldn't load models: ${esc(modelError)}</p>
+      <button type="button" class="nova-model-retry" data-model-retry>Try again</button>`;
+    else if (!shown.length) html += `<p class="nova-model-msg" role="status">No matches</p>`;
+    return html;
+  }
+  function renderModelPop() {
+    if (!modelPopOpen) return;
+    const ai = window.NovaAi || {};
+    const profiles = Array.isArray(ai.profiles) ? ai.profiles : [];
+    let html = "";
+    if (profiles.length >= 2) {
+      const counts = {};
+      for (const p of profiles) {
+        const k = String(p.provider || "");
+        counts[k] = (counts[k] || 0) + 1;
+      }
+      const busy = modelSaving || modelSwitching;
+      html += `<section class="nova-model-sec"><h3>Your AI keys</h3><div class="nova-model-profiles" role="group" aria-label="Your AI keys">${
+        profiles.map((p) => {
+          const id = p.id != null ? String(p.id) : "";
+          const provider = String(p.provider || "");
+          const hint = counts[provider] > 1 && p.hint ? ` …${p.hint}` : "";
+          const active = !!p.active;
+          return `<button type="button" class="nova-model-profile" data-profile-id="${esc(id)}" aria-pressed="${active ? "true" : "false"}"${busy ? " disabled" : ""}>
+            <span class="nova-model-row-txt">${esc(novaProviderName(provider))}${esc(hint)}</span>${active ? `<span class="nova-model-tick" aria-hidden="true">${wic("check")}</span>` : ""}</button>`;
+        }).join("")}</div></section>`;
+    }
+    const all = modelChoices(ai);
+    const showSearch = !modelLoading && !modelError && all.length > 8;
+    html += `<section class="nova-model-sec"><h3>Models</h3>`;
+    if (showSearch) {
+      html += `<div class="nova-model-search-wrap"><input type="search" class="nova-model-search" data-model-search placeholder="Search models" aria-label="Search models" autocomplete="off" value="${esc(modelSearch)}"></div>`;
+    }
+    html += `<div data-model-results>${modelResultsHtml(ai)}</div></section>`;
+    html += `<div class="nova-model-foot"><a class="nova-model-link" href="#/settings" data-model-settings>Add another provider</a></div>`;
+    modelPop.innerHTML = html;
+  }
+  function updateModelResults() {
+    if (!modelPopOpen) return;
+    const box = modelPop.querySelector("[data-model-results]");
+    if (box) box.innerHTML = modelResultsHtml(window.NovaAi || {});
+    positionModelPop();
+  }
+  function positionModelPop() {
+    if (!modelPopOpen) return;
+    const box = inputRow?.closest(".nova-input") || inputRow || modelBtn;
+    if (!box) return;
+    const br = box.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const maxByAbove = Math.max(0, br.top - 16);      // 8px gap + 8px top margin
+    modelPop.style.maxHeight = `${Math.max(0, Math.min(420, maxByAbove, vh - 16))}px`;
+    const pr = modelPop.getBoundingClientRect();
+    const w = Math.min(pr.width || 340, Math.max(1, vw - 16));
+    const h = pr.height || 0;
+    const anchor = modelBtn && modelBtn.isConnected ? modelBtn.getBoundingClientRect() : br;
+    let left = anchor.left;
+    left = Math.min(Math.max(8, left), Math.max(8, vw - w - 8));
+    let top = br.top - h - 8;
+    if (top < 8) top = 8;
+    if (h && top + h > vh - 8) top = Math.max(8, vh - h - 8);
+    modelPop.style.left = `${Math.round(left)}px`;
+    modelPop.style.top = `${Math.round(top)}px`;
+  }
+  function focusModelInitial() {
+    if (!modelPopOpen) return;
+    const coarse = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+    const search = modelPop.querySelector("[data-model-search]");
+    if (search && !coarse) { search.focus({ preventScroll: true }); return; }
+    const opt = modelPop.querySelector('[role="option"][aria-selected="true"]')
+      || modelPop.querySelector('[role="option"]');
+    if (opt) {
+      opt.focus({ preventScroll: true });
+      opt.scrollIntoView({ block: "nearest" });
+    }
+  }
+  function focusModelAfterLoad() {
+    if (!modelPopOpen) return;
+    const search = modelPop.querySelector("[data-model-search]");
+    if (!search) return;
+    if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === modelPop
+        || (modelPop.contains(active) && active.getAttribute && active.getAttribute("role") === "option")) {
+      search.focus({ preventScroll: true });
+    }
+  }
+  async function loadModelsForCurrent({ force = false } = {}) {
+    const ai = window.NovaAi;
+    if (!ai || !ai.configured) {
+      modelLoading = false; modelError = ""; modelData = null;
+      renderModelPop(); positionModelPop();
+      return;
+    }
+    const cur = activeAiInfo(ai);
+    const key = modelProfileKey(ai);
+    modelLoadedKey = key;
+    if (!force && novaModelCache.has(key)) {
+      modelData = novaModelCache.get(key);
+      modelError = ""; modelLoading = false;
+      renderModelPop(); positionModelPop();
+      return;
+    }
+    const seq = ++modelLoadSeq;
+    modelData = null; modelError = ""; modelLoading = true; modelSearch = "";
+    renderModelPop(); positionModelPop();
+    try {
+      const r = await api("/api/ai/models", { method: "POST", body: { provider: cur.provider } });
+      if (seq !== modelLoadSeq || !modelPopOpen) return;
+      if (modelProfileKey(window.NovaAi || {}) !== key) return;
+      const models = Array.isArray(r?.models) ? r.models.map((m) => String(m)) : [];
+      novaModelCache.set(key, models);
+      modelData = models; modelLoading = false; modelError = "";
+      renderModelPop(); positionModelPop(); focusModelAfterLoad();
+    } catch (e) {
+      if (seq !== modelLoadSeq || !modelPopOpen) return;
+      if (modelProfileKey(window.NovaAi || {}) !== key) return;
+      modelData = null; modelLoading = false;
+      modelError = e && e.message ? String(e.message) : "Request failed";
+      renderModelPop(); positionModelPop();
+    }
+  }
+  function onModelDocClick(e) {
+    if (!modelPopOpen) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (path.includes(modelPop) || (modelBtn && path.includes(modelBtn))
+        || modelPop.contains(e.target) || (modelBtn && modelBtn.contains(e.target))) return;
+    closeModelPop();
+  }
+  function onModelKey(e) {
+    if (!modelPopOpen) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      closeModelPop({ focusButton: true });
+      return;
+    }
+    const active = document.activeElement;
+    const isSearch = !!(active && active.matches && active.matches("[data-model-search]"));
+    const inPop = !!(active && modelPop.contains(active));
+    const opts = [...modelPop.querySelectorAll('[role="option"]:not(:disabled)')];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!opts.length || (!inPop && active !== modelBtn)) return;
+      e.preventDefault();
+      const i = opts.indexOf(active);
+      const next = i < 0 ? (e.key === "ArrowDown" ? opts[0] : opts[opts.length - 1])
+        : opts[(i + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length];
+      next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (e.key === "Home" || e.key === "End") {
+      if (isSearch || !inPop || !opts.length) return;
+      e.preventDefault();
+      const next = e.key === "Home" ? opts[0] : opts[opts.length - 1];
+      next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (e.key === "Enter") {
+      if (active && active.getAttribute && active.getAttribute("role") === "option"
+          && modelPop.contains(active)) {
+        e.preventDefault();
+        active.click();
+      } else if (isSearch && opts.length) {
+        e.preventDefault();
+        opts[0].click();
+      }
+    }
+  }
+  function onModelPopClick(e) {
+    if (!modelPopOpen) return;
+    if (e.target.closest("[data-model-settings]")) {
+      closeModelPop();
+      onLeave?.();
+      return;
+    }
+    const retry = e.target.closest("[data-model-retry]");
+    if (retry) {
+      e.preventDefault();
+      if (modelLoading || modelSwitching || modelSaving) return;
+      loadModelsForCurrent({ force: true });
+      return;
+    }
+    const profile = e.target.closest("[data-profile-id]");
+    if (profile) {
+      e.preventDefault();
+      selectModelProfile(profile.dataset.profileId);
+      return;
+    }
+    const opt = e.target.closest('[role="option"][data-model-id]');
+    if (opt) {
+      e.preventDefault();
+      chooseModel(opt.dataset.modelId);
+    }
+  }
+  function onModelPopInput(e) {
+    if (!modelPopOpen) return;
+    if (!e.target || !e.target.matches || !e.target.matches("[data-model-search]")) return;
+    modelSearch = e.target.value || "";
+    updateModelResults();
+  }
+  modelPop.addEventListener("click", onModelPopClick);
+  modelPop.addEventListener("input", onModelPopInput);
+
+  async function selectModelProfile(profileId) {
+    if (modelSaving || modelSwitching) return;
+    const ai = window.NovaAi || {};
+    const cur = activeAiInfo(ai);
+    if (!profileId || cur.id === String(profileId)) return;
+    const owner = novaOwnerKey();
+    const seq = ++modelActionSeq;
+    modelSwitching = true;
+    modelLoadSeq++;
+    modelData = null; modelError = ""; modelLoading = false; modelSearch = "";
+    renderModelPop(); positionModelPop();
+    try {
+      await api("/api/ai/key", { method: "PUT", body: { profile_id: Number(profileId) } });
+      await refreshNovaModels();
+      modelSwitching = false;
+      if (novaOwnerKey() !== owner) return;
+      if (!modelPopOpen || seq !== modelActionSeq) return;
+      modelLoadedKey = "";
+      loadModelsForCurrent();
+      positionModelPop();
+    } catch (e) {
+      modelSwitching = false;
+      if (novaOwnerKey() !== owner) return;
+      toast(e && e.message ? e.message : "Couldn't switch AI key", "bad");
+      if (modelPopOpen && seq === modelActionSeq) { renderModelPop(); positionModelPop(); }
+    }
+  }
+
+  async function chooseModel(id) {
+    if (modelSaving || modelSwitching || !id) return;
+    const cur = activeAiInfo(window.NovaAi || {});
+    if (id === cur.model) { closeModelPop({ focusButton: true }); return; }
+    const owner = novaOwnerKey();
+    const profileKey = modelProfileKey(window.NovaAi || {});
+    const seq = ++modelActionSeq;
+    modelSaving = true;
+    renderModelPop(); positionModelPop();
+    try {
+      await api("/api/ai/key", { method: "PUT", body: { provider: cur.provider, model: id } });
+      await refreshNovaModels();
+      modelSaving = false;
+      if (novaOwnerKey() !== owner) return;
+      if (modelProfileKey(window.NovaAi || {}) !== profileKey) {
+        if (modelPopOpen && seq === modelActionSeq) {
+          modelLoadedKey = "";
+          loadModelsForCurrent();
+        }
+        return;
+      }
+      const openAtFinish = modelPopOpen && seq === modelActionSeq;
+      if (openAtFinish) closeModelPop();
+      if (openAtFinish && input) {
+        try { input.focus({ preventScroll: true }); } catch { input.focus(); }
+      }
+      toast("Model switched for Nova and drafting", "ok");
+    } catch (e) {
+      modelSaving = false;
+      if (novaOwnerKey() !== owner) return;
+      toast(e && e.message ? e.message : "Couldn't switch model", "bad");
+      if (modelPopOpen && seq === modelActionSeq) { renderModelPop(); positionModelPop(); }
+    }
+  }
+
+  function openModelPop() {
+    if (modelPopOpen || !window.NovaAi || !window.NovaAi.configured) return;
+    if (openPopCloser && openPopCloser !== closeModelPop) openPopCloser();
+    openPopCloser = closeModelPop;
+    modelPopOpen = true;
+    modelBtn?.setAttribute("aria-expanded", "true");
+    modelSearch = ""; modelError = ""; modelData = null;
+    modelLoading = false; modelSaving = false; modelSwitching = false; modelLoadedKey = "";
+    modelLoadSeq++; modelActionSeq++;
+    modelPop.hidden = false;
+    document.body.appendChild(modelPop);
+    renderModelPop();
+    positionModelPop();
+    document.addEventListener("click", onModelDocClick);
+    window.addEventListener("keydown", onModelKey, true);
+    loadModelsForCurrent();
+    focusModelInitial();
+  }
+  function closeModelPop({ focusButton = false } = {}) {
+    if (!modelPopOpen) return;
+    modelPopOpen = false;
+    modelLoadSeq++; modelActionSeq++;
+    modelSaving = false; modelSwitching = false;
+    modelPop.hidden = true;
+    modelPop.innerHTML = "";
+    modelPop.remove();
+    modelBtn?.setAttribute("aria-expanded", "false");
+    document.removeEventListener("click", onModelDocClick);
+    window.removeEventListener("keydown", onModelKey, true);
+    if (openPopCloser === closeModelPop) openPopCloser = null;
+    if (focusButton && modelBtn?.isConnected && !modelBtn.hidden) {
+      modelBtn.focus({ preventScroll: true });
+    }
+  }
+  const onNovaAi = () => {
+    syncModelBtn();
+    if (!window.NovaAi || !window.NovaAi.configured) {
+      if (modelPopOpen) closeModelPop();
+      return;
+    }
+    if (!modelPopOpen || modelSwitching || modelSaving) return;
+    if (modelProfileKey(window.NovaAi) !== modelLoadedKey) {
+      loadModelsForCurrent();
+    } else if (!modelLoading) {
+      renderModelPop(); positionModelPop();
+    }
+  };
+  window.addEventListener("nova-ai", onNovaAi);
+  syncModelBtn();
+
   /* ---- + menu: add an image or a file ---- */
   let addOpen = false;
   const addItems = () => addMenu ? [...addMenu.querySelectorAll('[role="menuitem"]')] : [];
@@ -1021,6 +1428,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
       window.removeEventListener("resize", positionNavPop);
       clearTimeout(navCloseTimer);
       navCloseTimer = 0;
+      if (openPopCloser === closeNavSync) openPopCloser = null;
     }
 
     function onNavDocClick(e) {
@@ -1180,6 +1588,8 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
         if (focusList) focusNavItem(reason === "button" ? "current" : "first");
         return;
       }
+      if (openPopCloser && openPopCloser !== closeNavSync) openPopCloser();
+      openPopCloser = closeNavSync;
       navOpen = true;
       buildNavList();
       navPop.hidden = false;
@@ -1348,6 +1758,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
 
   const onWindowResize = () => {
     if (popOpen) positionPop();
+    if (modelPopOpen) positionModelPop();
     if (navigator) { placeNav(); if (navOpen) positionNavPop(); }
   };
   window.addEventListener("resize", onWindowResize);
@@ -1380,6 +1791,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
       voice?.stop?.({ silent: true, clearMessage: true });
       closePop();
       closeAdd();
+      closeModelPop();
       closeNav();
       clearNavHighlight();
     }
@@ -1456,6 +1868,12 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     if ((b = at("[data-attach]"))) {
       if (addOpen) closeAdd();
       else openAdd({ focusFirst: e.detail === 0 });
+      return;
+    }
+    if ((b = at("[data-model]"))) {
+      e.preventDefault();
+      if (modelPopOpen) closeModelPop();
+      else openModelPop();
       return;
     }
     if ((b = at("[data-add]"))) {
@@ -1571,12 +1989,15 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     disposed = true;
     closePop();
     closeAdd();
+    closeModelPop();
     closeNav();
     clearNavHighlight();
     clearTimeout(navCloseTimer);
     cancelAnimationFrame(navRaf);
     navRaf = 0;
     pop.remove();
+    modelPop.remove();
+    window.removeEventListener("nova-ai", onNovaAi);
     window.removeEventListener("resize", onWindowResize);
     novaLiveViews.delete(viewEntry);
   };
@@ -1593,7 +2014,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
   paint();
   return {
     input, paint, voice,
-    closeOverlays: () => { closePop(); closeAdd(); closeNav(); },
+    closeOverlays: () => { closePop(); closeAdd(); closeModelPop(); closeNav(); },
   };
 }
 
@@ -1602,6 +2023,12 @@ const NOVA_FILES_NOTE = "Sent to your AI provider. Files aren't saved. Emails an
 const NOVA_PLUS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
 const NOVA_IMAGE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
 const NOVA_FILE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9z"/><path d="M14 3v6h6"/></svg>';
+const NOVA_FILE_ACCEPT = [
+  ".pdf", ".docx", ".docm", ".pptx", ".pptm", ".ppsx", ".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".txt", ".md", ".rtf", ".html", ".htm", ".eml", ".json", ".jsonl", ".ndjson", ".geojson",
+  ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".log", ".sql", ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".java", ".c", ".h", ".cpp", ".cs", ".go", ".rs", ".rb", ".php", ".sh", ".bat", ".ps1", ".kt", ".swift", ".r", ".ipynb", ".vcf", ".ics", ".srt", ".vtt", ".tex",
+  "application/pdf", "text/plain", "text/csv", "text/html", "text/markdown", "application/json", "application/rtf", "message/rfc822", "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+].join(",");
+const NOVA_CHEV = '<svg class="nova-model-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
 const novaComposer = (send) => `
   <div class="nova-notice" data-notice role="alert" hidden></div>
   <div class="nova-context" data-context hidden></div>
@@ -1609,6 +2036,7 @@ const novaComposer = (send) => `
     <div class="nova-files" data-files hidden></div>
     <div class="nova-files-note" data-files-note hidden>${NOVA_FILES_NOTE}</div>
     <div class="nova-input-row">
+      <textarea rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
       <div class="nova-add">
         <button class="nova-attach" type="button" data-attach aria-label="Add an image or file" title="Add an image or file" aria-haspopup="menu" aria-expanded="false">${NOVA_PLUS}</button>
         <div class="nova-add-menu" data-add-menu role="menu" aria-label="Add to message" hidden>
@@ -1616,13 +2044,13 @@ const novaComposer = (send) => `
           <button type="button" role="menuitem" tabindex="-1" data-add="file">${NOVA_FILE}<span>File</span></button>
         </div>
       </div>
+      <button type="button" class="nova-model-btn" data-model aria-haspopup="dialog" aria-expanded="false" hidden><span class="nova-model-name"></span>${NOVA_CHEV}</button>
       <input type="file" data-image-input accept="image/*" hidden multiple>
-      <input type="file" data-file-input hidden multiple>
-      <textarea rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
+      <input type="file" data-file-input accept="${NOVA_FILE_ACCEPT}" hidden multiple>
       <button class="nova-send" type="submit" aria-label="Send" disabled>${send}</button>
     </div>
   </form>
-  <div class="nova-under"><div class="nova-models" hidden></div><span data-left aria-live="polite"></span></div>`;
+  <div class="nova-under"><span data-left aria-live="polite"></span></div>`;
 const NOVA_SEND = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
 
 // Past chats, newest first, for the full page and the widget.
