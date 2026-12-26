@@ -1450,7 +1450,7 @@ NV.settings = async (el) => {
           <button type="button" data-bgfx-set="on">On</button>
           <button type="button" data-bgfx-set="off">Off</button>
         </div>
-        <p class="w-hint" style="margin-bottom:0">Shown on the login page, Home and a new Nova chat. Saved on this device.</p>
+        <p class="w-hint" style="margin-bottom:0">Shown on the login page, Home and a new Nova chat, including the chat window. Saved on this device.</p>
       </div>
     </div>
 

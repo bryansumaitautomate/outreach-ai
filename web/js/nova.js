@@ -750,7 +750,10 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
   const stream = find("[data-stream]"), form = find("form"), input = find("textarea"), note = find("[data-notice]");
   const status = find("[data-status]"), left = find("[data-left]"), chip = find("[data-context]");
   const tray = find("[data-files]"), filesNote = find("[data-files-note]");
+  const imageInput = find("[data-image-input]");
   const fileInput = find("[data-file-input]");
+  const addBtn = find("[data-attach]"), addMenu = find("[data-add-menu]");
+  const addWrap = addBtn?.closest(".nova-add") || find(".nova-add");
   const voice = wireNovaVoice(input);
   let shown = "", key = null;
 
@@ -907,6 +910,73 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     if (popOpen) closePop();
     else openPop();
   });
+
+  /* ---- + menu: add an image or a file ---- */
+  let addOpen = false;
+  const addItems = () => addMenu ? [...addMenu.querySelectorAll('[role="menuitem"]')] : [];
+  function focusAddItem(el) {
+    if (el && addMenu && addMenu.contains(el)) el.focus({ preventScroll: true });
+  }
+  function onAddDocClick(e) {
+    if (!addOpen) return;
+    if (addWrap && addWrap.contains(e.target)) return;
+    closeAdd();
+  }
+  function onAddKey(e) {
+    if (!addOpen) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      closeAdd({ focusButton: true });
+      return;
+    }
+    if (e.key === "Tab") {
+      closeAdd();
+      return;
+    }
+    const items = addItems();
+    if (!items.length) return;
+    const active = document.activeElement;
+    const onButton = active === addBtn || e.target === addBtn;
+    if (onButton) {
+      if (e.key === "ArrowDown") { e.preventDefault(); focusAddItem(items[0]); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); focusAddItem(items[items.length - 1]); }
+      return;
+    }
+    const i = items.indexOf(active);
+    if (i < 0) return;
+    let next = null;
+    if (e.key === "ArrowDown") next = items[(i + 1) % items.length];
+    else if (e.key === "ArrowUp") next = items[(i - 1 + items.length) % items.length];
+    else if (e.key === "Home") next = items[0];
+    else if (e.key === "End") next = items[items.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    focusAddItem(next);
+  }
+  function openAdd({ focusFirst = false } = {}) {
+    if (addOpen || !addBtn || !addMenu) return;
+    if (openPopCloser && openPopCloser !== closeAdd) openPopCloser();
+    openPopCloser = closeAdd;
+    addOpen = true;
+    addBtn.setAttribute("aria-expanded", "true");
+    addMenu.hidden = false;
+    document.addEventListener("click", onAddDocClick);
+    window.addEventListener("keydown", onAddKey, true);
+    if (focusFirst) focusAddItem(addItems()[0]);
+    else if (addBtn.isConnected && document.activeElement !== addBtn) addBtn.focus({ preventScroll: true });
+  }
+  function closeAdd({ focusButton = false } = {}) {
+    if (!addOpen) return;
+    addOpen = false;
+    addBtn?.setAttribute("aria-expanded", "false");
+    if (addMenu) addMenu.hidden = true;
+    document.removeEventListener("click", onAddDocClick);
+    window.removeEventListener("keydown", onAddKey, true);
+    if (openPopCloser === closeAdd) openPopCloser = null;
+    if (focusButton && addBtn?.isConnected) addBtn.focus({ preventScroll: true });
+  }
 
   /* ---- message navigator (full page) ---- */
   let nav = null, navLines = null, navPop = null, navBtn = null;
@@ -1309,6 +1379,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     if (chatChanged && !adopted) {
       voice?.stop?.({ silent: true, clearMessage: true });
       closePop();
+      closeAdd();
       closeNav();
       clearNavHighlight();
     }
@@ -1382,7 +1453,18 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
   root.addEventListener("click", (e) => {
     const S = NovaChat.state, at = (s) => e.target.closest(s);
     let b;
-    if ((b = at("[data-attach]"))) { fileInput?.click(); return; }
+    if ((b = at("[data-attach]"))) {
+      if (addOpen) closeAdd();
+      else openAdd({ focusFirst: e.detail === 0 });
+      return;
+    }
+    if ((b = at("[data-add]"))) {
+      const kind = b.dataset.add;
+      closeAdd();
+      if (kind === "image") imageInput?.click();
+      else if (kind === "file") fileInput?.click();
+      return;
+    }
     if ((b = at("[data-drop]"))) { NovaChat.dropFile(b.dataset.drop); input?.focus(); return; }
     if ((b = at("[data-prompt]"))) {
       if (!input) return;
@@ -1439,12 +1521,13 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     clearDrag();
     if (files && files.length) NovaChat.addFiles(files);
   });
-  if (fileInput) {
-    fileInput.addEventListener("change", () => {
-      if (fileInput.files && fileInput.files.length) NovaChat.addFiles(fileInput.files);
-      fileInput.value = "";
-    });
-  }
+  const onFilesPicked = (e) => {
+    const inputEl = e.currentTarget;
+    if (inputEl?.files && inputEl.files.length) NovaChat.addFiles(inputEl.files);
+    if (inputEl) inputEl.value = "";
+  };
+  if (imageInput) imageInput.addEventListener("change", onFilesPicked);
+  if (fileInput) fileInput.addEventListener("change", onFilesPicked);
   if (input) {
     input.oninput = () => { NovaChat.draft(input.value); size(); };
     input.onkeydown = (e) => {
@@ -1470,6 +1553,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     });
     form.onsubmit = (e) => {
       e.preventDefault();
+      closeAdd();
       const files = NovaChat.files();
       if (NovaChat.state.flight || !NovaChat.state.ready || files.some((a) => a.busy)) return;
       voice?.stop?.({ silent: true, clearMessage: true });
@@ -1486,6 +1570,7 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
     if (disposed) return;
     disposed = true;
     closePop();
+    closeAdd();
     closeNav();
     clearNavHighlight();
     clearTimeout(navCloseTimer);
@@ -1508,13 +1593,15 @@ function novaView(root, { botSize, onPaint, onLeave, navigator = false } = {}) {
   paint();
   return {
     input, paint, voice,
-    closeOverlays: () => { closePop(); closeNav(); },
+    closeOverlays: () => { closePop(); closeAdd(); closeNav(); },
   };
 }
 
 const NOVA_FILES_TEXT = "Analyze these files and work out my ideal customer.";
 const NOVA_FILES_NOTE = "Sent to your AI provider. Files aren't saved. Emails and phone numbers are hidden in documents, but not in images.";
-const NOVA_CLIP = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.5l-8.5 8.5a5 5 0 01-7.1-7.1l8.5-8.5a3.4 3.4 0 014.8 4.8l-8.5 8.5a1.8 1.8 0 01-2.5-2.5l7.8-7.8"/></svg>';
+const NOVA_PLUS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+const NOVA_IMAGE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
+const NOVA_FILE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 00-2 2v14a2 2 0 002 2h12a2 2 0 002-2V9z"/><path d="M14 3v6h6"/></svg>';
 const novaComposer = (send) => `
   <div class="nova-notice" data-notice role="alert" hidden></div>
   <div class="nova-context" data-context hidden></div>
@@ -1522,7 +1609,14 @@ const novaComposer = (send) => `
     <div class="nova-files" data-files hidden></div>
     <div class="nova-files-note" data-files-note hidden>${NOVA_FILES_NOTE}</div>
     <div class="nova-input-row">
-      <button class="nova-attach" type="button" data-attach aria-label="Attach files" title="Attach files">${NOVA_CLIP}</button>
+      <div class="nova-add">
+        <button class="nova-attach" type="button" data-attach aria-label="Add an image or file" title="Add an image or file" aria-haspopup="menu" aria-expanded="false">${NOVA_PLUS}</button>
+        <div class="nova-add-menu" data-add-menu role="menu" aria-label="Add to message" hidden>
+          <button type="button" role="menuitem" tabindex="-1" data-add="image">${NOVA_IMAGE}<span>Image</span></button>
+          <button type="button" role="menuitem" tabindex="-1" data-add="file">${NOVA_FILE}<span>File</span></button>
+        </div>
+      </div>
+      <input type="file" data-image-input accept="image/*" hidden multiple>
       <input type="file" data-file-input hidden multiple>
       <textarea rows="1" maxlength="4000" placeholder="Message Nova…" aria-label="Message Nova"></textarea>
       <button class="nova-send" type="submit" aria-label="Send" disabled>${send}</button>
@@ -1714,10 +1808,12 @@ NV.assistant = async (el) => {
       if (open) { refreshNovaModels(); NovaChat.load(); setTimeout(() => input.focus(), 60);
         const s = $w("[data-stream]"); s.scrollTop = s.scrollHeight; }
       else if (had) (fab.offsetParent ? fab : phone).focus();
+      window.BgFx?.sync();
     };
     const view = novaView(panel, { botSize: 72, onLeave: () => toggle(false), onPaint(S) {
       $w("[data-title]").textContent = S.chat?.title || "New chat";
       paintHist();
+      window.BgFx?.sync();
     } });
     const input = view.input;
     voice = view.voice;
@@ -1738,6 +1834,7 @@ NV.assistant = async (el) => {
       phone.hidden = full;
       w.classList.toggle("hidden", full);
       if (ME) follow();
+      window.BgFx?.sync();
     };
     window.addEventListener("hashchange", route);
     route();

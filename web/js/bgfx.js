@@ -1,7 +1,8 @@
 /* Moving background: a slow, domain-warped gradient behind the login page,
-   Home and an empty Nova chat. Off in Settings (or when the reduced-motion
-   preference is on and no choice was saved). Per device, not per member.
-   Never throws into the app; without WebGL it leaves a CSS still gradient. */
+   Home, an empty Nova chat and the floating chat window's new chat. Off in
+   Settings (or when the reduced-motion preference is on and no choice was
+   saved). Per device, not per member. Never throws into the app; without
+   WebGL it leaves a CSS still gradient. */
 (function () {
   "use strict";
 
@@ -24,7 +25,10 @@
   let slow = false;
   let failed = false;
   let activeScreen = "";
+  let activeWidget = false;
   let lastTheme = "";
+  let loadedPalette = "";
+  let wcanvas = null, wctx = null, widgetW = 0, widgetH = 0;
   let resizePending = false;
   let pendingDraw = false;
   let time = 0;
@@ -128,6 +132,64 @@ void main(){
     return "";
   }
 
+  function widgetShown() {
+    try {
+      if (!enabled()) return false;
+      if (page === "login" || page === "assistant") return false;
+      return !!document.querySelector(".nova-widget.open:not(.hidden) .nova-widget-panel:not([hidden]) .nova-wstream .nova-intro");
+    } catch (e) { return false; }
+  }
+
+  function widgetPanelEl() {
+    try { return document.querySelector(".nova-widget-panel"); } catch (e) { return null; }
+  }
+
+  function setBodyFlag(name, value) {
+    try {
+      const ds = document.body.dataset;
+      if (value) { if (ds[name] !== value) ds[name] = value; }
+      else if (ds[name] !== undefined) delete ds[name];
+    } catch (e) {}
+  }
+
+  function syncWidgetCanvas(on, panel) {
+    if (!on || !panel) {
+      setBodyFlag("bgfxWidget", "");
+      if (wcanvas) { try { wcanvas.remove(); } catch (e) {} }
+      wcanvas = null; wctx = null; widgetW = 0; widgetH = 0;
+      return;
+    }
+    setBodyFlag("bgfxWidget", "1");
+    if (!wcanvas || !wcanvas.isConnected || wcanvas.parentNode !== panel) {
+      let c = (wcanvas && wcanvas.isConnected) ? wcanvas : null;
+      if (!c) {
+        try { c = panel.querySelector("canvas.nova-wbg"); } catch (e) {}
+      }
+      if (!c) {
+        c = document.createElement("canvas");
+        c.className = "nova-wbg";
+        c.setAttribute("aria-hidden", "true");
+      }
+      if (panel.firstChild !== c) panel.insertBefore(c, panel.firstChild);
+      wcanvas = c;
+      wctx = null;
+      try { wctx = c.getContext("2d"); } catch (e) { wctx = null; }
+    } else if (panel.firstChild !== wcanvas) {
+      panel.insertBefore(wcanvas, panel.firstChild);
+    }
+  }
+
+  function clearWidgetCanvas() {
+    try {
+      if (wctx && wcanvas) wctx.clearRect(0, 0, wcanvas.width, wcanvas.height);
+    } catch (e) {}
+  }
+
+  function paintStillFlags() {
+    setBodyFlag("bgfxStill", failed && activeScreen ? "1" : "");
+    setBodyFlag("bgfxWidgetStill", failed && activeWidget ? "1" : "");
+  }
+
   function readTheme() {
     try {
       return (document.body && document.body.dataset.theme === "dark") ? "dark" : "light";
@@ -145,15 +207,18 @@ void main(){
   }
 
   function applyPalette(screen, theme) {
-    const p = paletteFor(screen, theme);
     lastTheme = theme;
     if (!gl || !uniforms) return;
+    const key = screen + "|" + theme;
+    if (key === loadedPalette) return;
+    const p = paletteFor(screen, theme);
     try {
       gl.uniform1f(uniforms.mix, p.mix);
       gl.uniform3f(uniforms.base, p.base[0], p.base[1], p.base[2]);
       gl.uniform3f(uniforms.a, p.a[0], p.a[1], p.a[2]);
       gl.uniform3f(uniforms.b, p.b[0], p.b[1], p.b[2]);
       gl.uniform3f(uniforms.c, p.c[0], p.c[1], p.c[2]);
+      loadedPalette = key;
     } catch (e) {}
   }
 
@@ -213,29 +278,56 @@ void main(){
   function updateSize() {
     if (!canvas) return;
     try {
-      const w = Math.max(1, window.innerWidth || 1);
-      const h = Math.max(1, window.innerHeight || 1);
-      const scale = Math.min(1, Math.sqrt(480000 / (w * h)));
-      const cw = Math.max(1, Math.round(w * scale));
-      const ch = Math.max(1, Math.round(h * scale));
-      if (canvas.width !== cw) canvas.width = cw;
-      if (canvas.height !== ch) canvas.height = ch;
+      let pw = 1, ph = 1;
+      if (activeScreen) {
+        const w = Math.max(1, window.innerWidth || 1);
+        const h = Math.max(1, window.innerHeight || 1);
+        const scale = Math.min(1, Math.sqrt(480000 / (w * h)));
+        pw = Math.max(1, Math.round(w * scale));
+        ph = Math.max(1, Math.round(h * scale));
+      }
+      let ww = 0, wh = 0;
+      if (activeWidget) {
+        const panel = widgetPanelEl();
+        if (panel) {
+          const cw = Math.max(1, panel.clientWidth || 1);
+          const ch = Math.max(1, panel.clientHeight || 1);
+          const scale = Math.min(1, Math.sqrt(160000 / (cw * ch)));
+          ww = Math.max(1, Math.floor(cw * scale));
+          wh = Math.max(1, Math.floor(ch * scale));
+        }
+      }
+      widgetW = ww; widgetH = wh;
+      let tw = pw, th = ph;
+      if (activeScreen && activeWidget && ww && wh) {
+        tw = Math.max(pw, ww);
+        th = Math.max(ph, wh);
+      } else if (activeWidget && !activeScreen) {
+        tw = ww || 1;
+        th = wh || 1;
+      } else if (!activeScreen) {
+        tw = 1; th = 1;
+      }
+      if (canvas.width !== tw) canvas.width = tw;
+      if (canvas.height !== th) canvas.height = th;
     } catch (e) {}
   }
 
   function drawFrame() {
     if (!canvas || !gl || !program) return;
+    if (!activeScreen && !activeWidget) return;
     try {
       if (resizePending) {
         updateSize();
         resizePending = false;
       }
-      gl.viewport(0, 0, canvas.width, canvas.height);
+      const widgetPass = !!(activeWidget && widgetW > 0 && widgetH > 0 && wcanvas && wctx);
+      const pagePass = !!activeScreen;
+      if (!widgetPass && !pagePass) return;
       gl.useProgram(program);
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.enableVertexAttribArray(attrib);
       gl.vertexAttribPointer(attrib, 2, gl.FLOAT, false, 0, 0);
-      if (uniforms && uniforms.res) gl.uniform2f(uniforms.res, canvas.width, canvas.height);
       if (uniforms && uniforms.time) gl.uniform1f(uniforms.time, time);
       let measure = false;
       let t0 = 0;
@@ -260,7 +352,24 @@ void main(){
           costSamples.length = 0;
         }
       }
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const theme = lastTheme || readTheme();
+      if (widgetPass) {
+        gl.viewport(0, 0, widgetW, widgetH);
+        if (uniforms && uniforms.res) gl.uniform2f(uniforms.res, widgetW, widgetH);
+        applyPalette("nova", theme);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        try {
+          if (wcanvas.width !== widgetW) wcanvas.width = widgetW;
+          if (wcanvas.height !== widgetH) wcanvas.height = widgetH;
+          wctx.drawImage(canvas, 0, canvas.height - widgetH, widgetW, widgetH, 0, 0, widgetW, widgetH);
+        } catch (e) {}
+      }
+      if (pagePass) {
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        if (uniforms && uniforms.res) gl.uniform2f(uniforms.res, canvas.width, canvas.height);
+        applyPalette(activeScreen, theme);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
       if (measure) {
         try {
           gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, costBuf);
@@ -369,7 +478,7 @@ void main(){
           if (!canvas || !gl || failed) return;
           const theme = readTheme();
           if (theme === lastTheme) return;
-          applyPalette(activeScreen, theme);
+          lastTheme = theme;
           if (frozen) requestOneShot();
           else if (running && !document.hidden) schedule();
         } catch (e) {}
@@ -390,6 +499,8 @@ void main(){
     }
     const c = canvas, g = gl;
     canvas = null; gl = null; program = null; buffer = null; attrib = -1; uniforms = null;
+    loadedPalette = "";
+    widgetW = 0; widgetH = 0;
     resizePending = false;
     pendingDraw = false;
     frozen = false;
@@ -411,7 +522,8 @@ void main(){
     failed = true;
     running = false;
     frozen = false;
-    try { document.body.dataset.bgfxStill = "1"; } catch (e) {}
+    clearWidgetCanvas();
+    paintStillFlags();
   }
 
   function onContextLost(e) {
@@ -423,7 +535,7 @@ void main(){
     } catch (err) {}
   }
 
-  function start(screen, theme) {
+  function start(screen, widgetOn, theme) {
     cleanupEngine(true);
     failed = false;
 
@@ -488,13 +600,17 @@ void main(){
       attrib = loc;
       uniforms = uni;
       activeScreen = screen;
+      activeWidget = !!widgetOn;
+      loadedPalette = "";
+      lastTheme = theme;
       time = Math.random() * 100;
       lastDraw = 0;
       resizePending = true;
       failed = false;
       resetPerf();
-      try { delete document.body.dataset.bgfxStill; } catch (e) {}
-      applyPalette(screen, theme);
+      try { c.style.display = screen ? "" : "none"; } catch (e) {}
+      setBodyFlag("bgfxStill", "");
+      setBodyFlag("bgfxWidgetStill", "");
       observeTheme();
       if (slow) {
         frozen = true;
@@ -521,6 +637,7 @@ void main(){
       } catch (e) {}
       try { c.remove(); } catch (e) {}
       canvas = null; gl = null; program = null; buffer = null; attrib = -1; uniforms = null;
+      loadedPalette = "";
       if (raf) { try { cancelAnimationFrame(raf); } catch (e) {} raf = 0; }
       if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }
       running = false;
@@ -529,7 +646,9 @@ void main(){
       resizePending = false;
       pendingDraw = false;
       activeScreen = screen;
-      try { document.body.dataset.bgfxStill = "1"; } catch (e) {}
+      activeWidget = !!widgetOn;
+      clearWidgetCanvas();
+      paintStillFlags();
     }
   }
 
@@ -537,8 +656,11 @@ void main(){
     cleanupEngine(true);
     failed = false;
     activeScreen = "";
-    try { delete document.body.dataset.bgfx; } catch (e) {}
-    try { delete document.body.dataset.bgfxStill; } catch (e) {}
+    activeWidget = false;
+    setBodyFlag("bgfx", "");
+    setBodyFlag("bgfxStill", "");
+    setBodyFlag("bgfxWidget", "");
+    setBodyFlag("bgfxWidgetStill", "");
   }
 
   function sync(nextPage) {
@@ -546,37 +668,65 @@ void main(){
       if (typeof nextPage === "string") page = nextPage;
       const en = enabled();
       const screen = computeScreen(page);
+      const pageScreen = (en && screen) ? screen : "";
+      let widget = false;
+      try { widget = widgetShown(); } catch (e) { widget = false; }
+      const widgetOn = !!(en && widget);
       syncButton(screen, en);
+      syncWidgetCanvas(widgetOn, widgetPanelEl());
 
-      if (en && screen) {
-        try { document.body.dataset.bgfx = screen; } catch (e) {}
+      if (pageScreen) setBodyFlag("bgfx", pageScreen);
+      else setBodyFlag("bgfx", "");
 
-        if (failed && activeScreen === screen) {
-          try { document.body.dataset.bgfxStill = "1"; } catch (e) {}
-          return;
-        }
-        if (failed && activeScreen !== screen) failed = false;
-
-        const theme = readTheme();
-        if (canvas && gl && canvas.isConnected) {
-          if (activeScreen !== screen) {
-            activeScreen = screen;
-            applyPalette(screen, theme);
-            if (frozen) requestOneShot();
-            else if (running && !document.hidden) schedule();
-          } else if (theme !== lastTheme) {
-            applyPalette(screen, theme);
-            if (frozen) requestOneShot();
-          }
-          try { delete document.body.dataset.bgfxStill; } catch (e) {}
-          return;
-        }
-        activeScreen = screen;
-        start(screen, theme);
+      if (!pageScreen && !widgetOn) {
+        stop();
         return;
       }
 
-      stop();
+      if (failed) {
+        if (activeScreen === pageScreen && activeWidget === widgetOn) {
+          paintStillFlags();
+          if (canvas) {
+            try { canvas.style.display = pageScreen ? "" : "none"; } catch (e) {}
+          }
+          return;
+        }
+        failed = false;
+      }
+
+      const theme = readTheme();
+      if (canvas && gl && canvas.isConnected) {
+        const changed = activeScreen !== pageScreen || activeWidget !== widgetOn;
+        if (changed) {
+          activeScreen = pageScreen;
+          activeWidget = widgetOn;
+          lastTheme = theme;
+          try { canvas.style.display = pageScreen ? "" : "none"; } catch (e) {}
+          resizePending = true;
+          setBodyFlag("bgfxStill", "");
+          setBodyFlag("bgfxWidgetStill", "");
+          if (frozen) requestOneShot();
+          else if (running && !document.hidden) schedule();
+        } else if (theme !== lastTheme) {
+          lastTheme = theme;
+          setBodyFlag("bgfxStill", "");
+          setBodyFlag("bgfxWidgetStill", "");
+          if (frozen) requestOneShot();
+          else if (running && !document.hidden) schedule();
+        } else {
+          setBodyFlag("bgfxStill", "");
+          setBodyFlag("bgfxWidgetStill", "");
+          try {
+            const want = pageScreen ? "" : "none";
+            if (canvas.style.display !== want) canvas.style.display = want;
+          } catch (e) {}
+        }
+        return;
+      }
+
+      activeScreen = pageScreen;
+      activeWidget = widgetOn;
+      start(pageScreen, widgetOn, theme);
     } catch (e) {}
   }
 

@@ -122,12 +122,21 @@ class StaticServingTest(ServerTestBase):
         self.assertEqual(status, 200)
         self.assertIn(b"window.BgFx", raw)
         self.assertIn(b"prefers-reduced-motion", raw)
+        self.assertIn(b"nova-wbg", raw)
         status, html, _, _ = self.get("/", want_raw=True)
         self.assertEqual(status, 200)
         self.assertIn(b"/js/bgfx.js", html)
         status, js, _, _ = self.get("/js/new.js", want_raw=True)
         self.assertEqual(status, 200)
         self.assertIn(b'data-bgfx-set="off"', js)
+
+    def test_nova_add_menu_assets(self):
+        status, js, _, _ = self.get("/js/nova.js", want_raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-add="image"', js)
+        self.assertIn(b'data-add="file"', js)
+        self.assertIn(b'data-image-input accept="image/*"', js)
+        self.assertIn(b'data-file-input', js)
 
     def test_traversal_plain_blocked(self):
         status, body, _, _ = self.get("/../outreach/schema.sql")

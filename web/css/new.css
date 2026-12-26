@@ -828,6 +828,7 @@ body[data-ui="new"] .nova-input {
 body[data-ui="new"] .nova-input-row {
   display: flex; align-items: flex-end; gap: 8px; min-width: 0;
 }
+body[data-ui="new"] .nova-add { position: relative; flex: none; }
 body[data-ui="new"] .nova-attach {
   flex: none; width: 36px; height: 38px; display: grid; place-items: center;
   border: 0; background: transparent; color: var(--w-ink-2); border-radius: 50%; cursor: pointer;
@@ -835,7 +836,33 @@ body[data-ui="new"] .nova-attach {
 body[data-ui="new"] .nova-attach:hover { background: var(--w-accent-soft); color: var(--w-accent); }
 body[data-ui="new"] .nova-attach svg {
   width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; transition: transform .15s ease;
+}
+body[data-ui="new"] .nova-attach[aria-expanded="true"] svg { transform: rotate(45deg); }
+body[data-ui="new"] .nova-add-menu {
+  position: absolute; left: 0; bottom: calc(100% + 10px); z-index: 30;
+  min-width: 168px; padding: 6px; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 2px;
+  border: 1px solid var(--w-line); border-radius: 14px;
+  background: var(--w-surface, var(--w-panel));
+  box-shadow: 0 10px 28px rgba(16, 24, 40, .18);
+}
+body[data-ui="new"] .nova-add-menu[hidden] { display: none !important; }
+body[data-ui="new"] .nova-add-menu button {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px;
+  padding: 0 10px; border: 0; border-radius: 9px; background: transparent;
+  font: inherit; font-size: 14px; color: var(--w-ink); text-align: left;
+  cursor: pointer; box-sizing: border-box;
+}
+body[data-ui="new"] .nova-add-menu button:hover,
+body[data-ui="new"] .nova-add-menu button:focus-visible { background: var(--w-hover); }
+body[data-ui="new"] .nova-add-menu button svg {
+  flex: none; width: 18px; height: 18px; color: var(--w-ink-2);
+  fill: none; stroke: currentColor; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round;
+}
+@media (max-width: 640px) {
+  body[data-ui="new"] .nova-add-menu button { min-height: 44px; }
 }
 body[data-ui="new"] .nova-files {
   display: flex; flex-wrap: wrap; gap: 6px; max-height: 130px; overflow-y: auto;
@@ -1237,6 +1264,10 @@ body[data-ui="new"] .nova-widget-panel {
   background: var(--w-surface, #fff); border: 1px solid var(--w-line); border-radius: 20px;
   box-shadow: 0 24px 60px rgba(30,20,70,.3); display: flex; flex-direction: column;
   overflow: hidden; transform-origin: bottom right; animation: novaPanelIn .18s ease both;
+  isolation: isolate;
+}
+body[data-ui="new"] .nova-wbg {
+  position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none;
 }
 body[data-ui="new"] .nova-widget-panel[hidden] { display: none; }
 @keyframes novaPanelIn { from { transform: translateY(10px) scale(.96); opacity: 0; } to { transform: none; opacity: 1; } }
@@ -1715,6 +1746,48 @@ body[data-bgfx="login"][data-bgfx-still]::before {
 }
 body[data-bgfx="home"][data-bgfx-still]::before { opacity: .5; }
 
+/* Floating chat window: the background also shows inside the panel. */
+body[data-ui="new"][data-bgfx-widget] .nova-wstream { background: transparent; }
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-under [data-left]:not(:empty),
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-under .nova-models:not([hidden]):not(:empty) {
+  background: var(--w-panel);
+  border-radius: 8px;
+  padding: 2px 8px;
+}
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-under .nova-models:not([hidden]):not(:empty) {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-under .nova-models select { max-width: 100%; }
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-under [data-left] { min-width: 0; overflow-wrap: anywhere; }
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-context {
+  background: var(--w-panel);
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-notice {
+  background: linear-gradient(var(--w-warn-soft), var(--w-warn-soft)), var(--w-panel);
+}
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-prompts .btn { background: var(--w-panel); }
+body[data-ui="new"][data-bgfx-widget] .nova-widget-panel .nova-prompts .btn:hover {
+  background: linear-gradient(var(--w-accent-soft), var(--w-accent-soft)), var(--w-panel);
+}
+body[data-ui="new"][data-bgfx-widget-still] .nova-widget-panel {
+  background:
+    radial-gradient(120% 90% at 12% 8%, rgba(185, 200, 251, .85) 0%, rgba(185, 200, 251, 0) 62%),
+    radial-gradient(110% 95% at 88% 18%, rgba(207, 188, 250, .8) 0%, rgba(207, 188, 250, 0) 64%),
+    radial-gradient(120% 110% at 50% 102%, rgba(238, 241, 254, .95) 0%, rgba(238, 241, 254, 0) 72%),
+    #f6f7f9;
+}
+body[data-ui="new"][data-theme="dark"][data-bgfx-widget-still] .nova-widget-panel {
+  background:
+    radial-gradient(120% 90% at 12% 8%, rgba(39, 66, 184, .7) 0%, rgba(39, 66, 184, 0) 62%),
+    radial-gradient(110% 95% at 88% 18%, rgba(91, 52, 201, .6) 0%, rgba(91, 52, 201, 0) 64%),
+    radial-gradient(120% 110% at 50% 102%, rgba(10, 14, 26, .95) 0%, rgba(10, 14, 26, 0) 72%),
+    #0f1420;
+}
+
 /* Login toggle for the moving background. On short screens it moves into
    normal flow below the login card so it never covers it. */
 .bgfx-stop {
@@ -2080,7 +2153,8 @@ body[data-ui="new"] .nova-bar .nova-msgs { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   body[data-ui="new"] .nova-ring-arc,
-  body[data-ui="new"] .nova-nav-line::before { transition: none !important; }
+  body[data-ui="new"] .nova-nav-line::before,
+  body[data-ui="new"] .nova-attach svg { transition: none !important; }
 }
 
 /* Empty message box: keep the placeholder on one line with an ellipsis; typed
